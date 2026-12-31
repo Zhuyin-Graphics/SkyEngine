@@ -32,7 +32,6 @@ namespace sky {
     // Source asset registration entry.
     struct AssetSourceInfo : public RefObject {
         FilePath                               path;     // logical source path within the mounted namespace
-        std::string                            name;     // optional alias used to load by name
         std::string                            ext;      // file extension (drives AssetBuilder selection)
         std::string                            mount;    // owning mount id (see AssetMount::id)
         std::shared_ptr<std::atomic<uint64_t>> revision = std::make_shared<std::atomic<uint64_t>>(1);
@@ -43,7 +42,6 @@ namespace sky {
         {
             CounterPtr<AssetSourceInfo> copy = new AssetSourceInfo;
             copy->path                       = path;
-            copy->name                       = name;
             copy->ext                        = ext;
             copy->mount                      = mount;
             copy->revision                   = revision;

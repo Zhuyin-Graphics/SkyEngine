@@ -9,14 +9,11 @@
 #include <algorithm>
 #include <android/asset_manager.h>
 #include <cerrno>
-#include <core/logger/Logger.h>
 #include <framework/platform/PlatformBase.h>
 #include <game-activity/native_app_glue/android_native_app_glue.h>
 #include <limits>
 #include <memory>
 #include <unistd.h>
-
-static const char *TAG = "AndroidAsset";
 
 namespace sky {
 
@@ -205,13 +202,6 @@ namespace sky {
             return {FileReadError::ShortRead, 0};
         }
         return {FileReadError::None, size};
-    }
-
-    void AndroidAssetFile::ReadData(uint64_t offset, uint64_t size, uint8_t *out)
-    {
-        if (!ReadRange(offset, size, out)) {
-            LOG_E(TAG, "Short read from APK asset '%s'", path.c_str());
-        }
     }
 
     IStreamArchivePtr AndroidAssetFile::ReadAsArchive()

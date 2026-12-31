@@ -47,7 +47,7 @@ namespace sky {
         archive.LoadValue(candidate.encodedOffset);
         archive.LoadValue(candidate.encodedSize);
 
-        if (!archive.IsValid() || candidate.encodedOffset > std::numeric_limits<uint64_t>::max() - candidate.encodedSize) {
+        if (!archive.IsValid() || !BulkSliceFits(candidate.encodedOffset, candidate.encodedSize, std::numeric_limits<uint64_t>::max())) {
             archive.Invalidate();
             return;
         }
@@ -57,7 +57,7 @@ namespace sky {
     void AudioClipData::Save(BinaryOutputArchive &archive) const
     {
         if (static_cast<uint32_t>(desc.loadMode) >= static_cast<uint32_t>(AudioLoadMode::END) || desc.source.size() > MAX_AUDIO_STRING ||
-            desc.defaultBus.size() > MAX_AUDIO_STRING || encodedOffset > std::numeric_limits<uint64_t>::max() - encodedSize) {
+            desc.defaultBus.size() > MAX_AUDIO_STRING || !BulkSliceFits(encodedOffset, encodedSize, std::numeric_limits<uint64_t>::max())) {
             archive.Invalidate();
             return;
         }

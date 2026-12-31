@@ -4,6 +4,8 @@
 
 #include <framework/project/ProjectDescriptor.h>
 
+#include "asset/AssetIoInternal.h"
+#include <core/file/FileSystem.h>
 #include <framework/platform/PlatformBase.h>
 
 #include <rapidjson/document.h>
@@ -13,9 +15,10 @@
 
 #include <algorithm>
 #include <filesystem>
-#include <fstream>
-#include <sstream>
+#include <span>
 #include <string_view>
+#include <system_error>
+#include <vector>
 
 namespace sky {
 
@@ -27,32 +30,62 @@ namespace sky {
 
         bool ReadAll(const std::string &path, std::string &out)
         {
-            std::ifstream in(path, std::ios::binary);
-            if (!in) {
+            if (path.empty()) {
                 return false;
             }
-            std::ostringstream ss;
-            ss << in.rdbuf();
-            out = ss.str();
+            std::vector<uint8_t> bytes;
+            if (!NativeFile{FilePath(path)}.ReadBin(bytes)) {
+                return false;
+            }
+            out.assign(reinterpret_cast<const char *>(bytes.data()), bytes.size());
             return true;
         }
 
         bool WriteAll(const std::string &path, const std::string &data)
         {
-            const auto parent = AsPath(path).parent_path();
-            if (!parent.empty()) {
-                std::error_code error;
-                std::filesystem::create_directories(parent, error);
-                if (error) {
+            if (path.empty()) {
+                return false;
+            }
+            std::error_code             ec;
+            const std::filesystem::path absPath = std::filesystem::absolute(AsPath(path), ec);
+            if (ec) {
+                return false;
+            }
+            const std::filesystem::path normTarget = absPath.lexically_normal();
+            const std::filesystem::path fileName   = normTarget.filename();
+            if (fileName.empty() || fileName == "." || fileName == "..") {
+                return false;
+            }
+
+            const std::filesystem::path nativeTarget   = ToNativeFsPath(normTarget);
+            const auto                  existingStatus = std::filesystem::symlink_status(nativeTarget, ec);
+            if (!ec && std::filesystem::exists(existingStatus) && std::filesystem::is_directory(existingStatus)) {
+                return false;
+            }
+
+            const std::filesystem::path parentDir = normTarget.parent_path();
+            if (parentDir.empty()) {
+                return false;
+            }
+            const std::filesystem::path nativeParent = ToNativeFsPath(parentDir);
+            ec.clear();
+            if (!std::filesystem::exists(nativeParent, ec)) {
+                if (ec) {
+                    return false;
+                }
+                std::filesystem::create_directories(nativeParent, ec);
+                if (ec) {
                     return false;
                 }
             }
-            std::ofstream out(path, std::ios::binary | std::ios::trunc);
-            if (!out) {
+            ec.clear();
+            if (!std::filesystem::is_directory(nativeParent, ec) || ec) {
                 return false;
             }
-            out.write(data.data(), static_cast<std::streamsize>(data.size()));
-            return static_cast<bool>(out);
+
+            const FileSystemPtr parentFs = new NativeFileSystem(FilePath(parentDir), false);
+            const auto          bytes    = std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(data.data()), data.size());
+            return asset_io::SaveBytesAtomic(parentFs, FilePath(fileName), bytes);
         }
 
         bool ReadStrictString(const rapidjson::Value &value, std::string &out)

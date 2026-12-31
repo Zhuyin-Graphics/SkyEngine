@@ -137,8 +137,12 @@ namespace sky::aurora {
         return instance.resources->geometry;
     }
 
-    void RenderSceneBridge::Impl::EvaluateActor(
-        Actor &actor, bool collectGeometry, FramePacket &packet, SceneId scene, ActorEvalResult &out)
+    void RenderSceneBridge::Impl::EvaluateActor(Actor                      &actor,
+                                                bool                        collectGeometry,
+                                                FramePacket                &packet,
+                                                SceneId                     scene,
+                                                const ComponentResourceMap &prevResources,
+                                                ActorEvalResult            &out)
     {
         const Uuid actorId = actor.GetUuid();
         const auto watch   = watches.find(actorId);
@@ -235,6 +239,10 @@ namespace sky::aurora {
                 const auto *ready = std::get_if<std::shared_ptr<const SceneMeshResources>>(&result);
                 if ((ready == nullptr) || !*ready) {
                     out.keepDirty = true;
+                    if (!skinned) {
+                        PreservePendingComponent(packet, scene, actorId, type, {data.mesh.GetId(), data.material.GetId()}, matrix, prevResources,
+                                                 out);
+                    }
                     continue;
                 }
                 if (instance) {
@@ -254,6 +262,9 @@ namespace sky::aurora {
                     }
                 }
                 out.retainedResources.push_back(*ready);
+                if (!skinned) {
+                    out.componentResources[type] = {.binding = {data.mesh.GetId(), data.material.GetId()}, .resources = {*ready}};
+                }
                 for (const auto &part : (*ready)->parts) {
                     CreateRenderEntity next = skinned ? skeletalState : CreateRenderEntity{};
                     if (!skinned) {
@@ -272,9 +283,11 @@ namespace sky::aurora {
                     }
                 }
             } else if (isLodGroup) {
+                lodGroupActors.insert(actorId);
                 const auto &lodComp = static_cast<const LodGroupComponent &>(*component);
                 const auto &lodData = lodComp.GetData();
                 if (!lodData.lodGroup) {
+                    (void)lodComp.GetLodGroupAsset();
                     continue;
                 }
                 if (lodComp.HasLodGroupFailed()) {
@@ -283,8 +296,13 @@ namespace sky::aurora {
                                                  AssetLoadErrorToString(lodComp.GetLodGroupLoadError())});
                     continue;
                 }
+                const AssetBindingTuple lodBinding{lodData.lodGroup.GetId(), Uuid{}};
+                if (lodComp.IsLodGroupReloadPending()) {
+                    out.keepDirty = true;
+                }
                 if (!lodComp.IsLodGroupLoaded()) {
                     out.keepDirty = true;
+                    PreservePendingComponent(packet, scene, actorId, type, lodBinding, matrix, prevResources, out);
                     continue;
                 }
                 const auto *asset = lodComp.GetLodGroupAsset();
@@ -327,6 +345,8 @@ namespace sky::aurora {
                     instance->mesh      = sortedLevels.front().meshId;
                     instance->world     = matrix;
                 }
+                bool anyLevelPending = false;
+                bool anyLevelError   = false;
                 for (size_t i = 0; i < sortedLevels.size(); ++i) {
                     const auto &level       = sortedLevels[i];
                     const bool  isBaseLevel = (i == 0u);
@@ -335,6 +355,7 @@ namespace sky::aurora {
                         instance->bounds = resources->MeshBounds(level.meshId);
                     }
                     if (const auto *error = std::get_if<RendererError>(&result)) {
+                        anyLevelError = true;
                         issues.push_back(*error);
                         out.keepDirty = true;
                         if (isBaseLevel && instance) {
@@ -346,10 +367,12 @@ namespace sky::aurora {
                     }
                     const auto *ready = std::get_if<std::shared_ptr<const SceneMeshResources>>(&result);
                     if ((ready == nullptr) || !*ready) {
-                        out.keepDirty = true;
+                        anyLevelPending = true;
+                        out.keepDirty   = true;
                         continue;
                     }
                     if (!validateResources(**ready)) {
+                        anyLevelError = true;
                         continue;
                     }
                     if (isBaseLevel && instance) {
@@ -359,8 +382,17 @@ namespace sky::aurora {
                     }
                     resolvedLevels.push_back({level.levelIndex, level.screenSize, level.meshId, *ready});
                 }
-                for (const auto &resolved : resolvedLevels) {
-                    out.retainedResources.push_back(resolved.resources);
+                if (anyLevelPending && !anyLevelError && HasActiveComponentKeys(actorId, type)) {
+                    PreservePendingComponent(packet, scene, actorId, type, lodBinding, matrix, prevResources, out);
+                    continue;
+                }
+                if (!resolvedLevels.empty()) {
+                    auto &compEntry   = out.componentResources[type];
+                    compEntry.binding = lodBinding;
+                    for (const auto &resolved : resolvedLevels) {
+                        out.retainedResources.push_back(resolved.resources);
+                        compEntry.resources.push_back(resolved.resources);
+                    }
                 }
                 if (!resolvedLevels.empty()) {
                     const auto &baseLevel = resolvedLevels.front();
@@ -424,9 +456,11 @@ namespace sky::aurora {
                     out.keepDirty = true;
                     continue;
                 }
-                const auto *ready = std::get_if<std::shared_ptr<const SceneMeshResources>>(&result);
+                const AssetBindingTuple instBinding{instData.mesh.GetId(), instData.material.GetId()};
+                const auto             *ready = std::get_if<std::shared_ptr<const SceneMeshResources>>(&result);
                 if ((ready == nullptr) || !*ready) {
                     out.keepDirty = true;
+                    PreservePendingComponent(packet, scene, actorId, type, instBinding, matrix, prevResources, out);
                     continue;
                 }
                 if (!validateResources(**ready)) {
@@ -446,6 +480,7 @@ namespace sky::aurora {
                     cached                = std::move(nextBatch);
                 }
                 out.retainedResources.push_back(*ready);
+                out.componentResources[type] = {.binding = instBinding, .resources = {*ready}};
                 for (const auto &part : (*ready)->parts) {
                     CreateRenderEntity next;
                     next.world                      = matrix;

@@ -84,10 +84,6 @@ namespace sky::aurora {
             {
                 owner.MarkWatchedDirty(id);
             }
-            void OnAssetReset() override
-            {
-                owner.MarkWatchedDirty(id);
-            }
 
             Uuid  id;
             Impl &owner;
@@ -100,27 +96,29 @@ namespace sky::aurora {
         using SkeletalKey         = std::tuple<Uuid, Uuid, Uuid, Uuid, API>;
 
         struct CachedMeshEntry {
-            RenderMesh           proxy;
-            uint64_t             revision      = 0;
-            uint64_t             assetRevision = 0;
-            RendererInfo         info{};
-            VertexSemanticMask   semanticMask;
-            uint32_t             subMeshCount = 1;
-            bool                 hasSkinInputs = false;
-            std::vector<uint32_t> subMeshMaterialSlots;
-            std::vector<Uuid>    materials;
-            AABB                 bounds;
-            bool                 dirty = false;
+            RenderMesh                    proxy;
+            uint64_t                      revision      = 0;
+            uint64_t                      assetRevision = 0;
+            RendererInfo                  info{};
+            VertexSemanticMask            semanticMask;
+            uint32_t                      subMeshCount  = 1;
+            bool                          hasSkinInputs = false;
+            std::vector<uint32_t>         subMeshMaterialSlots;
+            std::vector<Uuid>             materials;
+            AABB                          bounds;
+            bool                          dirty = false;
+            std::optional<RendererError>  reloadError;
         };
 
         struct CachedTextureEntry {
-            RenderTexture     proxy;
-            uint64_t          revision      = 0;
-            uint64_t          assetRevision = 0;
-            RendererInfo      info{};
-            SceneImageUsage   usage = SceneImageUsage::MATERIAL;
-            RenderImageLayout layout;
-            bool              dirty = false;
+            RenderTexture                proxy;
+            uint64_t                     revision      = 0;
+            uint64_t                     assetRevision = 0;
+            RendererInfo                 info{};
+            SceneImageUsage              usage = SceneImageUsage::MATERIAL;
+            RenderImageLayout            layout;
+            bool                         dirty = false;
+            std::optional<RendererError> reloadError;
         };
 
         struct CompiledMaterialEntry {
@@ -134,6 +132,17 @@ namespace sky::aurora {
             VertexSemanticMask                            vertexMask;
             bool                                          skeletal = false;
             bool                                          dirty    = false;
+            std::optional<RendererError>                  reloadError;
+        };
+
+        struct CachedSceneMeshEntry {
+            std::shared_ptr<const SceneMeshResources> value;
+            bool                                      dirty = false;
+        };
+
+        struct CachedSkeletalEntry {
+            std::shared_ptr<const SceneSkeletalResources> value;
+            bool                                          dirty = false;
         };
 
         using CompiledProgram = std::variant<RendererError, RenderTechniqueData>;
@@ -158,21 +167,16 @@ namespace sky::aurora {
              SceneMaterialCompilation                             compilation);
         ~Impl();
 
-        struct PendingMeshBulkJob {
-            Uuid                                          assetInstance;
-            BulkReadTokenPtr                              cancelToken;
-            std::atomic<bool>                             ready{false};
-            std::variant<RendererError, MeshGeometryData> result;
-            std::vector<float>                            lodDistances;
+        template <typename ConvertedT, typename MetaT>
+        struct PendingBulkJob {
+            Uuid                                    assetInstance;
+            BulkReadTokenPtr                        cancelToken;
+            std::atomic<bool>                       ready{false};
+            std::variant<RendererError, ConvertedT> result;
+            MetaT                                   meta{};
         };
-
-        struct PendingTextureBulkJob {
-            Uuid                                            assetInstance;
-            BulkReadTokenPtr                                cancelToken;
-            std::atomic<bool>                               ready{false};
-            std::variant<RendererError, DecodedTextureData> result;
-            RenderImageLayout                               layout;
-        };
+        using PendingMeshBulkJob    = PendingBulkJob<MeshGeometryData, std::vector<float>>;
+        using PendingTextureBulkJob = PendingBulkJob<DecodedTextureData, RenderImageLayout>;
 
         void            CancelAllPendingBulkLocked();
         static uint64_t CurrentRigSerial();
@@ -240,24 +244,28 @@ namespace sky::aurora {
         std::map<Uuid, std::optional<AABB>>            bounds;
         std::unordered_map<Uuid, uint64_t>             trackedRevisions;
 
-        std::map<MeshCacheKey, CachedMeshEntry>                              meshProxies;
-        std::map<TextureCacheKey, CachedTextureEntry>                        textureProxies;
-        std::map<CompiledMaterialKey, CompiledMaterialEntry>                 compiledMaterials;
-        std::map<SceneMeshKey, std::shared_ptr<const SceneMeshResources>>    sceneMeshCache;
-        std::map<SkeletalKey, std::shared_ptr<const SceneSkeletalResources>> skeletalCache;
-        SkinBindingCache                                                     skinBindings;
+        std::map<MeshCacheKey, CachedMeshEntry>               meshProxies;
+        std::map<TextureCacheKey, CachedTextureEntry>         textureProxies;
+        std::map<CompiledMaterialKey, CompiledMaterialEntry>  compiledMaterials;
+        std::map<SceneMeshKey, CachedSceneMeshEntry>          sceneMeshCache;
+        std::map<SkeletalKey, CachedSkeletalEntry>            skeletalCache;
+        SkinBindingCache                                      skinBindings;
 
-        std::atomic<uint64_t>    manualSerial{0};
-        std::atomic<uint64_t>    watchedSerial{0};
-        std::mutex               watchMutex;
-        std::unordered_set<Uuid> manualDirty;
-        std::unordered_set<Uuid> watchedDirty;
-        uint64_t                 lastManualSerial  = 0;
-        uint64_t                 lastWatchedSerial = 0;
-        uint64_t                 lastProductSerial = AssetManager::Get()->GetProductChangeSerial();
-        const ISkeletalRigSource *lastRigSource    = Interface<ISkeletalRigSource>::Get()->GetApi();
-        uint64_t                 lastRigSerial     = lastRigSource ? lastRigSource->GetChangeSerial() : 0u;
-        std::atomic<uint64_t>    sourceRevision{1};
+        std::atomic<uint64_t>                  manualSerial{0};
+        std::atomic<uint64_t>                  watchedSerial{0};
+        std::shared_ptr<std::atomic<uint64_t>> asyncCompletionSerial = std::make_shared<std::atomic<uint64_t>>(0);
+        std::mutex                             watchMutex;
+        std::unordered_set<Uuid>               manualDirty;
+        std::unordered_set<Uuid>               watchedDirty;
+        uint64_t                               lastManualSerial          = 0;
+        uint64_t                               lastWatchedSerial         = 0;
+        uint64_t                               lastAsyncCompletionSerial = 0;
+        uint64_t                               lastProductSerial         = AssetManager::Get()->GetProductChangeSerial();
+        const ISkeletalRigSource              *lastRigSource             = Interface<ISkeletalRigSource>::Get()->GetApi();
+        uint64_t                               lastRigSerial             = lastRigSource ? lastRigSource->GetChangeSerial() : 0u;
+        uint64_t                               dirtyEpoch                = 0;
+        uint64_t                               lastReloadedEpoch         = 0;
+        std::atomic<uint64_t>                  sourceRevision{1};
 
         GlobalVariantLayout                               pipelineLayout;
         bool                                              pipelineLayoutReady = false;

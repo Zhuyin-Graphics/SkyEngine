@@ -166,7 +166,7 @@ namespace sky::asset_tool {
     ProductStatus VerifyCatalogEntryAgainstProduct(const AssetCatalogEntry &entry, const std::string &bundleKey, bool verifyPayload)
     {
         AssetProductInspection inspected;
-        const auto             inspectStatus = AssetManager::Get()->InspectProduct(entry.uuid, bundleKey, inspected);
+        const auto             inspectStatus = AssetManager::Get()->InspectProduct(entry.uuid, bundleKey, inspected, verifyPayload);
         if (!inspectStatus) {
             return Invalid("product verification failed for " + entry.uuid.ToString() + ": " + inspectStatus.message);
         }
@@ -178,17 +178,6 @@ namespace sky::asset_tool {
             const uint32_t expectedFlag = d < inspected.dependencyFlags.size() ? inspected.dependencyFlags[d] : 0u;
             if (entry.dependencies[d].uuid != inspected.dependencies[d] || entry.dependencies[d].flags != expectedFlag) {
                 return Invalid("catalog dependency mismatch for product: " + entry.uuid.ToString());
-            }
-        }
-        if (verifyPayload) {
-            const auto asset = AssetManager::Get()->LoadAsset(entry.uuid, AssetLoadPolicy::ProductsOnly);
-            if (!asset) {
-                return Invalid("failed to load packaged product: " + entry.uuid.ToString());
-            }
-            asset->BlockUntilLoaded();
-            if (asset->GetStatus() != AssetBase::Status::LOADED || asset->GetLoadError() != AssetLoadError::None) {
-                return Invalid("product decode failed for " + entry.uuid.ToString() + " (" +
-                               AssetLoadErrorToString(asset->GetLoadError()) + ")");
             }
         }
         return {};

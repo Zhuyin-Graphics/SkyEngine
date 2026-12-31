@@ -23,7 +23,7 @@
 #include <core/logger/Logger.h>
 #include <framework/asset/AssetCatalog.h>
 #include <framework/asset/AssetManager.h>
-#include <framework/asset/JsonLines.h>
+#include <framework/asset/AssetProduct.h>
 #include <framework/project/ExportPreset.h>
 #include <framework/project/ProjectDescriptor.h>
 #include <framework/serialization/BinaryArchive.h>

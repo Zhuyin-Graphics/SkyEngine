@@ -4,9 +4,7 @@
 
 #include <framework/asset/AssetBuilderManager.h>
 
-#include "AssetBuildGuard.h"
 #include <core/file/FileIO.h>
-#include <core/file/FileUtil.h>
 #include <core/logger/Logger.h>
 #include <core/platform/Platform.h>
 #include <core/thread/ThreadDispatcher.h>
@@ -15,6 +13,7 @@
 #include <framework/asset/AssetEvent.h>
 #include <framework/asset/AssetExecutor.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/asset/CookEngine.h>
 #include <framework/serialization/SerializationContext.h>
 
 #include <algorithm>
@@ -42,31 +41,6 @@ namespace sky {
             result.retCode          = AssetBuildRetCode::FAILED;
             result.error            = error;
             return result;
-        }
-
-        struct ExtraInputRef {
-            FileSystemPtr filesystem;
-            FilePath      logicalPath;
-            std::string   key;
-        };
-
-        ProductStatus CaptureExtraInputs(const std::vector<ExtraInputRef> &inputs, std::string &out)
-        {
-            std::string fingerprint;
-            for (const auto &entry : inputs) {
-                if (!entry.filesystem) {
-                    return {ProductError::Stale, "Additional cook input filesystem is unavailable: " + entry.key};
-                }
-                const auto           file = entry.filesystem->OpenFile(entry.logicalPath);
-                std::vector<uint8_t> bytes;
-                if (!file || !file->ReadBin(bytes)) {
-                    return {ProductError::Stale, "Additional cook input file is missing or unreadable: " + entry.key};
-                }
-                AppendBuildKey(fingerprint, entry.key);
-                AppendBuildKey(fingerprint, std::to_string(BuildInputHash(bytes)));
-            }
-            out = std::move(fingerprint);
-            return {};
         }
 
         std::string ResolveActiveHostTargetLocked(const CookConfig &config)
@@ -307,6 +281,14 @@ namespace sky {
             activeHostTarget = ResolveActiveHostTargetLocked(config);
         }
 
+        if (!overrideFs && !canonicalTarget.empty()) {
+            const FileSystemPtr explicitFs = assetManager.FindExplicitBundleFs(canonicalTarget);
+            const auto          mappedIt   = targetOutputFsMap.find(canonicalTarget);
+            if (explicitFs && (mappedIt == targetOutputFsMap.end() || mappedIt->second.Get() != explicitFs.Get())) {
+                return explicitFs;
+            }
+        }
+
         FileSystemPtr targetFs = overrideFs;
         if (!targetFs) {
             targetFs = FindTargetOutputFsLocked(targetOutputFsMap, canonicalTarget, false);
@@ -421,15 +403,6 @@ namespace sky {
             }
         }
 
-        const std::vector<NativeFileSystemPtr> roots{engineRoot, workspaceRoot};
-        const std::vector<FilePath>            configFiles{FilePath(CookConfig::CONFIG_FILENAME)};
-        std::string                            fingerprint;
-        const bool                             captured = static_cast<bool>(CaptureCookConfiguration(roots, configFiles, fingerprint));
-        {
-            std::lock_guard<std::mutex> lock(*configMutex);
-            loadedConfigFilesValid  = captured;
-            loadedConfigFingerprint = std::move(fingerprint);
-        }
         SetCookConfig(std::move(parsed));
         return true;
     }
@@ -526,217 +499,64 @@ namespace sky {
         }
     }
 
-    ProductStatus AssetBuilderManager::PrepareRequest(const Uuid &uuid, const std::string &target, AssetBuildRequest &out, AssetDataBase *database)
+    void AssetBuilderManager::RequestCook(const Uuid &uuid, const std::string &target, BuildCompletion onFinished)
     {
-        auto             *db = database ? database : AssetDataBase::Get();
-        AssetBuildRequest request;
-        if (const auto status = db->PrepareBuildInput(uuid, request); !status) {
-            return status;
-        }
-        struct ConfigGuard final : AssetPublicationGuard {
-            std::shared_ptr<const AssetPublicationGuard> source;
-            std::shared_ptr<std::atomic<uint64_t>>       revision;
-            uint64_t                                     expected = 0;
-            std::shared_ptr<std::mutex>                  mutex;
-            std::vector<NativeFileSystemPtr>             roots;
-            std::vector<FilePath>                        inputs;
-            std::string                                  fingerprint;
-            std::vector<ExtraInputRef>                   extraInputs;
-            std::string                                  extraFingerprint;
-            ProductStatus                                CheckConfiguration() const
-            {
-                if (revision->load(std::memory_order_acquire) != expected) {
-                    return {ProductError::Stale, "Cook configuration changed"};
-                }
-                std::string current;
-                if (const auto status = CaptureCookConfiguration(roots, inputs, current); !status) {
-                    return status;
-                }
-                if (current != fingerprint) {
-                    return {ProductError::Stale, "Cook configuration files changed; reload cook_targets.jsonc"};
-                }
-                if (!extraInputs.empty()) {
-                    std::string currentExtra;
-                    if (const auto status = CaptureExtraInputs(extraInputs, currentExtra); !status) {
-                        return status;
-                    }
-                    if (currentExtra != extraFingerprint) {
-                        return {ProductError::Stale, "Additional cook input files changed"};
-                    }
-                }
-                return {};
-            }
-            ProductStatus CheckSource(const Uuid &id, const FileSystemPtr &fs, const FilePath &path) const override
-            {
-                if (const auto status = CheckConfiguration(); !status) {
-                    return status;
-                }
-                return source->CheckSource(id, fs, path);
-            }
-            ProductStatus Acquire(std::unique_ptr<AssetPublicationScope> &scope) const override
-            {
-                struct Scope final : AssetPublicationScope {
-                    std::unique_lock<std::mutex>           lock;
-                    std::unique_ptr<AssetPublicationScope> source;
-                    explicit Scope(std::mutex &m) : lock(m)
-                    {
-                    }
-                };
-                auto held = std::make_unique<Scope>(*mutex);
-                if (const auto status = CheckConfiguration(); !status) {
-                    return status;
-                }
-                auto result = source->Acquire(held->source);
-                if (result && revision->load(std::memory_order_acquire) != expected) {
-                    scope.reset();
-                    return {ProductError::Stale, "Cook configuration changed"};
-                }
-                if (result) {
-                    scope = std::move(held);
-                }
-                return result;
-            }
-        };
-        const auto guard = std::make_shared<ConfigGuard>();
-        guard->source    = request.publication;
-        guard->revision  = configRevision;
-        guard->mutex     = configMutex;
-
-        std::vector<uint8_t> canonicalSettingsBytes;
-        {
-            std::lock_guard<std::mutex>         cfgLock(*configMutex);
-            std::shared_lock<std::shared_mutex> bLock(builderMutex);
-            if (!loadedConfigFilesValid) {
-                return {ProductError::Stale, "Cook configuration changed while loading; reload cook_targets.jsonc"};
-            }
-            guard->expected    = configRevision->load(std::memory_order_acquire);
-            guard->roots       = {engineFs, workSpaceFs};
-            guard->inputs      = {FilePath(CookConfig::CONFIG_FILENAME)};
-            guard->fingerprint = loadedConfigFingerprint;
-
-            const std::string resolvedTarget = target.empty() ? config.ResolveTarget(request.cookJson) : config.ResolveCanonicalTarget(target);
-            request.target                   = resolvedTarget.empty() ? target : resolvedTarget;
-            request.settings                  = config.GetTargetSettings(request.cookJson, request.target);
-
-            const auto bIter = assetBuilderMap.find(request.assetInfo->ext);
-            if (bIter != assetBuilderMap.end() && bIter->second != nullptr) {
-                std::string settingsErr;
-                if (!bIter->second->ResolveSettings(config, request.target, request.cookJson, request.resolvedSettings, settingsErr)) {
-                    return {ProductError::InvalidData, settingsErr};
-                }
-                (void)bIter->second->SerializeCanonicalSettings(request.resolvedSettings, canonicalSettingsBytes);
-            }
-        }
-        {
-            std::shared_lock<std::shared_mutex> bLock(builderMutex);
-            const auto                          bIter = assetBuilderMap.find(request.assetInfo->ext);
-            if (bIter != assetBuilderMap.end() && bIter->second != nullptr) {
-                const auto snapshot = db->CaptureSource(uuid);
-                if (!snapshot.filesystem || !snapshot.source || snapshot.source->path != request.assetInfo->path) {
-                    return {ProductError::Stale, "Cook source changed before build inputs were gathered"};
-                }
-                SourceReadView     view{snapshot.filesystem, request.assetInfo->path, request.assetInfo->mount, uuid, db, request.file};
-                BuildInputManifest manifest;
-                if (const auto status = bIter->second->GatherBuildInputs(view, manifest); !status) {
-                    return status;
-                }
-                std::vector<ExtraInputRef> extra;
-                extra.reserve(manifest.auxiliaryFiles.size() + manifest.upstreamSources.size());
-                for (const auto &aux : manifest.auxiliaryFiles) {
-                    std::string norm;
-                    if (!NormalizeLogicalPath(aux.GetStr(), norm)) {
-                        return {ProductError::InvalidData, "Invalid auxiliary build input path: " + aux.GetStr()};
-                    }
-                    extra.push_back({snapshot.filesystem, FilePath(norm), "aux:" + norm});
-                }
-                for (const auto &srcUuid : manifest.upstreamSources) {
-                    if (!srcUuid || srcUuid == uuid) {
-                        continue;
-                    }
-                    const auto upSnap = db->CaptureSource(srcUuid);
-                    if (!upSnap.filesystem || !upSnap.source) {
-                        continue;
-                    }
-                    extra.push_back({upSnap.filesystem, upSnap.source->path, "src:" + srcUuid.ToString()});
-                }
-                std::sort(extra.begin(), extra.end(), [](const ExtraInputRef &a, const ExtraInputRef &b) { return a.key < b.key; });
-                extra.erase(std::unique(extra.begin(), extra.end(), [](const ExtraInputRef &a, const ExtraInputRef &b) { return a.key == b.key; }),
-                            extra.end());
-                if (!extra.empty()) {
-                    if (const auto status = CaptureExtraInputs(extra, guard->extraFingerprint); !status) {
-                        return status;
-                    }
-                    guard->extraInputs = std::move(extra);
-                }
-                for (const auto &depId : manifest.upstreamProducts) {
-                    if (depId && depId != uuid &&
-                        std::find(request.assetInfo->dependencies.begin(), request.assetInfo->dependencies.end(), depId) ==
-                            request.assetInfo->dependencies.end()) {
-                        request.assetInfo->dependencies.push_back(depId);
-                    }
-                }
-                for (const auto &depId : manifest.upstreamSources) {
-                    if (depId && depId != uuid &&
-                        std::find(request.assetInfo->dependencies.begin(), request.assetInfo->dependencies.end(), depId) ==
-                            request.assetInfo->dependencies.end()) {
-                        request.assetInfo->dependencies.push_back(depId);
-                    }
-                }
-            }
-        }
-        AppendBuildKey(request.inputFingerprint, guard->fingerprint);
-        if (!guard->extraFingerprint.empty()) {
-            AppendBuildKey(request.inputFingerprint, guard->extraFingerprint);
-        }
-        AppendBuildKey(request.inputFingerprint, request.target);
-        if (!canonicalSettingsBytes.empty()) {
-            AppendBuildKey(request.inputFingerprint, AssetDdc::Sha256Hex(canonicalSettingsBytes));
-        }
-        for (const auto &[key, value] : request.settings) {
-            AppendBuildKey(request.inputFingerprint, key);
-            AppendBuildKey(request.inputFingerprint, value);
-        }
-        request.publication   = guard;
-        request.localRevision = std::to_string(guard->expected) + ":" + std::to_string(request.sourceRevision);
-        out                   = std::move(request);
-        return {};
+        RequestCookFor(AssetManager::TryGet(), AssetDataBase::TryGet(), uuid, target, std::move(onFinished));
     }
 
-    void AssetBuilderManager::BuildRequest(const Uuid &uuid, const std::string &target, BuildCompletion onFinished)
+    void AssetBuilderManager::RequestCookFor(AssetManager      *requesterAssets,
+                                             AssetDataBase     *requesterDb,
+                                             const Uuid        &uuid,
+                                             const std::string &target,
+                                             BuildCompletion    onFinished)
     {
-        Uuid owner;
-        if (!AssetDataBase::Get()->GetOwner(uuid, owner)) {
+        AssetManager  *am = requesterAssets != nullptr ? requesterAssets : AssetManager::TryGet();
+        AssetDataBase *db = requesterDb != nullptr ? requesterDb : AssetDataBase::TryGet();
+        if (!uuid || db == nullptr || am == nullptr) {
             EmitBuildResult(MakeBuildFailure(uuid, target, "source or generated child is unavailable"), onFinished);
             return;
         }
-        if (owner != uuid) {
-            BuildRequest(owner, target, [uuid, target, onFinished = std::move(onFinished)](const AssetBuildResult &ownerResult) {
-                auto result = ownerResult;
-                result.uuid = uuid;
-                if (result.retCode == AssetBuildRetCode::SUCCESS &&
-                    (!AssetDataBase::Get()->Exists(uuid) || !AssetManager::Get()->HasProduct(uuid, target))) {
-                    result = MakeBuildFailure(uuid, target, "owner cook did not produce the requested child");
-                }
-                EmitBuildResult(result, onFinished);
-            });
-            return;
-        }
-        AssetBuildRequest request;
-        if (const auto status = PrepareRequest(uuid, target, request); !status) {
-            EmitBuildResult(MakeBuildFailure(uuid, target, status.Describe()), onFinished);
-            return;
-        }
-        BuildRequest(request, std::move(onFinished));
-    }
 
-    void AssetBuilderManager::BuildRequest(const AssetBuildRequest &request, BuildCompletion onFinished)
-    {
-        if (!request.assetInfo) {
-            EmitBuildResult(MakeBuildFailure({}, request.target, "cook request has no source"), onFinished);
+        const std::weak_ptr<int> amLifetime = am->lifetimeToken;
+        Uuid                     ownerUuid  = uuid;
+        const bool               hasOwner   = db->GetOwner(uuid, ownerUuid) && static_cast<bool>(ownerUuid);
+        const Uuid               cookId     = hasOwner ? ownerUuid : uuid;
+
+        if (hasOwner && cookId != uuid) {
+            RequestCookFor(am, db, cookId, target,
+                           [am, amLifetime, db, uuid, onFinished = std::move(onFinished)](const AssetBuildResult &ownerResult) {
+                               auto result = ownerResult;
+                               result.uuid = uuid;
+                               if (result.retCode == AssetBuildRetCode::SUCCESS || result.retCode == AssetBuildRetCode::SKIPPED) {
+                                   const bool hasChild = !amLifetime.expired() && db->Exists(uuid) &&
+                                                         (am->HasProduct(uuid, result.target) ||
+                                                          (!result.target.empty() && !am->FindExplicitBundleFs(result.target) &&
+                                                           am->HasProduct(uuid, {})));
+                                   if (!hasChild) {
+                                       result = MakeBuildFailure(uuid, result.target, "owner cook did not produce the requested child");
+                                   }
+                               }
+                               EmitBuildResult(result, onFinished);
+                           });
             return;
         }
 
-        const auto key = request.assetInfo->uuid.ToString() + "#" + request.target + "#" + request.inputFingerprint + "#" + request.localRevision;
+        std::string canonicalTarget;
+        if (target.empty()) {
+            (void)db->GetTarget(cookId, canonicalTarget);
+        } else {
+            const CookConfig cookCfg = GetCookConfig();
+            canonicalTarget          = cookCfg.ResolveCanonicalTarget(target);
+            if (canonicalTarget.empty()) {
+                canonicalTarget = target;
+            }
+        }
+
+        const auto        srcSnap = db->CaptureSource(cookId);
+        const uint64_t    cfgRev  = GetConfigRevision();
+        const uint64_t    srcRev  = (srcSnap.source && srcSnap.source->revision) ? srcSnap.source->revision->load(std::memory_order_acquire) : 0;
+        const std::string key     = std::to_string(reinterpret_cast<uintptr_t>(am)) + ":" + std::to_string(reinterpret_cast<uintptr_t>(db)) + ":" +
+                                cookId.ToString() + ":" + canonicalTarget + ":" + std::to_string(cfgRev) + ":" + std::to_string(srcRev);
         {
             std::lock_guard<std::mutex> lock(pendingMutex);
             const auto [entry, inserted] = pendingBuilds.try_emplace(key);
@@ -747,24 +567,54 @@ namespace sky {
                 return;
             }
         }
-        const auto executionKey = key + "#" + Uuid::Create().ToString();
-        auto       build        = request;
-        build.assetInfo         = request.assetInfo->Clone();
-        AssetExecutor::Get()->PushCookTask(executionKey, [this, request = std::move(build), key]() {
+
+        const std::string executionKey = "request-cook#" + key + "#" + Uuid::Create().ToString();
+        AssetExecutor::Get()->PushCookTask(executionKey, [this, am, amLifetime, db, cookId, canonicalTarget, key]() {
             AssetBuildResult result = {};
-            result.uuid             = request.assetInfo->uuid;
-            result.target           = request.target;
-            AssetBuilder *builder   = QueryBuilder(request.assetInfo->ext);
-            if (builder == nullptr) {
-                result = MakeBuildFailure(request.assetInfo->uuid, request.target, "no builder for extension '" + request.assetInfo->ext + "'");
+            result.uuid             = cookId;
+            result.target           = canonicalTarget;
+
+            if (amLifetime.expired()) {
+                result = MakeBuildFailure(cookId, canonicalTarget, "asset services unavailable during cook");
             } else {
-                builder->Request(request, result);
-            }
-            if (result.retCode == AssetBuildRetCode::SUCCESS) {
-                if (const bool published = AssetDataBase::Get()->SetBuildDependencies(request); request.publication && !published) {
-                    result = MakeBuildFailure(result.uuid, result.target, "Cook source changed before dependency publication");
+                if (!canonicalTarget.empty()) {
+                    (void)EnsureTargetOutputFs(canonicalTarget, *am);
+                }
+
+                CookSessionOptions opts;
+                opts.target           = canonicalTarget;
+                opts.sourceFilter     = {cookId};
+                opts.useSourceFilter  = true;
+                opts.forceRecook      = false;
+                opts.reconcileOrphans = false;
+                opts.pruneDdc         = false;
+                opts.emitEvents       = false;
+
+                CookEngine              engine(*db, *this, *am, assetDdc);
+                const CookSessionReport report = engine.Run(opts);
+                if (!report.target.empty()) {
+                    result.target = report.target;
+                }
+
+                const auto resIt    = report.sourceResults.find(cookId);
+                const bool sourceOk = resIt != report.sourceResults.end() &&
+                                      (resIt->second == AssetBuildRetCode::SUCCESS || resIt->second == AssetBuildRetCode::SKIPPED);
+                if (sourceOk && report.catalogCommitted && report.failedCount == 0 && !report.hasCycle) {
+                    result.retCode = AssetBuildRetCode::SUCCESS;
+                } else {
+                    result.retCode = AssetBuildRetCode::FAILED;
+                    if (const auto errIt = report.sourceErrors.find(cookId); errIt != report.sourceErrors.end() && !errIt->second.empty()) {
+                        result.error = errIt->second;
+                    } else if (!report.catalogError.empty()) {
+                        result.error = report.catalogError;
+                    } else if (!report.errors.empty()) {
+                        result.error = report.errors.back();
+                    } else {
+                        result.error = "cook failed";
+                    }
                 }
             }
+
             std::vector<BuildCompletion> subscribers;
             {
                 std::lock_guard<std::mutex> lock(pendingMutex);
@@ -776,15 +626,12 @@ namespace sky {
             }
             EmitBuildResult(result, [&subscribers](const AssetBuildResult &completed) {
                 for (const auto &subscriber : subscribers) {
-                    subscriber(completed);
+                    if (subscriber) {
+                        subscriber(completed);
+                    }
                 }
             });
         });
-    }
-
-    void AssetBuilderManager::RequestCook(const Uuid &uuid, const std::string &target, BuildCompletion onFinished)
-    {
-        BuildRequest(uuid, target, std::move(onFinished));
     }
 
 } // namespace sky

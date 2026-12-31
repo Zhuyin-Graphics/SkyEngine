@@ -84,6 +84,8 @@ namespace sky::weather {
             archive.SetError(invalid->message);
             return;
         }
+        if (data.presetAsset != loaded.presetAsset)
+            presetSlot.Reset();
         data = loaded;
     }
 
@@ -91,102 +93,10 @@ namespace sky::weather {
     {
         if (ValidateWeatherVolumeSettings(value))
             return false;
+        if (data.presetAsset != value.presetAsset)
+            presetSlot.Reset();
         data = value;
         return true;
-    }
-
-    void WeatherVolumeComponent::ResetPresetCache() const
-    {
-        cachedPresetId         = {};
-        cachedPresetGeneration = 0;
-        cachedPresetAsset.reset();
-        pendingPresetRequest.reset();
-        presetLoadFailed = false;
-        cachedPresetError.clear();
-    }
-
-    WeatherVolumeComponent::PresetResolveState WeatherVolumeComponent::ResolvePresetAsync(WeatherState &outState, std::string &outError) const
-    {
-        if (!data.presetAsset) {
-            ResetPresetCache();
-            outState = data.state;
-            outError.clear();
-            return PresetResolveState::Ready;
-        }
-
-        auto *manager = AssetManager::Get();
-        if (!manager) {
-            outError = "AssetManager is unavailable";
-            return PresetResolveState::Failed;
-        }
-
-        static const Name presetType(AssetTraits<WeatherPresetAsset>::ASSET_TYPE.data());
-        const uint64_t    presetGen = manager->GetAssetGeneration(data.presetAsset.GetId());
-        if (cachedPresetId != data.presetAsset.GetId()) {
-            ResetPresetCache();
-            cachedPresetId = data.presetAsset.GetId();
-        } else if (cachedPresetGeneration != presetGen) {
-            cachedPresetAsset.reset();
-            pendingPresetRequest.reset();
-            presetLoadFailed = false;
-            cachedPresetError.clear();
-        }
-
-        if (!cachedPresetAsset && !pendingPresetRequest && !presetLoadFailed) {
-            cachedPresetGeneration = presetGen;
-            if (auto existing = manager->FindAsset(data.presetAsset.GetId());
-                existing && existing->GetType() == presetType &&
-                (existing->IsLoaded() || existing->GetStatus() == AssetBase::Status::LOADING)) {
-                cachedPresetAsset = std::move(existing);
-            } else {
-                pendingPresetRequest = manager->LoadAssetAsync(data.presetAsset.GetId(), AssetLoadPolicy::ProductsOnly);
-            }
-        }
-
-        if (pendingPresetRequest) {
-            if (!pendingPresetRequest->IsResolved()) {
-                outError = "WeatherPreset asset is loading";
-                return PresetResolveState::Loading;
-            }
-            AssetPtr raw = pendingPresetRequest->GetAsset();
-            pendingPresetRequest.reset();
-            if (!raw || raw->GetType() != presetType) {
-                presetLoadFailed  = true;
-                cachedPresetError = "WeatherPreset asset could not be loaded";
-                outError          = cachedPresetError;
-                return PresetResolveState::Failed;
-            }
-            cachedPresetAsset = std::move(raw);
-        }
-
-        if (cachedPresetAsset) {
-            const auto status = cachedPresetAsset->GetStatus();
-            if (status == AssetBase::Status::INITIAL || status == AssetBase::Status::LOADING) {
-                outError = "WeatherPreset asset is loading";
-                return PresetResolveState::Loading;
-            }
-            if (status != AssetBase::Status::LOADED) {
-                presetLoadFailed  = true;
-                cachedPresetError = "WeatherPreset asset product is invalid or incomplete";
-                cachedPresetAsset.reset();
-                outError = cachedPresetError;
-                return PresetResolveState::Failed;
-            }
-            const auto &typed = *static_cast<const Asset<WeatherPresetAsset> *>(cachedPresetAsset.get());
-            if (!typed.Data().IsLoadValid()) {
-                presetLoadFailed  = true;
-                cachedPresetError = "WeatherPreset asset product is invalid or incomplete";
-                cachedPresetAsset.reset();
-                outError = cachedPresetError;
-                return PresetResolveState::Failed;
-            }
-            outState = typed.Data().state;
-            outError.clear();
-            return PresetResolveState::Ready;
-        }
-
-        outError = presetLoadFailed && !cachedPresetError.empty() ? cachedPresetError : "WeatherPreset asset could not be loaded";
-        return PresetResolveState::Failed;
     }
 
     ComponentPreparation WeatherVolumeComponent::PrepareForWorld(World &, std::string &error)
@@ -201,21 +111,25 @@ namespace sky::weather {
     ComponentPreparation WeatherVolumeComponent::PollWorldPreparation(std::string &error)
     {
         if (!data.presetAsset) {
+            presetSlot.Reset();
             error.clear();
             return ComponentPreparation::Ready;
         }
-        WeatherState state;
-        switch (ResolvePresetAsync(state, error)) {
-        case PresetResolveState::Ready: return ComponentPreparation::Ready;
-        case PresetResolveState::Loading: return ComponentPreparation::Preparing;
-        case PresetResolveState::Failed: return ComponentPreparation::Failed;
+        presetSlot.Request(data.presetAsset);
+        const auto prep = presetSlot.Poll(data.presetAsset, error);
+        if (prep != ComponentPreparation::Ready)
+            return prep;
+        const auto &loaded = presetSlot.GetLoaded();
+        if (!loaded || !loaded->Data().IsLoadValid()) {
+            error = "WeatherPreset asset product is invalid or incomplete";
+            return ComponentPreparation::Failed;
         }
-        return ComponentPreparation::Failed;
+        return ComponentPreparation::Ready;
     }
 
     void WeatherVolumeComponent::CancelPreparation()
     {
-        ResetPresetCache();
+        presetSlot.Reset();
     }
 
     bool WeatherVolumeComponent::TryAttachToWorld(std::string &error)
@@ -251,7 +165,7 @@ namespace sky::weather {
             WeatherVolumeRegistry::Get()->Detach(attachedWorld, attachedActor, *this);
         attachedWorld = {};
         attachedActor = {};
-        ResetPresetCache();
+        presetSlot.Reset();
     }
 
     WeatherStatus WeatherVolumeComponent::BuildVolume(WeatherVolume &out) const
@@ -271,11 +185,20 @@ namespace sky::weather {
         }
         WeatherState resolvedState = data.state;
         if (data.presetAsset) {
+            presetSlot.Request(data.presetAsset);
             std::string loadError;
-            if (ResolvePresetAsync(resolvedState, loadError) != PresetResolveState::Ready)
+            const auto  prep   = presetSlot.Poll(data.presetAsset, loadError);
+            const auto &loaded = presetSlot.GetLoaded();
+            if (prep != ComponentPreparation::Ready || !loaded || !loaded->Data().IsLoadValid()) {
+                if (loadError.empty()) {
+                    loadError = (prep == ComponentPreparation::Preparing) ? "WeatherPreset asset is loading"
+                                                                          : "WeatherPreset asset product is invalid or incomplete";
+                }
                 return WeatherError{WeatherErrorCode::NOT_READY, std::move(loadError)};
-        } else if (cachedPresetId) {
-            ResetPresetCache();
+            }
+            resolvedState = loaded->Data().state;
+        } else {
+            presetSlot.Reset();
         }
         WeatherVolume volume;
         volume.id            = actor->GetUuid();

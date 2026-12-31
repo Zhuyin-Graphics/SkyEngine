@@ -838,6 +838,33 @@ namespace sky {
             return ReadValue(reader, FindType(id), object, budget, 0) && reader.End();
         }
 
+        bool BuildActorsFromRecords(std::span<const WorldActorAsset>     sourceActors,
+                                    Budget                              &budget,
+                                    std::vector<std::unique_ptr<Actor>> &outActors,
+                                    std::string                         &error)
+        {
+            outActors.reserve(outActors.size() + sourceActors.size());
+            for (const auto &entry : sourceActors) {
+                auto actor = std::make_unique<Actor>(entry.uuid);
+                actor->SetName(entry.name);
+                for (const auto &saved : entry.components) {
+                    auto component = CreateComponent(saved.componentType, error);
+                    if (!component)
+                        return false;
+                    if (component->GetPersistentDataType()->registeredId != saved.dataType)
+                        return Fail(error, "World component data schema mismatch");
+                    if (!Payload(saved.dataType, saved.payload, component->GetPersistentData(), budget, error))
+                        return false;
+                    auto *attached = component.get();
+                    if (!actor->AttachComponent(component))
+                        return Fail(error, "World component attachment failed");
+                    attached->OnSerialized();
+                }
+                outActors.push_back(std::move(actor));
+            }
+            return true;
+        }
+
         bool ActorGroupHierarchy(std::span<const WorldActorAsset> actors, std::set<Uuid> &globalIds, std::string &error)
         {
             std::unordered_map<Uuid, size_t> indices;
@@ -1878,28 +1905,7 @@ namespace sky {
             return false;
         std::vector<std::unique_ptr<Actor>> actors;
         Budget                              budget;
-        const auto buildActors = [&](std::span<const WorldActorAsset> sourceActors, std::vector<std::unique_ptr<Actor>> &outActors) -> bool {
-            for (const auto &entry : sourceActors) {
-                auto actor = std::make_unique<Actor>(entry.uuid);
-                actor->SetName(entry.name);
-                for (const auto &saved : entry.components) {
-                    auto component = CreateComponent(saved.componentType, error);
-                    if (!component)
-                        return false;
-                    if (component->GetPersistentDataType()->registeredId != saved.dataType)
-                        return Fail(error, "World component data schema mismatch");
-                    if (!Payload(saved.dataType, saved.payload, component->GetPersistentData(), budget, error))
-                        return false;
-                    auto *attached = component.get();
-                    if (!actor->AttachComponent(component))
-                        return Fail(error, "World component attachment failed");
-                    attached->OnSerialized();
-                }
-                outActors.push_back(std::move(actor));
-            }
-            return true;
-        };
-        if (!buildActors(data.actors, actors))
+        if (!BuildActorsFromRecords(data.actors, budget, actors, error))
             return false;
         WorldDesc description;
         for (const auto &entry : data.subSystems) {
@@ -1950,30 +1956,7 @@ namespace sky {
                 }
                 auto loader = [cellSnapshot](std::vector<std::unique_ptr<Actor>> &outActors, std::string &loadError) -> bool {
                     Budget cellBudget;
-                    outActors.reserve(cellSnapshot->actors.size());
-                    for (const auto &entry : cellSnapshot->actors) {
-                        auto actor = std::make_unique<Actor>(entry.uuid);
-                        actor->SetName(entry.name);
-                        for (const auto &saved : entry.components) {
-                            auto component = CreateComponent(saved.componentType, loadError);
-                            if (!component) {
-                                return false;
-                            }
-                            if (component->GetPersistentDataType()->registeredId != saved.dataType) {
-                                return Fail(loadError, "World component data schema mismatch");
-                            }
-                            if (!Payload(saved.dataType, saved.payload, component->GetPersistentData(), cellBudget, loadError)) {
-                                return false;
-                            }
-                            auto *attached = component.get();
-                            if (!actor->AttachComponent(component)) {
-                                return Fail(loadError, "World component attachment failed");
-                            }
-                            attached->OnSerialized();
-                        }
-                        outActors.push_back(std::move(actor));
-                    }
-                    return true;
+                    return BuildActorsFromRecords(cellSnapshot->actors, cellBudget, outActors, loadError);
                 };
                 if (!streaming.AddLazyCell(cell.id, cell.desc, std::move(declaredIds), std::move(loader), error)) {
                     return false;

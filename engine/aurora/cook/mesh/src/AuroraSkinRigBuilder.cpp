@@ -7,19 +7,15 @@
 #include <animation/core/AnimationMath.h>
 #include <aurora/adaptor/assets/MeshAsset.h>
 #include <aurora/adaptor/assets/SkinAsset.h>
-#include <aurora/cook/mesh/MeshAssembler.h>
 #include <aurora/cook/mesh/MeshAssetWriter.h>
 #include <aurora/cook/mesh/MeshBuildConfig.h>
-#include <aurora/cook/mesh/MeshOptimizer.h>
 #include <aurora/cook/mesh/MeshProcess.h>
 #include <aurora/cook/mesh/MeshSource.h>
 #include <aurora/cook/procedural/ProceduralMeshRecipe.h>
 #include <core/logger/Logger.h>
 #include <framework/asset/AssetDataBase.h>
 #include <framework/asset/AssetManager.h>
-#include <framework/asset/SourceSnapshot.h>
 
-#include <algorithm>
 #include <map>
 #include <string>
 #include <vector>
@@ -93,10 +89,7 @@ namespace sky::aurora {
             result.error = "sourceMesh UUID not found in AssetDataBase";
             return;
         }
-        FilePtr meshFile = request.snapshot ? request.snapshot->FindUpstreamSourceFile(recipe.sourceMesh) : FilePtr{};
-        if (!meshFile) {
-            meshFile = db->OpenFile(meshSrc->path);
-        }
+        const FilePtr meshFile = OpenUpstreamSource(request, recipe.sourceMesh);
         if (!meshFile) {
             result.error = "failed to open sourceMesh file: " + meshSrc->path.GetStr();
             return;
@@ -260,15 +253,9 @@ namespace sky::aurora {
 
         // 5. Assemble & optimize cooked skinned mesh.
         cook::CookedMesh cooked;
-        if (const auto s = cook::MeshAssembler({&cookSrc, &config, &cooked}).DoWork(); !s) {
+        if (const auto s = cook::AssembleAndOptimizeMesh(cookSrc, config, cooked, recipe.optimize); !s) {
             result.error = s.message;
             return;
-        }
-        if ((config.optimize || config.lodLevels > 1) && recipe.optimize) {
-            if (const auto s = cook::MeshOptimizer({&cooked, &config}).DoWork(); !s) {
-                result.error = s.message;
-                return;
-            }
         }
 
         uint32_t slotCount = 0;
@@ -320,13 +307,12 @@ namespace sky::aurora {
             result.error = "AuroraMesh or AuroraSkin handler unavailable";
             return;
         }
-        const auto meshAsset = std::static_pointer_cast<Asset<Mesh>>(meshProduct);
-        cook::WriteMeshAsset(cooked, meshAsset->Data());
-        if (const auto s = cook::BindMeshMaterials(*meshAsset, materials); !s) {
+        std::vector<Uuid> deps;
+        const auto        meshAsset = std::static_pointer_cast<Asset<Mesh>>(meshProduct);
+        if (const auto s = cook::PopulateMeshBuildProduct(*meshAsset, cooked, materials, &deps); !s) {
             result.error = s.message;
             return;
         }
-        cook::CommitMeshBulk(*meshAsset);
 
         const auto skinAsset          = std::static_pointer_cast<Asset<Skin>>(skinProduct);
         skinAsset->Data().binding     = cookSrc.skin;
@@ -344,10 +330,10 @@ namespace sky::aurora {
                 result.error = "AuroraSkeleton handler unavailable";
                 return;
             }
-            auto &sd                   = std::static_pointer_cast<Asset<Skeleton>>(skelProduct)->Data();
+            auto &sd                        = std::static_pointer_cast<Asset<Skeleton>>(skelProduct)->Data();
             static_cast<SkeletonData &>(sd) = skeletonData;
-            sd.version                 = animation::SkeletonAssetData::CURRENT_VERSION;
-            sd.validation              = AnimationStatus::Ok();
+            sd.version                      = animation::SkeletonAssetData::CURRENT_VERSION;
+            sd.validation                   = AnimationStatus::Ok();
             products.push_back(skelProduct);
         }
 
@@ -356,12 +342,6 @@ namespace sky::aurora {
             return;
         }
 
-        std::vector<Uuid> deps;
-        for (const auto &matId : meshAsset->Data().materials) {
-            if (matId && std::find(deps.begin(), deps.end(), matId) == deps.end()) {
-                deps.push_back(matId);
-            }
-        }
         deps.push_back(recipe.sourceMesh);
         if (recipe.skeleton) {
             deps.push_back(recipe.skeleton);

@@ -5,7 +5,6 @@
 #include "JoltBackend.h"
 #include <core/logger/Logger.h>
 #include <framework/interface/IModule.h>
-#include <framework/serialization/Any.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <jolt/PhysicsSubSystemConfig.h>
@@ -17,14 +16,6 @@
 #endif
 
 namespace sky::phy {
-    static PhysicsStatus ReadConfig(const Any &config, PhysicsWorldDesc &world, PhysicsStepConfig &step)
-    {
-        if (!config) {
-            return PhysicsSubSystemConfig{}.MakeSettings(world, step);
-        }
-        const auto *value = config.GetAsConst<PhysicsSubSystemConfig>();
-        return value ? value->MakeSettings(world, step) : PhysicsStatus{PhysicsError::InvalidArgument, "Unexpected Physics config type"};
-    }
     class JoltPhysicsModule final : public IModule {
     public:
         void RegisterMeta() override
@@ -43,36 +34,37 @@ namespace sky::phy {
         }
         void Start() override
         {
-            auto       &registry = WorldSubSystemRegistry::Get();
-            const auto schema   = registry.GetPersistentSchema(Name(PHYSICS_SYSTEM_NAME.data()), false);
-            if (!schema || schema->configType != TypeInfoObj<PhysicsSubSystemConfig>::Get()->RtInfo() || !schema->makeDefaultConfig ||
-                !schema->validate) {
-                LOG_E("Jolt", "Physics persistent schema is missing; load JoltPhysics.Metadata first");
-                return;
-            }
             if (!PhysicsBackendRegistry::Get().Register(std::move(backend))) {
                 LOG_E("Jolt", "Backend registration failed");
                 return;
             }
-            started = true;
-            auto registration = *schema;
-            registration.factory = [](World &, const Any &config) -> std::unique_ptr<IWorldSubSystem> {
-                PhysicsWorldDesc  desc;
-                PhysicsStepConfig step;
-                auto              status = ReadConfig(config, desc, step);
-                if (!status) {
-                    LOG_E("Jolt", "%s", status.message.c_str());
-                    return nullptr;
-                }
-                auto system = std::make_unique<PhysicsSystem>();
-                if (!system->Init(desc)) {
-                    LOG_E("Jolt", "%s", system->GetLastStatus().message.c_str());
-                    return nullptr;
-                }
-                system->SetStepConfig(step);
-                return system;
-            };
-            worldRegistered = registry.Register(Name(PHYSICS_SYSTEM_NAME.data()), std::move(registration));
+            started         = true;
+            worldRegistered = WorldSubSystemRegistry::Get().RegisterWithSchema<PhysicsSubSystemConfig>(
+                Name(PHYSICS_SYSTEM_NAME.data()),
+                [](World &, const PhysicsSubSystemConfig &config) -> std::unique_ptr<IWorldSubSystem> {
+                    PhysicsWorldDesc  desc;
+                    PhysicsStepConfig step;
+                    const auto        status = config.MakeSettings(desc, step);
+                    if (!status) {
+                        LOG_E("Jolt", "%s", status.message.c_str());
+                        return nullptr;
+                    }
+                    auto system = std::make_unique<PhysicsSystem>();
+                    if (!system->Init(desc)) {
+                        LOG_E("Jolt", "%s", system->GetLastStatus().message.c_str());
+                        return nullptr;
+                    }
+                    system->SetStepConfig(step);
+                    return system;
+                },
+                [](const PhysicsSubSystemConfig &config, std::string &error) {
+                    PhysicsWorldDesc  desc;
+                    PhysicsStepConfig step;
+                    const auto        status = config.MakeSettings(desc, step);
+                    error                    = status.message;
+                    return static_cast<bool>(status);
+                },
+                true);
             if (!worldRegistered) {
                 LOG_E("Jolt", "Physics subsystem registration failed");
                 Shutdown();

@@ -3,10 +3,10 @@
 #include <core/file/FileSystem.h>
 #include <core/util/Uuid.h>
 #include <framework/asset/AssetProduct.h>
-#include <framework/asset/JsonLines.h>
 
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -78,6 +78,7 @@ namespace sky {
         bool FindUuid(const Uuid &uuid, AssetCatalogEntryView &out) const;
         bool GetEntry(const Uuid &uuid, AssetCatalogEntry &out) const;
         bool GetDependencies(const Uuid &uuid, std::vector<AssetCatalogDep> &out) const;
+        void ForEachDependencyEdge(const std::function<void(const Uuid &assetUuid, std::span<const Uuid> deps)> &visitor) const;
 
         uint32_t AssetCount() const;
         uint32_t PathCount() const;
@@ -90,7 +91,6 @@ namespace sky {
 
         void     Upsert(const AssetCatalogEntry &entry);
         bool     SetPath(const Uuid &uuid, std::string_view canonicalPath);
-        void     UpsertPath(std::string_view canonicalPath, const Uuid &uuid, std::string_view fallbackType = "Asset");
         bool     RemovePath(std::string_view canonicalPath);
         bool     RemoveUuid(const Uuid &uuid);
         uint32_t PruneToUuids(const std::unordered_set<Uuid> &keepUuids);
@@ -101,10 +101,10 @@ namespace sky {
     private:
         friend class AssetCatalogCache;
 
-        struct UuidBytesLess {
+        struct UuidBytesComparator {
             bool operator()(const Uuid &a, const Uuid &b) const noexcept
             {
-                return std::memcmp(a.data, b.data, sizeof(Uuid)) < 0;
+                return UuidBytesLess(a, b);
             }
         };
 
@@ -128,13 +128,13 @@ namespace sky {
         void              ReadDependenciesAt(const Layout &layout, uint32_t depOff, uint32_t depCnt, std::vector<AssetCatalogDep> &out) const;
         void              ClearPathConflicts(const Uuid &owner, std::string_view normalizedPath);
 
-        std::vector<uint8_t>                          buffer;
-        bool                                          bufferValid = true;
-        bool                                          editable    = false;
-        std::map<Uuid, AssetCatalogEntry, UuidBytesLess> entries;
+        std::vector<uint8_t>                                buffer;
+        bool                                                bufferValid = true;
+        bool                                                editable    = false;
+        std::map<Uuid, AssetCatalogEntry, UuidBytesComparator> entries;
     };
 
-    // Thread-safe cache of immutable AssetCatalog snapshots keyed by bundle filesystem.
+    // Thread-safe cache of immutable AssetCatalog snapshots keyed by bundle filesystem pointer.
     class AssetCatalogCache {
     public:
         std::shared_ptr<const AssetCatalog> Get(const FileSystemPtr &fs);
@@ -150,8 +150,8 @@ namespace sky {
 
         std::shared_ptr<Slot> GetSlot(const FileSystemPtr &fs);
 
-        std::mutex                                             mutex;
-        std::unordered_map<std::string, std::shared_ptr<Slot>> slots;
+        std::mutex                                                      mutex;
+        std::unordered_map<const IFileSystem *, std::shared_ptr<Slot>>  slots;
     };
 
 } // namespace sky

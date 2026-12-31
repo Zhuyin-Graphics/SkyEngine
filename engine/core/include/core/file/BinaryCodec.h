@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace sky {
@@ -159,6 +160,20 @@ namespace sky {
             }
             out = (count == 0u) ? std::span<const uint8_t>{} : std::span<const uint8_t>(data + offset, count);
             offset += count;
+            return true;
+        }
+
+        bool ReadString(size_t len, std::string &out)
+        {
+            std::span<const uint8_t> slice;
+            if (!ReadSpan(len, slice)) {
+                return false;
+            }
+            if (len == 0u) {
+                out.clear();
+            } else {
+                out.assign(reinterpret_cast<const char *>(slice.data()), slice.size());
+            }
             return true;
         }
 

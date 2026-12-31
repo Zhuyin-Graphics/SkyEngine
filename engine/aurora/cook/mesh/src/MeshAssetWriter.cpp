@@ -4,9 +4,29 @@
 
 #include <aurora/cook/mesh/MeshAssetWriter.h>
 
+#include <aurora/cook/mesh/MeshAssembler.h>
+#include <aurora/cook/mesh/MeshBuildConfig.h>
+#include <aurora/cook/mesh/MeshOptimizer.h>
+
 #include <algorithm>
 
 namespace sky::aurora::cook {
+
+    MeshCookStatus AssembleAndOptimizeMesh(const CookMeshSource  &source,
+                                           const MeshBuildConfig &config,
+                                           CookedMesh            &out,
+                                           bool                   allowOptimize)
+    {
+        if (const auto status = MeshAssembler({&source, &config, &out}).DoWork(); !status) {
+            return status;
+        }
+        if (allowOptimize && (config.optimize || config.lodLevels > 1)) {
+            if (const auto status = MeshOptimizer({&out, &config}).DoWork(); !status) {
+                return status;
+            }
+        }
+        return {};
+    }
 
     MeshCookStatus BindMeshMaterials(Asset<Mesh> &asset, std::span<const Uuid> materials)
     {
@@ -47,6 +67,27 @@ namespace sky::aurora::cook {
         data.vertexData.clear();
         data.indexData.clear();
         data.extraLodIndexData.clear();
+    }
+
+    MeshCookStatus PopulateMeshBuildProduct(Asset<Mesh>           &asset,
+                                            const CookedMesh      &mesh,
+                                            std::span<const Uuid>  materials,
+                                            std::vector<Uuid>     *outDependencies)
+    {
+        asset.ResetDependencies();
+        WriteMeshAsset(mesh, asset.Data());
+        if (const auto status = BindMeshMaterials(asset, materials); !status) {
+            return status;
+        }
+        if (outDependencies != nullptr) {
+            for (const auto &material : asset.Data().materials) {
+                if (material && std::find(outDependencies->begin(), outDependencies->end(), material) == outDependencies->end()) {
+                    outDependencies->push_back(material);
+                }
+            }
+        }
+        CommitMeshBulk(asset);
+        return {};
     }
 
     void WriteMeshAsset(const CookedMesh &mesh, MeshAssetData &out)

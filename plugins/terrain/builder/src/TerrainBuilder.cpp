@@ -166,22 +166,8 @@ namespace sky::builder {
             return;
         }
         terrain::TerrainSourceData source;
-        {
-            auto archive = request.file->ReadAsArchive();
-            if (!archive || !archive->IsOpen()) {
-                result.error = "Failed to open terrain source archive";
-                return;
-            }
-            JsonInputArchive json(*archive);
-            if (!json.GetError().empty()) {
-                result.error = "Malformed terrain JSON: " + json.GetError();
-                return;
-            }
-            json.LoadValueObject(source);
-            if (!json.GetError().empty()) {
-                result.error = "Invalid terrain source data: " + json.GetError();
-                return;
-            }
+        if (!LoadJsonValueObject(request, result, source)) {
+            return;
         }
 
         std::string validationError;

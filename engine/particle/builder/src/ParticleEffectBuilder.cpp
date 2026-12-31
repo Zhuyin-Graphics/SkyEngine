@@ -2,57 +2,18 @@
 
 #include <content/assets/CurveAsset.h>
 #include <content/assets/CurveSource.h>
-#include <core/file/FileUtil.h>
 #include <core/hash/Fnv1a.h>
 #include <framework/asset/AssetBuilder.h>
 #include <framework/asset/AssetBuilderManager.h>
-#include <framework/asset/AssetDataBase.h>
 #include <framework/asset/AssetManager.h>
 #include <particle/ParticleCompiler.h>
 #include <particle/assets/ParticleEffectAsset.h>
 #include <particle/assets/ParticleReflectJson.h>
 
 #include <algorithm>
-#include <fstream>
 #include <string_view>
 
 namespace sky::particle {
-    namespace {
-        bool ResolveCurveAssetForCook(const Uuid &assetId, curve::Curve &outCurve, std::string &error)
-        {
-            if (auto *db = AssetDataBase::Get()) {
-                std::string path;
-                if (db->GetAbsoluteSourcePath(assetId, path)) {
-                    std::ifstream stream(PathFromUtf8(path), std::ios::binary | std::ios::ate);
-                    if (!stream) {
-                        error = "Cannot open referenced curve source: " + path;
-                        return false;
-                    }
-                    const auto size = stream.tellg();
-                    if (size <= 0 || static_cast<uint64_t>(size) > curve::MAX_CURVE_SOURCE_BYTES) {
-                        error = "Referenced curve source size is invalid: " + path;
-                        return false;
-                    }
-                    std::string curveText(static_cast<size_t>(size), '\0');
-                    stream.seekg(0);
-                    if (!stream.read(curveText.data(), static_cast<std::streamsize>(size))) {
-                        error = "Cannot read complete curve source: " + path;
-                        return false;
-                    }
-                    return curve::ParseCurveSource(curveText, outCurve, error);
-                }
-            }
-            if (auto *am = AssetManager::Get()) {
-                if (auto asset = am->FindAsset(assetId); asset && asset->IsLoaded() && asset->GetType() == Name("Curve")) {
-                    outCurve = std::static_pointer_cast<Asset<curve::CurveAsset>>(asset)->Data().curve;
-                    return outCurve.Validate(error);
-                }
-            }
-            error = "Referenced curve asset not found: " + assetId.ToString();
-            return false;
-        }
-    } // namespace
-
     class ParticleEffectBuilder final : public AssetBuilder {
     public:
         const std::vector<std::string> &GetExtensions() const override
@@ -98,8 +59,35 @@ namespace sky::particle {
                 result.error = std::move(error);
                 return;
             }
+            const auto resolveCurve = [this, &request](const Uuid &assetId, curve::Curve &outCurve, std::string &resolveError) -> bool {
+                if (const auto curveFile = OpenUpstreamSource(request, assetId)) {
+                    uint64_t fileSize = 0;
+                    if (curveFile->GetSize(fileSize) && (fileSize == 0 || fileSize > curve::MAX_CURVE_SOURCE_BYTES)) {
+                        resolveError = "Referenced curve source size is invalid: " + assetId.ToString();
+                        return false;
+                    }
+                    std::string curveText;
+                    if (!curveFile->ReadString(curveText)) {
+                        resolveError = "Cannot read referenced curve source: " + assetId.ToString();
+                        return false;
+                    }
+                    if (curveText.empty() || curveText.size() > curve::MAX_CURVE_SOURCE_BYTES) {
+                        resolveError = "Referenced curve source size is invalid: " + assetId.ToString();
+                        return false;
+                    }
+                    return curve::ParseCurveSource(curveText, outCurve, resolveError);
+                }
+                if (auto *am = AssetManager::Get()) {
+                    if (const auto asset = am->FindAsset(assetId); asset && asset->IsLoaded() && asset->GetType() == Name("Curve")) {
+                        outCurve = std::static_pointer_cast<Asset<curve::CurveAsset>>(asset)->Data().curve;
+                        return outCurve.Validate(resolveError);
+                    }
+                }
+                resolveError = "Referenced curve asset not found: " + assetId.ToString();
+                return false;
+            };
             std::vector<Uuid> bakedCurves;
-            if (!ResolveParticleCurveAssets(desc, ResolveCurveAssetForCook, bakedCurves, error)) {
+            if (!ResolveParticleCurveAssets(desc, resolveCurve, bakedCurves, error)) {
                 result.error = std::move(error);
                 return;
             }

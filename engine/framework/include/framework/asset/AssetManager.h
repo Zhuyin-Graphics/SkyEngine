@@ -78,7 +78,6 @@ namespace sky {
         AssetManager();
         ~AssetManager() override;
 
-        void SetWorkFileSystem(const FileSystemPtr &fs);
         // The host must drain loads/callbacks first; metadata handlers and their code leases survive sessions.
         bool     ResetRuntimeState();
         uint64_t GetProductChangeSerial() const
@@ -128,23 +127,26 @@ namespace sky {
         void NotifyProductsPublished(std::span<const Uuid> products, const FileSystemPtr &changedBundleFs = {});
         // Look up the filesystem for a named product bundle (empty key returns first bundle).
         FileSystemPtr GetBundleFileSystem(const ProductBundleKey &key) const;
+        // Look up an explicitly mounted bundle or cook output target matching a non-empty key without fallback.
+        FileSystemPtr FindExplicitBundleFs(const ProductBundleKey &key) const;
         // Remove cooked product files and catalog.bin entries across all writable bundles and notify consumers.
         void RemoveProductsFromWritableBundles(std::span<const Uuid> uuids);
         // Remove a stale logical path mapping from catalog.bin across all writable bundles.
         void RemoveProductPathFromWritableBundles(std::string_view logicalPath);
         void RenameProductPathInWritableBundles(const Uuid &uuid, std::string_view fromPath, std::string_view toPath);
         // Query mounted catalog.bin snapshots without opening product .bin files.
-        bool FindCatalogEntry(const Uuid &uuid, AssetCatalogEntry &out) const;
         bool GetCatalogDependencies(const Uuid &uuid, std::vector<AssetCatalogDep> &out) const;
         // Whether a product for the uuid exists in a specific bundle.
         bool HasProduct(const Uuid &uuid, const ProductBundleKey &bundle) const;
         // Offline inspection validates prefix, header, and full bulk checksum without mutating cache.
-        ProductStatus InspectProduct(const Uuid &uuid, const ProductBundleKey &bundle, AssetProductInspection &out) const;
-        ProductStatus InspectProductOrDefault(const Uuid &uuid, const ProductBundleKey &bundle, AssetProductInspection &out) const
+        ProductStatus
+        InspectProduct(const Uuid &uuid, const ProductBundleKey &bundle, AssetProductInspection &out, bool validatePayload = true) const;
+        ProductStatus
+        InspectProductOrDefault(const Uuid &uuid, const ProductBundleKey &bundle, AssetProductInspection &out, bool validatePayload = true) const
         {
-            auto status = InspectProduct(uuid, bundle, out);
+            auto status = InspectProduct(uuid, bundle, out, validatePayload);
             if (!status && !bundle.empty()) {
-                status = InspectProduct(uuid, {}, out);
+                status = InspectProduct(uuid, {}, out, validatePayload);
             }
             return status;
         }
@@ -186,11 +188,6 @@ namespace sky {
         // Also queries the editor catalog when allowed; resolution never starts a cook or load.
         Uuid     ResolveAssetPath(std::string_view path, AssetLoadPolicy policy = AssetLoadPolicy::AllowCook);
         AssetPtr LoadAssetFromPath(const std::string &path, AssetLoadPolicy policy = AssetLoadPolicy::AllowCook);
-
-        const FileSystemPtr &GetWorkSpaceFS() const
-        {
-            return workSpace;
-        }
 
         template <typename T>
         std::shared_ptr<Asset<T>> LoadAssetFromPath(const std::string &path, AssetLoadPolicy policy = AssetLoadPolicy::AllowCook)
@@ -326,6 +323,7 @@ namespace sky {
             uint64_t             headerSize     = 0;
             uint64_t             bulkSize       = 0;
             uint64_t             headerChecksum = 0;
+            uint64_t             bulkChecksum   = 0;
         };
         ProductStatus PublishProducts(std::span<const EncodedProduct>                     products,
                                       const ProductBundleKey                             &bundleKey,
@@ -334,11 +332,10 @@ namespace sky {
         std::atomic<uint64_t> productChangeSerial{0};
         std::atomic<uint64_t> nextAssetGeneration{1};
         // Weak-tracked by AssetBuilderManager so local AssetManager teardown never leaves dangling pointers.
-        std::shared_ptr<int>  lifetimeToken = std::make_shared<int>(0);
-        FileSystemPtr         workSpace;
-        ISourceCatalog       *sourceCatalog     = nullptr;
-        bool                  compressProducts  = false;
-        CompressionMethod     compressionMethod = CompressionMethod::LZ4;
+        std::shared_ptr<int> lifetimeToken     = std::make_shared<int>(0);
+        ISourceCatalog      *sourceCatalog     = nullptr;
+        bool                 compressProducts  = false;
+        CompressionMethod    compressionMethod = CompressionMethod::LZ4;
 
         mutable std::shared_mutex                                   handlerMutex;
         std::unordered_map<Name, std::unique_ptr<AssetHandlerBase>> assetHandlers;

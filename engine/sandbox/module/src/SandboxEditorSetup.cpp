@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <cctype>
 #include <core/file/FileSystem.h>
-#include <core/file/FileUtil.h>
 #include <core/logger/Logger.h>
 #include <editor/core/EditorCore.h>
 #include <editor/core/actor/EditorActorCreation.h>
@@ -52,6 +51,11 @@ namespace {
 namespace sky::editor {
 
     namespace {
+        std::filesystem::path Utf8ToFsPath(std::string_view value)
+        {
+            return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t *>(value.data()), value.size()));
+        }
+
         bool RasterizeSvg(const std::string &path, uint32_t size, sky::ui::UIImageData &out)
         {
             std::ifstream file(path, std::ios::binary);
@@ -107,7 +111,7 @@ namespace sky::editor {
 
     void SandboxModule::LoadPreferences()
     {
-        preferencePersistence = std::make_shared<PreferencesPersistence>(std::make_shared<FilePreferenceStorage>(PathFromUtf8(PreferencePath())));
+        preferencePersistence = std::make_shared<PreferencesPersistence>(std::make_shared<FilePreferenceStorage>(Utf8ToFsPath(PreferencePath())));
         const auto result     = preferencePersistence->Load(*PreferencePageRegistry::Get());
         if (result.code == PreferenceCode::NotFound) {
             return;
@@ -130,14 +134,13 @@ namespace sky::editor {
             sky::AssetDataBase::Get()->SetLockFileSystem(workFs->CreateSubSystem(".sky/locks", true));
             sky::AssetDataBase::Get()->SetEngineFs(engineFs);
             sky::AssetDataBase::Get()->SetWorkSpaceFs(workFs->CreateSubSystem("assets", true));
-            if (const auto failure = AssetDataBase::Get()->Load(); !failure.Succeeded()) {
+            if (const auto failure = AssetDataBase::Get()->RebuildCacheFromScan(); !failure.Succeeded()) {
                 error = "Failed to scan assets at " + failure.errors.front().path.GetStr() + ": " + failure.errors.front().code.message();
                 sky::AssetDataBase::Get()->Reset();
                 sky::AssetDataBase::Get()->SetWorkSpaceFs({});
                 sky::AssetDataBase::Get()->SetEngineFs({});
                 return false;
             }
-            sky::AssetManager::Get()->SetWorkFileSystem(workFs);
             sky::AssetManager::Get()->SetSourceCatalog(sky::AssetDataBase::Get());
 
             // Cook setup: load engine + project cook_targets.jsonc and mount Intermediate/cooked/<hostPlatform>/.
@@ -171,7 +174,7 @@ namespace sky::editor {
         extensionHost.Add(std::make_unique<DefaultEditorExtension>(panelRegistry));
         extensionHost.RegisterAll();
         projectPreferencePersistence =
-            std::make_shared<PreferencesPersistence>(std::make_shared<FilePreferenceStorage>(PathFromUtf8(project.ConfigsDir()) / "editor.json"));
+            std::make_shared<PreferencesPersistence>(std::make_shared<FilePreferenceStorage>(Utf8ToFsPath(project.ConfigsDir()) / "editor.json"));
         const auto projectSettingsResult = projectPreferencePersistence->Load(ProjectEditorSettings::Get()->Pages());
         const bool defaultsReady         = projectSettingsResult.Succeeded() || projectSettingsResult.code == PreferenceCode::NotFound;
         ProjectEditorSettings::Get()->SetReady(defaultsReady);

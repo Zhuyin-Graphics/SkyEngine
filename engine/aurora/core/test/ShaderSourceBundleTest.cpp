@@ -26,10 +26,6 @@ namespace {
             out.assign(text.begin(), text.end());
             return true;
         }
-        void ReadData(uint64_t, uint64_t, uint8_t *) override
-        {
-            ADD_FAILURE() << "Unexpected raw read";
-        }
         sky::IStreamArchivePtr ReadAsArchive() override
         {
             ADD_FAILURE() << "Unexpected archive read";

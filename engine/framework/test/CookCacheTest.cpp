@@ -641,8 +641,8 @@ TEST(AssetDataBaseStage2Test, CowMoveGhostPruningCookJsonValidationAndProductCle
     ASSERT_TRUE(WriteValidSprdProduct(products, one->uuid, "one-product"));
     ASSERT_TRUE(WriteValidSprdProduct(products, ghost->uuid, "ghost-product"));
     AssetCatalog cat;
-    cat.UpsertPath("one.world", one->uuid, "World");
-    cat.UpsertPath("ghost.world", ghost->uuid, "World");
+    cat.Upsert(AssetCatalogEntry{.uuid = one->uuid, .type = "World", .path = "one.world"});
+    cat.Upsert(AssetCatalogEntry{.uuid = ghost->uuid, .type = "World", .path = "ghost.world"});
     ASSERT_TRUE(AssetCatalog::SaveAtomic(products, cat));
 
     // COW MoveAsset: old AssetSourcePtr stays immutable while new lookup sees new path + ext;

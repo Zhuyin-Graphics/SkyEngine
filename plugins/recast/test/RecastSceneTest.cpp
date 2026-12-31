@@ -69,7 +69,6 @@ namespace {
             auto *database = AssetDataBase::Get();
             database->SetWorkSpaceFs(source);
             AssetManager::Get()->SetSourceCatalog(database);
-            AssetManager::Get()->SetWorkFileSystem(new NativeFileSystem(FilePath(project)));
             NativeFileSystemPtr products = new NativeFileSystem(FilePath(project / "products" / "common"));
             AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(products, "common"));
             AssetManager::Get()->RefreshProductIndex();

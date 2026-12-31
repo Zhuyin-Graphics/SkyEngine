@@ -1,10 +1,12 @@
 #include <animation/builder/GraphBuilder.h>
 
+#include "AnimationBuilderCommon.h"
+
 #include <animation/assets/AnimationAsset.h>
 #include <animation/assets/GraphAsset.h>
 #include <animation/assets/SkeletonAsset.h>
-#include <framework/asset/AssetBuilderManager.h>
-#include <framework/asset/AssetDataBase.h>
+
+#include <algorithm>
 
 namespace sky::animation {
 
@@ -76,43 +78,20 @@ namespace sky::animation {
             return;
         }
 
-        if (auto *db = AssetDataBase::Get()) {
-            auto verifyDep = [&](const Uuid &id, std::string_view expectedType) -> bool {
-                if (!id) {
-                    return false;
-                }
-                if (const auto src = db->FindAsset(id)) {
-                    if (auto *b = AssetBuilderManager::Get()->QueryBuilder(src->ext)) {
-                        return b->QueryType(src->ext) == expectedType;
-                    }
-                    if (src->ext == ".skeleton") {
-                        return expectedType == AssetTraits<Skeleton>::ASSET_TYPE;
-                    }
-                    if (src->ext == ".anim") {
-                        return expectedType == AssetTraits<AnimationClip>::ASSET_TYPE;
-                    }
-                    return false;
-                }
-                GeneratedAssetRecord rec;
-                if (db->GetGenerated(id, rec)) {
-                    return rec.active && rec.type == expectedType;
-                }
-                return false;
-            };
-
-            if (!verifyDep(cooked.definition.skeleton, AssetTraits<Skeleton>::ASSET_TYPE)) {
+        if (AssetDataBase::Get() != nullptr) {
+            if (!VerifyAnimationAssetDependencyType(cooked.definition.skeleton, AssetTraits<Skeleton>::ASSET_TYPE, true)) {
                 result.error = "graph references missing or wrong type skeleton dependency";
                 return;
             }
             for (const auto &node : cooked.definition.nodes) {
                 if (node.kind == GraphNodeKind::Clip) {
-                    if (!verifyDep(node.clip, AssetTraits<AnimationClip>::ASSET_TYPE)) {
+                    if (!VerifyAnimationAssetDependencyType(node.clip, AssetTraits<AnimationClip>::ASSET_TYPE, true)) {
                         result.error = "graph Clip node '" + node.name + "' references missing or wrong type AnimationClip";
                         return;
                     }
                 } else if (node.kind == GraphNodeKind::BlendSpace1D || node.kind == GraphNodeKind::BlendSpace2D) {
                     for (const auto &s : node.samples) {
-                        if (!verifyDep(s.clip, AssetTraits<AnimationClip>::ASSET_TYPE)) {
+                        if (!VerifyAnimationAssetDependencyType(s.clip, AssetTraits<AnimationClip>::ASSET_TYPE, true)) {
                             result.error = "graph BlendSpace node '" + node.name + "' references missing or wrong type AnimationClip";
                             return;
                         }

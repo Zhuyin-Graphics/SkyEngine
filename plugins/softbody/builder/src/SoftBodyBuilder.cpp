@@ -2,6 +2,7 @@
 
 #include <framework/asset/AssetDataBase.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/asset/SourceSnapshot.h>
 #include <softbody/assets/SoftBodyAsset.h>
 #include <softbody/assets/SoftBodyRecipe.h>
 
@@ -37,22 +38,13 @@ namespace sky::softbody {
             result.error = "Softbody recipe source or identity is unavailable";
             return;
         }
-        const auto archive = request.file->ReadAsArchive();
-        if (!archive) {
-            result.error = "Softbody recipe cannot be opened";
-            return;
-        }
-        auto &stream = archive->GetStream();
-        stream.seekg(0, std::ios::end);
-        const auto length = stream.tellg();
-        if (length <= 0 || length > 1024 * 1024) {
-            result.error = "Softbody recipe exceeds its size limit";
-            return;
-        }
-        stream.seekg(0, std::ios::beg);
-        std::string text(static_cast<size_t>(length), '\0');
-        if (!archive->LoadRaw(text.data(), text.size())) {
+        std::string text;
+        if (!request.file->ReadString(text)) {
             result.error = "Softbody recipe read failed";
+            return;
+        }
+        if (text.empty() || text.size() > 1024u * 1024u) {
+            result.error = "Softbody recipe exceeds its size limit";
             return;
         }
         SoftBodyRecipe recipe;
@@ -70,15 +62,28 @@ namespace sky::softbody {
             return;
         }
         auto                *database = AssetDataBase::Get();
-        const auto           original = database->FindAsset(recipe.source);
-        const auto           file     = original ? database->OpenFile(original) : FilePtr{};
+        const auto           original = database ? database->FindAsset(recipe.source) : AssetSourcePtr{};
+        const auto           file     = OpenUpstreamSource(request, recipe.source);
         std::vector<uint8_t> bytes;
         if (!file || !file->ReadBin(bytes)) {
             result.error = "Original mesh source cannot be read";
             return;
         }
+        std::string sourceExt = original ? original->ext : std::string{};
+        if (sourceExt.empty() && request.snapshot) {
+            for (const auto &[id, snapFile] : request.snapshot->upstreamSources) {
+                if (id == recipe.source) {
+                    sourceExt = snapFile.mountRelativePath.Extension();
+                    break;
+                }
+            }
+        }
+        if (!database || sourceExt.empty()) {
+            result.error = "Original mesh source cannot be read";
+            return;
+        }
         std::vector<phy::AuthoringMeshSource> sources;
-        if (const auto status = compiler->Load(bytes, original->ext, sources); !status) {
+        if (const auto status = compiler->Load(bytes, sourceExt, sources); !status) {
             result.error = status.message;
             return;
         }

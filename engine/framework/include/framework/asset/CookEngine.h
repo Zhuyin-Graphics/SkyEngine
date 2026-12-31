@@ -53,9 +53,11 @@ namespace sky {
         bool                                  hasCycle             = false;
         bool                                  catalogCommitted     = false;
         std::string                           catalogError;
-        std::vector<Uuid>                     cycleNodes;
-        std::vector<std::string>              errors;
-        std::unordered_map<Uuid, std::string> cookKeys;
+        std::vector<Uuid>                                 cycleNodes;
+        std::vector<std::string>                          errors;
+        std::unordered_map<Uuid, std::string>             cookKeys;
+        std::unordered_map<Uuid, AssetBuildRetCode>       sourceResults;
+        std::unordered_map<Uuid, std::string>             sourceErrors;
 
         bool Succeeded() const
         {

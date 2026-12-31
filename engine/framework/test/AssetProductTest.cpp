@@ -262,7 +262,6 @@ TEST_F(AssetProductTest, RuntimeResetPreservesHandlersAndDropsSessionProducts)
 {
     AssetManager manager;
     manager.RegisterAssetHandler("ProductTest", new ProductTestHandler);
-    manager.SetWorkFileSystem(fs);
     manager.AddAssetProductBundle(new AssetProductBundle(fs, "test"));
     ASSERT_TRUE(manager.SaveAsset(Build(manager, mesh, 42), "test"));
     const auto first = manager.LoadAsset(mesh, AssetLoadPolicy::ProductsOnly);
@@ -272,7 +271,6 @@ TEST_F(AssetProductTest, RuntimeResetPreservesHandlersAndDropsSessionProducts)
     ASSERT_TRUE(first->IsLoaded());
     const auto serial = manager.GetProductChangeSerial();
     ASSERT_TRUE(manager.ResetRuntimeState());
-    EXPECT_EQ(manager.GetWorkSpaceFS(), nullptr);
     EXPECT_EQ(manager.FindAsset(mesh), nullptr);
     EXPECT_FALSE(manager.HasProduct(mesh, "test"));
     EXPECT_GT(manager.GetProductChangeSerial(), serial);
@@ -1062,8 +1060,10 @@ TEST_F(AssetProductTest, SprdV3CompressionThresholdDepFlagsBulkValidationAndCata
     EXPECT_EQ(insp.dependencies[1], skin);
     EXPECT_EQ(insp.dependencyFlags[1], ASSET_DEP_FLAG_SOFT);
 
+    AssetCatalog      cat;
     AssetCatalogEntry catEntry;
-    ASSERT_TRUE(manager.FindCatalogEntry(owner, catEntry));
+    ASSERT_TRUE(AssetCatalog::Load(fs, cat));
+    ASSERT_TRUE(cat.GetEntry(owner, catEntry));
     EXPECT_EQ(catEntry.type, "ProductTest");
     EXPECT_EQ(catEntry.bulkSize, sizeof(uint32_t));
     std::vector<AssetCatalogDep> catDeps;

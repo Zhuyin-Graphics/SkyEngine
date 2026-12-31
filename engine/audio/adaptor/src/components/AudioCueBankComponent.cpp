@@ -70,10 +70,7 @@ namespace sky {
         }
         for (const Uuid &id : wanted) {
             auto &entry = clipCache[id];
-            if (!entry.clip && !entry.slot.HasPending()) {
-                entry.slot.Request(id);
-                entry.slot.InvalidateApplied();
-            }
+            entry.slot.Request(id);
         }
         PollClipAssets();
     }
@@ -84,9 +81,6 @@ namespace sky {
             return;
         }
         for (auto &[id, entry] : clipCache) {
-            if (entry.clip) {
-                continue;
-            }
             entry.slot.ConsumeIfReady([&entry](const AudioClipAssetPtr &loaded) {
                 entry.clip = CreateAudioClipFromAsset(loaded);
             });

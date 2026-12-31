@@ -80,11 +80,6 @@ namespace sky {
         }
     }
 
-    void AssetManager::SetWorkFileSystem(const FileSystemPtr &fs)
-    {
-        workSpace = fs;
-    }
-
     bool AssetManager::ResetRuntimeState()
     {
         std::vector<FilePath> writableRoots;
@@ -124,7 +119,6 @@ namespace sky {
                 bulkIo->SweepStaleGenerations(root);
             }
         }
-        workSpace.Reset(nullptr);
         sourceCatalog     = nullptr;
         compressProducts  = DefaultProductCompression();
         compressionMethod = CompressionMethod::LZ4;
@@ -318,6 +312,7 @@ namespace sky {
 
     void AssetManager::OnCookFinished(const AssetBuildResult &result)
     {
+        const bool        cookSucceeded = (result.retCode == AssetBuildRetCode::SUCCESS || result.retCode == AssetBuildRetCode::SKIPPED);
         std::vector<Uuid> members;
         std::vector<Uuid> unnotified;
         {
@@ -331,7 +326,7 @@ namespace sky {
             for (const auto &[id, job] : pendingJobs) {
                 if (job.owner == result.uuid && job.targets.contains(result.target)) {
                     members.push_back(id);
-                    if (result.retCode == AssetBuildRetCode::SUCCESS) {
+                    if (cookSucceeded) {
                         if (GetAssetGenerationLocked(id) == job.dispatchGeneration) {
                             unnotified.push_back(id);
                         }
@@ -348,7 +343,7 @@ namespace sky {
         if (sourceCatalog) {
             sourceCatalog->RefreshOwner(result.uuid);
         }
-        if (result.retCode == AssetBuildRetCode::SUCCESS && !unnotified.empty()) {
+        if (cookSucceeded && !unnotified.empty()) {
             RefreshProductIndex();
             NotifyProductsChanged(unnotified);
         }
@@ -362,7 +357,7 @@ namespace sky {
     void AssetManager::CompleteCookMember(const AssetBuildResult &result)
     {
         constexpr int  MAX_GENERATION_RETRIES = 4;
-        const bool     cookSucceeded          = result.retCode == AssetBuildRetCode::SUCCESS;
+        const bool     cookSucceeded          = (result.retCode == AssetBuildRetCode::SUCCESS || result.retCode == AssetBuildRetCode::SKIPPED);
         const bool     sourceExists           = !sourceCatalog || sourceCatalog->Exists(result.uuid);
         AssetLoadError failError              = cookSucceeded ? AssetLoadError::MissingProduct : AssetLoadError::CookFailed;
 
@@ -663,7 +658,8 @@ namespace sky {
         return created;
     }
 
-    ProductStatus AssetManager::InspectProduct(const Uuid &uuid, const ProductBundleKey &bundle, AssetProductInspection &out) const
+    ProductStatus
+    AssetManager::InspectProduct(const Uuid &uuid, const ProductBundleKey &bundle, AssetProductInspection &out, bool validatePayload) const
     {
         const auto bundleFs = GetBundleFs(bundle);
         if (!uuid || !bundleFs) {
@@ -678,7 +674,7 @@ namespace sky {
             return status;
         }
         inspected.bulkFile = file;
-        {
+        if (validatePayload) {
             std::shared_lock<std::shared_mutex> hLock(handlerMutex);
             const auto                          found = assetHandlers.find(Name(inspected.type.c_str()));
             if (found != assetHandlers.end() && found->second && inspected.payload) {
@@ -985,12 +981,18 @@ namespace sky {
 
         // Per-UUID slot mutex & table entry are now released before cook submission or async decode.
         if (cookDispatch.schedule) {
-            const Uuid requestId = cookDispatch.requestId;
-            AssetBuilderManager::Get()->BuildRequest(cookDispatch.owner, cookDispatch.target, [this, requestId](const AssetBuildResult &value) {
-                auto result      = value;
-                result.requestId = requestId;
-                OnCookFinished(result);
-            });
+            const Uuid               requestId = cookDispatch.requestId;
+            const std::weak_ptr<int> weakLife  = lifetimeToken;
+            AssetDataBase           *reqDb     = sourceCatalog != nullptr ? sourceCatalog->AsAssetDataBase() : nullptr;
+            AssetBuilderManager::Get()->RequestCookFor(
+                this, reqDb, cookDispatch.owner, cookDispatch.target, [this, weakLife, requestId](const AssetBuildResult &value) {
+                    if (weakLife.expired()) {
+                        return;
+                    }
+                    auto result      = value;
+                    result.requestId = requestId;
+                    OnCookFinished(result);
+                });
             return asset;
         }
 
@@ -1054,6 +1056,23 @@ namespace sky {
         });
     }
 
+    FileSystemPtr AssetManager::FindExplicitBundleFs(const ProductBundleKey &key) const
+    {
+        if (key.empty()) {
+            return {};
+        }
+        std::shared_lock<std::shared_mutex> bLock(bundleMutex);
+        for (const auto &bundle : bundles) {
+            if (bundle && bundle->GetKey() == key) {
+                return bundle->GetFileSystem();
+            }
+        }
+        if (const auto it = cookOutputTargets.find(key); it != cookOutputTargets.end()) {
+            return it->second;
+        }
+        return {};
+    }
+
     FileSystemPtr AssetManager::GetBundleFs(const ProductBundleKey &target) const
     {
         std::shared_lock<std::shared_mutex> bLock(bundleMutex);
@@ -1092,20 +1111,6 @@ namespace sky {
             resolved = id;
         }
         return resolved;
-    }
-
-    bool AssetManager::FindCatalogEntry(const Uuid &uuid, AssetCatalogEntry &out) const
-    {
-        if (!uuid) {
-            return false;
-        }
-        for (const auto &bundleFs : SnapshotBundleFileSystems()) {
-            const auto snapshot = productCatalogs.Get(bundleFs);
-            if (snapshot && snapshot->GetEntry(uuid, out)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     bool AssetManager::GetCatalogDependencies(const Uuid &uuid, std::vector<AssetCatalogDep> &out) const
@@ -1192,8 +1197,6 @@ namespace sky {
 
     void AssetManager::BuildDependencyGraph(AssetDependencyGraph &graph) const
     {
-        graph.Clear();
-
         std::unordered_set<Uuid> cataloged;
         for (const auto &bundleFs : SnapshotBundleFileSystems()) {
             const auto snapshot = productCatalogs.Get(bundleFs);

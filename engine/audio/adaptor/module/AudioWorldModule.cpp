@@ -34,13 +34,13 @@ namespace sky {
             if (manager == nullptr || !manager->IsModuleInitialized("Audio.Metadata")) {
                 return false;
             }
-            auto                       nextHost = std::make_unique<AudioWorldHost>();
-            WorldSubSystemRegistration registration;
-            registration.factory = [this](World &, const Any &) { return host->CreateSystem(); };
-            if (!WorldSubSystemRegistry::Get().Register(Name(AudioSystem::NAME.data()), std::move(registration))) {
+            auto nextHost = std::make_unique<AudioWorldHost>();
+            host          = std::move(nextHost);
+            if (!WorldSubSystemRegistry::Get().RegisterConfiglessWithSchema(
+                    Name(AudioSystem::NAME.data()), [this](World &) { return host ? host->CreateSystem() : nullptr; })) {
+                host.reset();
                 return false;
             }
-            host = std::move(nextHost);
             return true;
         }
 

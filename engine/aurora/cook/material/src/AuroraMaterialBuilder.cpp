@@ -7,9 +7,7 @@
 #include <aurora/adaptor/assets/MaterialAsset.h>
 #include <aurora/adaptor/assets/MaterialReflection.h>
 
-#include <core/archive/MemoryStreamArchive.h>
 #include <core/logger/Logger.h>
-#include <framework/serialization/JsonArchive.h>
 
 #include <string>
 #include <vector>
@@ -26,32 +24,23 @@ namespace sky::aurora {
     void AuroraMaterialBuilder::Request(const AssetBuildRequest &request, AssetBuildResult &result)
     {
         result.retCode = AssetBuildRetCode::FAILED;
-        if (request.file == nullptr) {
-            result.error = "no source file";
+        MaterialAssetData data;
+        if (!LoadJsonValueObject(request, result, data)) {
             return;
         }
-        std::string json;
-        request.file->ReadString(json);
-        sky::IMemoryArchive   memory(json.data(), json.size());
-        sky::JsonInputArchive archive(memory);
+        if (!ValidateMaterialAssetData(data, result.error)) {
+            return;
+        }
 
-        auto asset = CreateProduct<Material>(request, result);
+        const auto asset = CreateProduct<Material>(request, result);
         if (!asset) {
             return;
         }
 
         asset->ResetDependencies();
-        MaterialAssetData data;
-        archive.LoadValueObject(data);
-        if (!archive.GetError().empty()) {
-            result.error = archive.GetError();
-            return;
-        }
-        if (!ValidateMaterialAssetData(data, result.error))
-            return;
         asset->Data() = std::move(data);
 
-        for (auto &property : asset->Data().properties) {
+        for (const auto &property : asset->Data().properties) {
             if (IsTextureProperty(property.type)) {
                 if (const Uuid *texture = std::get_if<Uuid>(&property.value); texture != nullptr) {
                     AddRuntimeDependency(asset, *texture);
@@ -60,8 +49,9 @@ namespace sky::aurora {
         }
 
         FinishProduct(asset, request, result);
-        if (result.retCode != AssetBuildRetCode::SUCCESS)
+        if (result.retCode != AssetBuildRetCode::SUCCESS) {
             return;
+        }
         LOG_I(TAG, "built material '%s' (%u techniques, %u properties)", request.assetInfo->path.GetStr().c_str(),
               static_cast<uint32_t>(asset->Data().techniques.size()), static_cast<uint32_t>(asset->Data().properties.size()));
     }

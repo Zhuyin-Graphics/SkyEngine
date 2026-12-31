@@ -20,7 +20,7 @@ namespace sky::animation {
 
         bool IsLoadValid() const noexcept
         {
-            return static_cast<bool>(validation);
+            return static_cast<bool>(validation) && !boneData.empty();
         }
 
         void Save(BinaryOutputArchive &ar) const;

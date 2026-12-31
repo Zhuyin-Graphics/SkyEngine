@@ -103,45 +103,14 @@ namespace sky {
             if (!fs || fs->IsReadOnly()) {
                 return;
             }
-            const std::string rootStr = fs->GetPath().GetStr();
-            if (!rootStr.empty()) {
-                const std::filesystem::path root = ToNativeFsPath(std::filesystem::path(rootStr));
-                std::error_code             ec;
-                if (!std::filesystem::is_directory(root, ec) || ec) {
-                    return;
+            std::vector<FilePath> toRemove;
+            asset_io::ForEachBundleRegularFile(fs, [&](const FilePath &rel) {
+                if (rel.GetStr().ends_with(".bak")) {
+                    toRemove.push_back(rel);
                 }
-                std::vector<FilePath> toRemove;
-                for (std::filesystem::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-                    std::error_code entryEc;
-                    if (it->is_directory(entryEc) && !entryEc) {
-                        if (it->path().filename() == ".bulk_gen") {
-                            it.disable_recursion_pending();
-                        }
-                        continue;
-                    }
-                    if (!it->is_regular_file(entryEc) || entryEc) {
-                        continue;
-                    }
-                    if (it->path().filename().string().ends_with(".bak")) {
-                        std::error_code relEc;
-                        const auto      rel = std::filesystem::relative(it->path(), root, relEc);
-                        if (!relEc && !rel.empty()) {
-                            toRemove.emplace_back(rel.generic_string());
-                        }
-                    }
-                }
-                for (const auto &rel : toRemove) {
-                    (void)fs->RemoveFile(rel);
-                }
-                return;
-            }
-            std::vector<std::string> files;
-            if (fs->ListFiles(files)) {
-                for (const auto &f : files) {
-                    if (f.ends_with(".bak")) {
-                        (void)fs->RemoveFile(FilePath(f));
-                    }
-                }
+            });
+            for (const auto &rel : toRemove) {
+                (void)fs->RemoveFile(rel);
             }
         }
 
@@ -149,10 +118,11 @@ namespace sky {
         void UnpackEncodedPrefix(EncodedT &output)
         {
             if (output.bytes.size() >= ASSET_PRODUCT_HEADER_BYTES) {
-                output.flags          = asset_io::ReadU32LE(output.bytes.data() + 8);
-                output.headerSize     = asset_io::ReadU64LE(output.bytes.data() + 32);
-                output.headerChecksum = asset_io::ReadU64LE(output.bytes.data() + 40);
-                output.bulkSize       = asset_io::ReadU64LE(output.bytes.data() + 48);
+                output.flags          = ReadU32LE(output.bytes.data() + 8);
+                output.headerSize     = ReadU64LE(output.bytes.data() + 32);
+                output.headerChecksum = ReadU64LE(output.bytes.data() + 40);
+                output.bulkSize       = ReadU64LE(output.bytes.data() + 48);
+                output.bulkChecksum   = ReadU64LE(output.bytes.data() + 56);
             }
         }
 
@@ -201,6 +171,15 @@ namespace sky {
         for (const auto &issue : recovery) {
             result += "; " + issue.stage + " at " + issue.path.GetStr() + ": " + issue.status.message;
         }
+        return result;
+    }
+
+    AssetFileWriteResult SaveAtomic(const FileSystemPtr &fs, const FilePath &path, const std::string &text)
+    {
+        AssetFileWriteResult result;
+        const auto           bytes = std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(text.data()), text.size());
+        // Preserve failed exclusive-write files for recovery rather than removing unowned paths.
+        asset_io::SaveBytesAtomic(fs, path, bytes, &result.status, &result.recovery, "write-temporary", "remove-temporary", false);
         return result;
     }
 
@@ -614,10 +593,23 @@ namespace sky {
             }
         }
 
+        const auto activeWave    = ScopedCookWavePublication::Active();
+        const bool matchesWaveFs = (activeWave.targetFs != nullptr && activeWave.targetFs == filesystem.Get());
+        const auto effectivePub  = (!publication && matchesWaveFs) ? activeWave.guard : publication;
+        auto      *effectiveSink = (effectivePub && effectivePub->batchSink != nullptr)
+                                       ? effectivePub->batchSink
+                                       : ((matchesWaveFs && activeWave.guard) ? activeWave.guard->batchSink : nullptr);
+
         // Short critical section: guard check -> product.lock -> crash recovery -> backups -> atomic renames -> catalog.bin.
         std::unique_ptr<AssetPublicationScope> sourceScope;
-        if (publication) {
-            if (const auto status = publication->Acquire(sourceScope); !status) {
+        if (effectivePub) {
+            if (const auto status = effectivePub->Acquire(sourceScope); !status) {
+                return cleanupStaging(status);
+            }
+        }
+        std::unique_ptr<AssetPublicationScope> waveGuardScope;
+        if (matchesWaveFs && activeWave.guard && activeWave.guard.get() != effectivePub.get()) {
+            if (const auto status = activeWave.guard->Acquire(waveGuardScope); !status) {
                 return cleanupStaging(status);
             }
         }
@@ -630,6 +622,8 @@ namespace sky {
             return cleanupStaging(recovered);
         }
 
+        const bool deferCatalogToBatch = (effectiveSink != nullptr);
+
         struct PathSelection {
             std::string canonical;
             Uuid        product;
@@ -639,7 +633,7 @@ namespace sky {
             bool        known    = false;
         };
         std::vector<PathSelection> selections;
-        if (sourceCatalog) {
+        if (!deferCatalogToBatch && sourceCatalog) {
             productCatalogs.Invalidate(filesystem);
             const auto initial = productCatalogs.Get(filesystem);
             for (const auto &product : products) {
@@ -789,9 +783,42 @@ namespace sky {
             ++replaced;
         }
 
+        if (deferCatalogToBatch) {
+            for (const auto &product : products) {
+                CapturedCookProduct captured;
+                captured.uuid            = product.uuid;
+                captured.type            = product.type;
+                captured.flags           = product.flags;
+                captured.headerSize      = product.headerSize;
+                captured.bulkSize        = product.bulkSize;
+                captured.headerChecksum  = product.headerChecksum;
+                captured.bulkChecksum    = product.bulkChecksum;
+                captured.dependencies    = product.dependencies;
+                captured.dependencyFlags = product.dependencyFlags;
+                captured.bytes           = product.bytes;
+                effectiveSink->Record(std::move(captured));
+            }
+            (void)cleanupTxnAndBackups(nullptr);
+            productCatalogs.Invalidate(filesystem);
+            lock.reset();
+            waveGuardScope.reset();
+            sourceScope.reset();
+            {
+                std::lock_guard<std::mutex> depLock(slotMutex);
+                for (const auto &product : products) {
+                    UpdateRegisteredDepsLocked(product.uuid, product.dependencies);
+                    if (!pendingJobs.contains(product.uuid)) {
+                        assets.erase(product.uuid);
+                    }
+                }
+            }
+            return {ProductError::None, {}, AssetCommitState::Committed};
+        }
+
         const auto finalizeCommitted = [&](std::vector<AssetRecoveryIssue> *outRecovery) {
             (void)cleanupTxnAndBackups(outRecovery);
             lock.reset();
+            waveGuardScope.reset();
             sourceScope.reset();
             {
                 std::lock_guard<std::mutex> depLock(slotMutex);

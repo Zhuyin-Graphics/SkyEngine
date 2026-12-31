@@ -23,7 +23,6 @@ namespace sky {
         virtual void OnAssetLoaded() {}
         virtual void OnAssetLoadFinished(AssetBase::Status status, AssetLoadError error) {}
         virtual void OnAssetReload() {}
-        virtual void OnAssetReset() {}
     };
     using AssetEvent = Event<IAssetEvent>;
 

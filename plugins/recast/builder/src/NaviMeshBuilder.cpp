@@ -17,10 +17,12 @@
 #include <content/scene/SceneLayer.h>
 #include <content/scene/SceneStage.h>
 #include <content/scene/SceneWorldCompiler.h>
+#include <core/archive/MemoryStreamArchive.h>
 #include <core/file/FileSystem.h>
 #include <core/name/Name.h>
 #include <framework/asset/AssetDataBase.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/asset/SourceSnapshot.h>
 #include <framework/serialization/BinaryArchive.h>
 #include <framework/serialization/JsonArchive.h>
 #include <framework/world/TransformComponent.h>
@@ -347,16 +349,17 @@ namespace sky::builder {
         if (!view.filesystem) {
             return {ProductError::InvalidData, "Navigation build input view has no filesystem"};
         }
-        auto file = view.primaryFile ? view.primaryFile : view.filesystem->OpenFile(view.logicalPath);
+        const auto file = view.primaryFile ? view.primaryFile : view.filesystem->OpenFile(view.logicalPath);
         if (!file) {
             return {ProductError::NotFound, "Navigation source file cannot be opened"};
         }
-        auto archive = file->ReadAsArchive();
-        if (!archive || !archive->IsOpen()) {
+        std::string jsonText;
+        if (!file->ReadString(jsonText)) {
             return {ProductError::IOError, "Navigation source archive cannot be opened"};
         }
+        IMemoryArchive         memory(jsonText.data(), jsonText.size());
         ai::NaviMeshSourceData source;
-        JsonInputArchive       json(*archive);
+        JsonInputArchive       json(memory);
         json.LoadValueObject(source);
         if (!json.GetError().empty() || source.scene.empty()) {
             return {ProductError::InvalidData, json.GetError().empty() ? "Navigation source requires a scene path" : json.GetError()};
@@ -405,18 +408,8 @@ namespace sky::builder {
             return;
         }
         ai::NaviMeshSourceData source;
-        {
-            auto archive = request.file->ReadAsArchive();
-            if (!archive || !archive->IsOpen()) {
-                result.error = "Failed to open navigation source file";
-                return;
-            }
-            JsonInputArchive json(*archive);
-            json.LoadValueObject(source);
-            if (!json.GetError().empty()) {
-                result.error = json.GetError();
-                return;
-            }
+        if (!LoadJsonValueObject(request, result, source)) {
+            return;
         }
 
         if (source.exportMode >= static_cast<uint32_t>(ai::NaviMeshExportMode::END)) {
@@ -428,14 +421,15 @@ namespace sky::builder {
             return;
         }
 
-        const auto workspaceFs = AssetDataBase::Get()->GetWorkSpaceFs();
-        if (!workspaceFs) {
+        const FileSystemPtr sourceFs =
+            (request.snapshot && request.snapshot->mountFs) ? request.snapshot->mountFs : AssetDataBase::Get()->GetWorkSpaceFs();
+        if (!sourceFs) {
             result.error = "Workspace filesystem is unavailable";
             return;
         }
 
         FilePath scenePath;
-        if (!ResolveScenePathInWorkspace(workspaceFs->GetPath(), source.scene, scenePath, result.error)) {
+        if (!ResolveScenePathInWorkspace(sourceFs->GetPath(), source.scene, scenePath, result.error)) {
             return;
         }
         std::string normalizedScene;
@@ -447,7 +441,8 @@ namespace sky::builder {
         WorldAssetData    cookedData;
         const std::string sceneExt = LowerExtension(normalizedScene);
         if (sceneExt == ".world") {
-            if (!scene::CompileWorldSource(workspaceFs, FilePath(normalizedScene), scenePath.GetStr(), cookedData, result.error)) {
+            const FilePtr sceneFile = request.snapshot ? request.snapshot->FindAuxiliaryFile(normalizedScene) : FilePtr{};
+            if (!scene::CompileWorldSource(sourceFs, FilePath(normalizedScene), scenePath.GetStr(), cookedData, result.error, sceneFile)) {
                 return;
             }
         } else {

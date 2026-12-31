@@ -16,7 +16,6 @@
 
 #include <charconv>
 #include <core/cmdline/CmdParser.h>
-#include <core/file/FileUtil.h>
 #include <core/logger/Logger.h>
 #include <cstdlib>
 #include <editor/core/EditorCore.h>

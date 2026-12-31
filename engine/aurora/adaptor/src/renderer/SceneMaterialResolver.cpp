@@ -45,15 +45,28 @@ namespace sky::aurora {
         }
 
         const CompiledMaterialKey key{id, info.backend, vertexMask.mask, skeletal};
-        auto                      existingIt = compiledMaterials.find(key);
-        if (existingIt != compiledMaterials.end() && !existingIt->second.dirty && existingIt->second.value) {
+        const auto                existingIt = compiledMaterials.find(key);
+        if (existingIt != compiledMaterials.end() && !existingIt->second.dirty) {
             if (const auto assetIt = assets.find(id); assetIt != assets.end() && assetIt->second && assetIt->second->IsLoaded() &&
                                                       assetIt->second->GetRevision() != existingIt->second.assetRevision) {
                 existingIt->second.dirty = true;
-            } else {
+                existingIt->second.reloadError.reset();
+            } else if (existingIt->second.reloadError) {
+                return *existingIt->second.reloadError;
+            } else if (existingIt->second.value) {
                 return existingIt->second.value;
             }
         }
+
+        uint64_t   loadedAssetRev = existingIt != compiledMaterials.end() ? existingIt->second.assetRevision : 0u;
+        const auto failReload     = [&](RendererError err) -> SceneMaterialResult {
+            if (existingIt != compiledMaterials.end()) {
+                existingIt->second.dirty         = false;
+                existingIt->second.reloadError   = err;
+                existingIt->second.assetRevision = loadedAssetRev;
+            }
+            return err;
+        };
 
         const MaterialAssetData *material = nullptr;
         MaterialAssetData        instanceMaterial;
@@ -62,15 +75,19 @@ namespace sky::aurora {
         Uuid                     parentId;
         uint64_t                 assetRevision = 1u;
 
-        AssetPtr loaded = LoadAssetLocked(id);
-        if (!loaded || loaded->GetStatus() == AssetBase::Status::FAILED) {
-            return detail::InvalidSceneAsset("Scene material asset is missing or failed");
+        const AssetPtr loaded = LoadAssetLocked(id);
+        if (!loaded) {
+            return failReload(detail::InvalidSceneAsset("Scene material asset is missing or failed"));
+        }
+        loadedAssetRev = loaded->GetRevision();
+        if (loaded->GetStatus() == AssetBase::Status::FAILED) {
+            return failReload(detail::InvalidSceneAsset("Scene material asset is missing or failed"));
         }
         if (!loaded->IsLoaded()) {
             return {};
         }
         if (loaded->GetUuid() != id) {
-            return detail::InvalidSceneAsset("Scene material loader returned a different asset identity");
+            return failReload(detail::InvalidSceneAsset("Scene material loader returned a different asset identity"));
         }
         const uint64_t rawAssetRevision = loaded->GetRevision();
         assetRevision                   = rawAssetRevision ? rawAssetRevision : 1u;
@@ -82,34 +99,35 @@ namespace sky::aurora {
             isInstance           = true;
             const auto &instance = std::static_pointer_cast<Asset<MaterialInstance>>(loaded)->Data();
             if (instance.version != MaterialInstanceAssetData::CURRENT_VERSION || !instance.material) {
-                return detail::InvalidSceneAsset("Scene material instance has an incompatible version or missing parent");
+                return failReload(detail::InvalidSceneAsset("Scene material instance has an incompatible version or missing parent"));
             }
-            const auto parent = LoadAssetLocked(instance.material);
+            parentId            = instance.material;
+            materialParents[id] = parentId;
+            const auto parent   = LoadAssetLocked(instance.material);
             if (!parent || !(parent->GetType() == AssetTraits<Material>::ASSET_TYPE) || parent->GetStatus() == AssetBase::Status::FAILED) {
-                return detail::InvalidSceneAsset("Scene material instance parent is missing or invalid");
+                return failReload(detail::InvalidSceneAsset("Scene material instance parent is missing or invalid"));
             }
             if (!parent->IsLoaded()) {
                 return {};
             }
             if (parent->GetUuid() != instance.material) {
-                return detail::InvalidSceneAsset("Scene material parent loader returned a different asset identity");
+                return failReload(detail::InvalidSceneAsset("Scene material parent loader returned a different asset identity"));
             }
-            parentId            = instance.material;
-            materialParents[id] = parentId;
-            instanceMaterial    = std::static_pointer_cast<Asset<Material>>(parent)->Data();
+            instanceMaterial = std::static_pointer_cast<Asset<Material>>(parent)->Data();
             std::set<std::string> overrides;
             for (const auto &value : instance.valueOverrides) {
                 const auto property = std::ranges::find(instanceMaterial.properties, value.name, &MaterialPropertyData::name);
                 if (property == instanceMaterial.properties.end() || !overrides.insert(value.name).second || property->type != value.type ||
                     !MaterialPropertyValueMatches(value.type, value.value) || IsTextureProperty(value.type)) {
-                    return detail::InvalidSceneAsset("Material instance value override has an unknown name or incompatible semantic type");
+                    return failReload(detail::InvalidSceneAsset("Material instance value override has an unknown name or incompatible semantic type"));
                 }
                 property->value = value.value;
             }
             for (const auto &texture : instance.textureOverrides) {
                 const auto property = std::ranges::find(instanceMaterial.properties, texture.name, &MaterialPropertyData::name);
                 if (property == instanceMaterial.properties.end() || !overrides.insert(texture.name).second || !IsTextureProperty(property->type)) {
-                    return detail::InvalidSceneAsset("Material instance texture override has an unknown name or incompatible semantic type");
+                    return failReload(
+                        detail::InvalidSceneAsset("Material instance texture override has an unknown name or incompatible semantic type"));
                 }
                 property->value = texture.texture;
             }
@@ -122,14 +140,14 @@ namespace sky::aurora {
                 return {};
             }
             if (const auto *error = std::get_if<RendererError>(&parentRes)) {
-                return *error;
+                return failReload(*error);
             }
             parentResolved = std::get<std::shared_ptr<const SceneMaterialResources>>(std::move(parentRes));
             if (!parentResolved) {
                 return {};
             }
         } else {
-            return detail::InvalidSceneAsset("Scene material asset type mismatch");
+            return failReload(detail::InvalidSceneAsset("Scene material asset type mismatch"));
         }
 
         std::vector<RenderTexture> depTextures;
@@ -137,6 +155,11 @@ namespace sky::aurora {
         bool                       pending = false;
         RenderMaterialData         compiledData;
         uint64_t                   layoutFp = 0u;
+        const auto recordPartialTextureDeps = [&]() {
+            if (!depTextureUuids.empty()) {
+                materialTextureDeps[id] = depTextureUuids;
+            }
+        };
         if (isInstance && parentResolved && parentResolved->materialData) {
             compiledData = *parentResolved->materialData;
             layoutFp     = parentResolved->resource.usageVariant;
@@ -145,7 +168,7 @@ namespace sky::aurora {
             std::vector<ShaderParameterTable>  tables(compiledData.techniques.size());
             for (size_t i = 0; i < material->techniques.size() && i < compiledData.techniques.size(); ++i) {
                 if (!BuildShaderParameterTable(compiledData.techniques[i].program.reflection, 1, {}, tables[i], validation)) {
-                    return detail::InvalidSceneAsset(validation);
+                    return failReload(detail::InvalidSceneAsset(validation));
                 }
                 for (const auto &alias : material->techniques[i].aliases) {
                     migratedNames.emplace(alias.alias, alias.target);
@@ -153,7 +176,7 @@ namespace sky::aurora {
             }
             for (const auto &keyEntry : compiledData.schema.keys) {
                 if (keyEntry.kind == MaterialKeyKind::OPTION && instanceOverrides.contains(keyEntry.name)) {
-                    return detail::InvalidSceneAsset("MaterialInstance cannot override a static Shader option: " + keyEntry.name);
+                    return failReload(detail::InvalidSceneAsset("MaterialInstance cannot override a static Shader option: " + keyEntry.name));
                 }
             }
             std::vector<MaterialPropertyData> canonical;
@@ -165,46 +188,50 @@ namespace sky::aurora {
                 }
                 const auto keyIt = std::ranges::find(compiledData.schema.keys, value.name, &MaterialKey::name);
                 if (keyIt == compiledData.schema.keys.end() || !canonicalNames.insert(value.name).second) {
-                    return detail::InvalidSceneAsset("Material value has an unknown or conflicting canonical key: " + value.name);
+                    return failReload(detail::InvalidSceneAsset("Material value has an unknown or conflicting canonical key: " + value.name));
                 }
                 if (keyIt->kind != MaterialKeyKind::OPTION) {
                     canonical.push_back(std::move(value));
                 }
             }
             for (size_t i = 0; i < compiledData.techniques.size(); ++i) {
-                auto &technique = compiledData.techniques[i];
+                auto &technique      = compiledData.techniques[i];
                 technique.parameters = {};
                 if (const auto error = BindMaterialParameters(canonical, tables[i], technique, info, depTextures, depTextureUuids, pending)) {
-                    return *error;
+                    recordPartialTextureDeps();
+                    return failReload(*error);
                 }
                 if (pending) {
+                    recordPartialTextureDeps();
                     return {};
                 }
                 for (size_t v = 1; v < technique.variants.size(); ++v) {
                     if (!ValidateRenderMaterialParameters(technique.variants[v].program, technique.parameters, validation)) {
-                        return detail::InvalidSceneAsset(validation);
+                        return failReload(detail::InvalidSceneAsset(validation));
                     }
                 }
             }
         } else {
             auto ready = CompileMaterialData(id, material, info, skeletal, vertexMask, depTextures, depTextureUuids, pending);
             if (pending) {
+                recordPartialTextureDeps();
                 return {};
             }
             if (const auto *error = std::get_if<RendererError>(&ready)) {
-                return *error;
+                recordPartialTextureDeps();
+                return failReload(*error);
             }
             auto [builtData, builtFp] = std::get<std::pair<RenderMaterialData, uint64_t>>(std::move(ready));
             compiledData              = std::move(builtData);
             layoutFp                  = builtFp;
             for (const auto &keyEntry : compiledData.schema.keys) {
                 if (keyEntry.kind == MaterialKeyKind::OPTION && instanceOverrides.contains(keyEntry.name)) {
-                    return detail::InvalidSceneAsset("MaterialInstance cannot override a static Shader option: " + keyEntry.name);
+                    return failReload(detail::InvalidSceneAsset("MaterialInstance cannot override a static Shader option: " + keyEntry.name));
                 }
             }
         }
         const uint64_t usageVariant = layoutFp == 0u ? 1ull : layoutFp;
-        auto           matDataPtr   = std::make_shared<const RenderMaterialData>(std::move(compiledData));
+        const auto     matDataPtr   = std::make_shared<const RenderMaterialData>(std::move(compiledData));
         if (!depTextureUuids.empty()) {
             materialTextureDeps[id] = std::move(depTextureUuids);
         } else {
@@ -232,26 +259,26 @@ namespace sky::aurora {
             if (!isInstance) {
                 const auto hr = host->HotReloadMaterial(result->materialProxy, matDataPtr, effectiveRev);
                 if (const auto *err = std::get_if<FrameError>(&hr)) {
-                    return RendererError{RendererErrorCode::INTERNAL_ERROR, err->message};
+                    return failReload(RendererError{RendererErrorCode::INTERNAL_ERROR, err->message});
                 }
             } else {
                 const auto hr = host->HotReloadMaterialInstance(result->instanceProxy, matDataPtr, effectiveRev);
                 if (const auto *err = std::get_if<FrameError>(&hr)) {
-                    return RendererError{RendererErrorCode::INTERNAL_ERROR, err->message};
+                    return failReload(RendererError{RendererErrorCode::INTERNAL_ERROR, err->message});
                 }
             }
         } else if (!isInstance) {
-            auto proxy = host->CreateMaterialWithData(matDataPtr, id, effectiveRev, usageVariant);
+            const auto proxy = host->CreateMaterialWithData(matDataPtr, id, effectiveRev, usageVariant);
             if (!proxy.IsValid()) {
-                return RendererError{RendererErrorCode::INTERNAL_ERROR, "Failed to allocate RenderMaterial proxy"};
+                return failReload(RendererError{RendererErrorCode::INTERNAL_ERROR, "Failed to allocate RenderMaterial proxy"});
             }
             result->materialProxy = proxy;
             result->instanceProxy = proxy.GetDefaultInstance();
         } else {
             const RenderMaterial &parentProxy = parentResolved->materialProxy;
-            auto                  instProxy   = host->CreateMaterialInstanceWithData(parentProxy, matDataPtr, id, effectiveRev, usageVariant);
+            const auto            instProxy   = host->CreateMaterialInstanceWithData(parentProxy, matDataPtr, id, effectiveRev, usageVariant);
             if (!instProxy.IsValid()) {
-                return RendererError{RendererErrorCode::INTERNAL_ERROR, "Failed to allocate RenderMaterialInstance proxy"};
+                return failReload(RendererError{RendererErrorCode::INTERNAL_ERROR, "Failed to allocate RenderMaterialInstance proxy"});
             }
             result->materialProxy = parentProxy;
             result->instanceProxy = instProxy;
@@ -269,6 +296,7 @@ namespace sky::aurora {
             .vertexMask    = vertexMask,
             .skeletal      = skeletal,
             .dirty         = false,
+            .reloadError   = std::nullopt,
         };
         return std::shared_ptr<const SceneMaterialResources>(std::move(result));
     }
@@ -459,7 +487,8 @@ namespace sky::aurora {
                 if (!*texId) {
                     return detail::InvalidSceneAsset("Active material texture asset is missing");
                 }
-                auto texRes = AcquireTextureLocked(*texId, info, SceneImageUsage::MATERIAL);
+                textureUuidsOut.insert(*texId);
+                const auto texRes = AcquireTextureLocked(*texId, info, SceneImageUsage::MATERIAL);
                 if (std::holds_alternative<std::monostate>(texRes)) {
                     pending = true;
                     return {};
@@ -470,7 +499,6 @@ namespace sky::aurora {
                 const CachedTextureEntry &texEntry = *std::get<CachedTextureEntry *>(texRes);
                 const RenderResourceKey   texKey{*texId, texEntry.revision, 3u};
                 technique.parameters.images.push_back({name, texKey});
-                textureUuidsOut.insert(*texId);
                 if (std::none_of(texturesOut.begin(), texturesOut.end(), [&](const auto &existing) { return existing == texEntry.proxy; })) {
                     texturesOut.push_back(texEntry.proxy);
                 }
@@ -495,10 +523,6 @@ namespace sky::aurora {
     std::optional<AssetResourceFeeder::Impl::CompiledProgram>
     AssetResourceFeeder::Impl::PollProgram(API backend, const ShaderTechnique &technique, const ShaderTechniqueVariant &variant)
     {
-        if (!compilerPool) {
-            return CompileShaderTechnique(shaders, backend, technique, &variant);
-        }
-
         const ProgramKey key{backend,
                              technique.vertex.relativePath,
                              technique.vertex.entry,
@@ -511,6 +535,16 @@ namespace sky::aurora {
                 return it->second->result;
             }
             return {};
+        }
+        if (!compilerPool) {
+            const auto compiled = CompileShaderTechnique(shaders, backend, technique, &variant);
+            if (programs.size() < detail::MAX_SCENE_PROGRAM_ENTRIES) {
+                auto job    = std::make_shared<ProgramJob>();
+                job->result = compiled;
+                job->ready.store(true, std::memory_order_release);
+                programs.emplace(key, std::move(job));
+            }
+            return compiled;
         }
         if (programs.size() >= detail::MAX_SCENE_PROGRAM_ENTRIES) {
             return RendererError{RendererErrorCode::OUT_OF_MEMORY, "Scene material program cache capacity exceeded"};
@@ -526,11 +560,12 @@ namespace sky::aurora {
         auto job                       = std::make_shared<ProgramJob>();
         auto input = std::make_shared<ProgramInput>(ProgramInput{std::move(workerShaders), compiler, backend, technique, variant, job});
         programs.emplace(key, job);
-        compilerPool->Schedule([input = std::move(input)](ThreadContext &) {
+        compilerPool->Schedule([input = std::move(input), completionSerial = asyncCompletionSerial](ThreadContext &) {
             if (const auto destination = input->destination.lock()) {
                 destination->result =
                     CompileShaderTechnique(input->shaders, input->backend, input->technique, &input->variant, input->compiler);
                 destination->ready.store(true, std::memory_order_release);
+                completionSerial->fetch_add(1u, std::memory_order_release);
             }
         });
         return {};

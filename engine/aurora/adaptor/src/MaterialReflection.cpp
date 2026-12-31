@@ -1,9 +1,5 @@
-//
-// Material reflection: hand-written JSON codecs for the material source (`MaterialAssetData` /
-// `MaterialInstanceSource`) so `.mat` / `.mati` are (de)serialized in a concise authored schema,
-// bypassing the reflection classId/elements wrapper. Registered on the types; cook + editor use
-// LoadValueObject / SaveValueObject.
-//
+// Hand-written authored JSON codecs and transient validators for MaterialAssetData (.mat)
+// and MaterialInstanceSource (.mati), registered for LoadValueObject / SaveValueObject.
 
 #include <aurora/adaptor/assets/MaterialReflection.h>
 
@@ -26,6 +22,35 @@
 namespace sky::aurora {
 
     namespace {
+
+        template <typename Enum>
+        bool ReadJsonEnum(const rapidjson::Value &obj, const char *key, Enum &dst)
+        {
+            if (!obj.HasMember(key)) {
+                return true;
+            }
+            if (!obj[key].IsUint()) {
+                return false;
+            }
+            const uint32_t raw = obj[key].GetUint();
+            if (raw >= static_cast<uint32_t>(Enum::END)) {
+                return false;
+            }
+            dst = static_cast<Enum>(raw);
+            return true;
+        }
+
+        bool ReadJsonBool(const rapidjson::Value &obj, const char *key, bool &dst)
+        {
+            if (!obj.HasMember(key)) {
+                return true;
+            }
+            if (!obj[key].IsBool()) {
+                return false;
+            }
+            dst = obj[key].GetBool();
+            return true;
+        }
 
         bool LoadPropertyValueJson(MaterialPropertyValue &out, uint32_t index, const rapidjson::Value &v)
         {
@@ -86,42 +111,20 @@ namespace sky::aurora {
             }
             if (index == 9 && v.IsObject()) {
                 Sampler::Descriptor sampler;
-                bool                valid    = true;
-                const auto          readEnum = [&]<typename Enum>(const char *key, Enum &field) {
-                    if (!v.HasMember(key)) {
-                        return;
-                    }
-                    if (!v[key].IsUint() || v[key].GetUint() >= static_cast<uint32_t>(Enum::END)) {
-                        valid = false;
-                        return;
-                    }
-                    field = static_cast<Enum>(v[key].GetUint());
-                };
-                readEnum("magFilter", sampler.magFilter);
-                readEnum("minFilter", sampler.minFilter);
-                readEnum("mipmapMode", sampler.mipmapMode);
-                readEnum("addressModeU", sampler.addressModeU);
-                readEnum("addressModeV", sampler.addressModeV);
-                readEnum("addressModeW", sampler.addressModeW);
+                if (!ReadJsonEnum(v, "magFilter", sampler.magFilter) || !ReadJsonEnum(v, "minFilter", sampler.minFilter) ||
+                    !ReadJsonEnum(v, "mipmapMode", sampler.mipmapMode) || !ReadJsonEnum(v, "addressModeU", sampler.addressModeU) ||
+                    !ReadJsonEnum(v, "addressModeV", sampler.addressModeV) || !ReadJsonEnum(v, "addressModeW", sampler.addressModeW) ||
+                    !ReadJsonBool(v, "anisotropyEnable", sampler.anisotropyEnable)) {
+                    return false;
+                }
                 for (const auto &[name, field] :
                      {std::pair{"minLod", &sampler.minLod}, {"maxLod", &sampler.maxLod}, {"maxAnisotropy", &sampler.maxAnisotropy}}) {
                     if (v.HasMember(name)) {
-                        if (v[name].IsNumber() && std::isfinite(v[name].GetDouble())) {
-                            *field = static_cast<float>(v[name].GetDouble());
-                        } else {
-                            valid = false;
+                        if (!v[name].IsNumber() || !std::isfinite(v[name].GetDouble())) {
+                            return false;
                         }
+                        *field = static_cast<float>(v[name].GetDouble());
                     }
-                }
-                if (v.HasMember("anisotropyEnable")) {
-                    if (v["anisotropyEnable"].IsBool()) {
-                        sampler.anisotropyEnable = v["anisotropyEnable"].GetBool();
-                    } else {
-                        valid = false;
-                    }
-                }
-                if (!valid) {
-                    return false;
                 }
                 out = sampler;
                 return true;
@@ -196,25 +199,11 @@ namespace sky::aurora {
                     if (!isKnownDepthKey(std::string_view(it->name.GetString(), it->name.GetStringLength())))
                         return false;
                 }
-                if (ds.HasMember("depthTest")) {
-                    if (!ds["depthTest"].IsBool())
-                        return false;
-                    candidate.depthStencil.depthTest = ds["depthTest"].GetBool();
-                }
-                if (ds.HasMember("depthWrite")) {
-                    if (!ds["depthWrite"].IsBool())
-                        return false;
-                    candidate.depthStencil.depthWrite = ds["depthWrite"].GetBool();
-                }
-                if (ds.HasMember("stencilTest")) {
-                    if (!ds["stencilTest"].IsBool())
-                        return false;
-                    candidate.depthStencil.stencilTest = ds["stencilTest"].GetBool();
-                }
-                if (ds.HasMember("compareOp")) {
-                    if (!ds["compareOp"].IsUint() || ds["compareOp"].GetUint() >= static_cast<uint32_t>(CompareOp::END))
-                        return false;
-                    candidate.depthStencil.compareOp = static_cast<CompareOp>(ds["compareOp"].GetUint());
+                if (!ReadJsonBool(ds, "depthTest", candidate.depthStencil.depthTest) ||
+                    !ReadJsonBool(ds, "depthWrite", candidate.depthStencil.depthWrite) ||
+                    !ReadJsonBool(ds, "stencilTest", candidate.depthStencil.stencilTest) ||
+                    !ReadJsonEnum(ds, "compareOp", candidate.depthStencil.compareOp)) {
+                    return false;
                 }
             }
             if (v.HasMember("rasterState")) {
@@ -230,15 +219,9 @@ namespace sky::aurora {
                         return false;
                     candidate.rasterState.cullMode = CullingModeFlags(static_cast<CullModeFlagBits>(rs["cullMode"].GetUint()));
                 }
-                if (rs.HasMember("frontFace")) {
-                    if (!rs["frontFace"].IsUint() || rs["frontFace"].GetUint() >= static_cast<uint32_t>(FrontFace::END))
-                        return false;
-                    candidate.rasterState.frontFace = static_cast<FrontFace>(rs["frontFace"].GetUint());
-                }
-                if (rs.HasMember("polygonMode")) {
-                    if (!rs["polygonMode"].IsUint() || rs["polygonMode"].GetUint() >= static_cast<uint32_t>(PolygonMode::END))
-                        return false;
-                    candidate.rasterState.polygonMode = static_cast<PolygonMode>(rs["polygonMode"].GetUint());
+                if (!ReadJsonEnum(rs, "frontFace", candidate.rasterState.frontFace) ||
+                    !ReadJsonEnum(rs, "polygonMode", candidate.rasterState.polygonMode)) {
+                    return false;
                 }
                 bool anyBias = false;
                 if (!readFiniteFloat(rs, "depthBiasConstantFactor", candidate.rasterState.depthBiasConstantFactor, anyBias) ||
@@ -261,28 +244,6 @@ namespace sky::aurora {
                     return key == "blendEn" || key == "writeMask" || key == "srcColor" || key == "dstColor" || key == "srcAlpha" ||
                            key == "dstAlpha" || key == "colorBlendOp" || key == "alphaBlendOp";
                 };
-                const auto readFactor = [](const rapidjson::Value &obj, const char *key, BlendFactor &dst) -> bool {
-                    if (!obj.HasMember(key))
-                        return true;
-                    if (!obj[key].IsUint())
-                        return false;
-                    const uint32_t raw = obj[key].GetUint();
-                    if (raw >= static_cast<uint32_t>(BlendFactor::END))
-                        return false;
-                    dst = static_cast<BlendFactor>(raw);
-                    return true;
-                };
-                const auto readOp = [](const rapidjson::Value &obj, const char *key, BlendOp &dst) -> bool {
-                    if (!obj.HasMember(key))
-                        return true;
-                    if (!obj[key].IsUint())
-                        return false;
-                    const uint32_t raw = obj[key].GetUint();
-                    if (raw >= static_cast<uint32_t>(BlendOp::END))
-                        return false;
-                    dst = static_cast<BlendOp>(raw);
-                    return true;
-                };
                 for (rapidjson::SizeType i = 0; i < arr.Size(); ++i) {
                     if (!arr[i].IsObject())
                         return false;
@@ -292,29 +253,23 @@ namespace sky::aurora {
                             return false;
                     }
                     BlendState state;
-                    if (b.HasMember("blendEn")) {
-                        if (!b["blendEn"].IsBool())
-                            return false;
-                        state.blendEn = b["blendEn"].GetBool();
-                    }
                     if (b.HasMember("writeMask")) {
                         if (!b["writeMask"].IsUint() || b["writeMask"].GetUint() > 0xFu)
                             return false;
                         state.writeMask = static_cast<uint8_t>(b["writeMask"].GetUint());
                     }
-                    if (!readFactor(b, "srcColor", state.srcColor) || !readFactor(b, "dstColor", state.dstColor) ||
-                        !readFactor(b, "srcAlpha", state.srcAlpha) || !readFactor(b, "dstAlpha", state.dstAlpha) ||
-                        !readOp(b, "colorBlendOp", state.colorBlendOp) || !readOp(b, "alphaBlendOp", state.alphaBlendOp)) {
+                    if (!ReadJsonBool(b, "blendEn", state.blendEn) || !ReadJsonEnum(b, "srcColor", state.srcColor) ||
+                        !ReadJsonEnum(b, "dstColor", state.dstColor) || !ReadJsonEnum(b, "srcAlpha", state.srcAlpha) ||
+                        !ReadJsonEnum(b, "dstAlpha", state.dstAlpha) || !ReadJsonEnum(b, "colorBlendOp", state.colorBlendOp) ||
+                        !ReadJsonEnum(b, "alphaBlendOp", state.alphaBlendOp)) {
                         return false;
                     }
                     parsed.push_back(state);
                 }
                 candidate.blendStates = std::move(parsed);
             }
-            if (v.HasMember("alphaToCoverage")) {
-                if (!v["alphaToCoverage"].IsBool())
-                    return false;
-                candidate.alphaToCoverage = v["alphaToCoverage"].GetBool();
+            if (!ReadJsonBool(v, "alphaToCoverage", candidate.alphaToCoverage)) {
+                return false;
             }
             out = std::move(candidate);
             return true;
@@ -781,22 +736,14 @@ namespace sky::aurora {
 
 namespace sky {
     namespace {
-        template <typename T, typename... Values>
-        bool OneOf(T value, Values... values)
-        {
-            return ((value == values) || ...);
-        }
-
         bool ValidCompare(aurora::CompareOp value)
         {
-            using enum aurora::CompareOp;
-            return OneOf(value, NEVER, LESS, EQUAL, LESS_OR_EQUAL, GREATER, NOT_EQUAL, GREATER_OR_EQUAL, ALWAYS);
+            return static_cast<uint32_t>(value) < static_cast<uint32_t>(aurora::CompareOp::END);
         }
 
         bool ValidStencil(aurora::StencilOp value)
         {
-            using enum aurora::StencilOp;
-            return OneOf(value, KEEP, ZERO, REPLACE, INCREMENT_AND_CLAMP, DECREMENT_AND_CLAMP, INVERT, INCREMENT_AND_WRAP, DECREMENT_AND_WRAP);
+            return static_cast<uint32_t>(value) < static_cast<uint32_t>(aurora::StencilOp::END);
         }
 
         bool ValidRenderState(const aurora::MaterialAssetRenderState &value)
@@ -807,8 +754,8 @@ namespace sky {
             if (!ValidCompare(depth.compareOp) || depth.rsv || !std::isfinite(depth.minDepth) || !std::isfinite(depth.maxDepth) ||
                 depth.minDepth < 0 || depth.maxDepth > 1 || depth.minDepth > depth.maxDepth ||
                 (raster.cullMode.value & ~(uint32_t(CullModeFlagBits::FRONT) | uint32_t(CullModeFlagBits::BACK))) ||
-                !OneOf(raster.frontFace, FrontFace::CW, FrontFace::CCW) ||
-                !OneOf(raster.polygonMode, PolygonMode::FILL, PolygonMode::LINE, PolygonMode::POINT) ||
+                !(static_cast<uint32_t>(raster.frontFace) < static_cast<uint32_t>(FrontFace::END)) ||
+                !(static_cast<uint32_t>(raster.polygonMode) < static_cast<uint32_t>(PolygonMode::END)) ||
                 !std::isfinite(raster.depthBiasConstantFactor) || !std::isfinite(raster.depthBiasClamp) ||
                 !std::isfinite(raster.depthBiasSlopeFactor) || !std::isfinite(raster.lineWidth) || raster.lineWidth <= 0) {
                 return false;

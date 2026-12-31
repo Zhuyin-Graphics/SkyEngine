@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <core/archive/MemoryStreamArchive.h>
 #include <core/file/FileSystem.h>
 #include <core/platform/Platform.h>
 #include <core/util/String.h>
@@ -175,6 +176,35 @@ namespace sky {
         }
 
         bool LoadJsonDocument(const AssetBuildRequest &request, AssetBuildResult &result, rapidjson::Document &document);
+
+        FilePtr OpenUpstreamSource(const AssetBuildRequest &request, const Uuid &sourceUuid) const;
+
+        template <typename T>
+        bool LoadJsonValueObject(const AssetBuildRequest &request, AssetBuildResult &result, T &out) const
+        {
+            if (!request.file) {
+                result.retCode = AssetBuildRetCode::FAILED;
+                result.error   = "no source file";
+                return false;
+            }
+            std::string json;
+            if (!request.file->ReadString(json)) {
+                result.retCode = AssetBuildRetCode::FAILED;
+                result.error   = "failed to read source file";
+                return false;
+            }
+            IMemoryArchive   memory(json.data(), json.size());
+            JsonInputArchive archive(memory);
+            T                candidate{};
+            archive.LoadValueObject(candidate);
+            if (!archive.GetError().empty()) {
+                result.retCode = AssetBuildRetCode::FAILED;
+                result.error   = archive.GetError();
+                return false;
+            }
+            out = std::move(candidate);
+            return true;
+        }
 
         std::shared_ptr<AssetBase> FindOrCreateProduct(const Uuid &uuid, const Name &type, AssetBuildResult &result);
 

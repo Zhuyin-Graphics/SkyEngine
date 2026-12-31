@@ -43,16 +43,6 @@ namespace sky {
 
     namespace {
 
-        bool ReadStringBytes(ByteSpanReader &reader, size_t count, std::string &out)
-        {
-            std::span<const uint8_t> bytes;
-            if (!reader.ReadSpan(count, bytes)) {
-                return false;
-            }
-            out.assign(reinterpret_cast<const char *>(bytes.data()), bytes.size());
-            return true;
-        }
-
         struct VolumeHeader {
             uint64_t packageId   = 0;
             uint32_t volumeIndex = 0;
@@ -122,26 +112,6 @@ namespace sky {
                     return {FileReadError::ShortRead, res.bytesRead};
                 }
                 return res;
-            }
-
-            void ReadData(uint64_t readOffset, uint64_t readSize, uint8_t *out) override
-            {
-                if (out == nullptr || readSize == 0 || readSize > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-                    return;
-                }
-                if (readOffset >= size || offset > std::numeric_limits<uint64_t>::max() - readOffset) {
-                    std::memset(out, 0, static_cast<size_t>(readSize));
-                    return;
-                }
-                const uint64_t count = std::min(readSize, size - readOffset);
-                const auto     res   = volume->ReadRange(offset + readOffset, count, out);
-                if (!res || res.bytesRead != count) {
-                    std::memset(out, 0, static_cast<size_t>(readSize));
-                    return;
-                }
-                if (count < readSize) {
-                    std::memset(out + count, 0, static_cast<size_t>(readSize - count));
-                }
             }
 
             IStreamArchivePtr ReadAsArchive() override
@@ -403,7 +373,7 @@ namespace sky {
                     uint64_t uncompressed = 0;
                     uint8_t  compression  = 0;
                     uint32_t alignment    = 0;
-                    if (!reader.ReadU16LE(pathLength) || pathLength == 0 || !ReadStringBytes(reader, pathLength, path) ||
+                    if (!reader.ReadU16LE(pathLength) || pathLength == 0 || !reader.ReadString(pathLength, path) ||
                         !reader.ReadU64LE(entry.offset) || !reader.ReadU64LE(entry.size) || !reader.ReadU64LE(uncompressed) ||
                         !reader.ReadU8(compression) || !reader.ReadU32LE(entry.crc) || !reader.ReadU32LE(alignment)) {
                         LOG_E(TAG, "invalid pkg entry bounds in %s", spec.path.c_str());

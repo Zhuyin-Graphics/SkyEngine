@@ -58,26 +58,12 @@ namespace sky::animation {
                 return false;
             }
 
-            WorldSubSystemRegistration reg;
-            reg.configType        = TypeInfoObj<AnimationWorldConfig>::Get()->RtInfo();
-            reg.makeDefaultConfig = [] { return Any(std::in_place_type<AnimationWorldConfig>); };
-            reg.validate          = [](const Any &config, std::string &error) {
-                const auto *value = config.GetAsConst<AnimationWorldConfig>();
-                if (config && !value) {
-                    error = "Animation World config requires AnimationWorldConfig";
-                    return false;
-                }
-                return ValidateAnimationWorldConfig(value ? *value : AnimationWorldConfig{}, error);
-            };
-            reg.factory = [raw = host.get()](World &, const Any &config) -> std::unique_ptr<IWorldSubSystem> {
-                const auto *cfg = config.GetAsConst<AnimationWorldConfig>();
-                if (config && !cfg) {
-                    return {};
-                }
-                const AnimationWorldConfig effective = cfg ? *cfg : AnimationWorldConfig{};
-                return raw->CreateSystem(effective);
-            };
-            const bool registeredSub = WorldSubSystemRegistry::Get().Register(Name(ANIMATION_WORLD_SYSTEM), std::move(reg));
+            const bool registeredSub = WorldSubSystemRegistry::Get().RegisterWithSchema<AnimationWorldConfig>(
+                Name(ANIMATION_WORLD_SYSTEM),
+                [raw = host.get()](World &, const AnimationWorldConfig &cfg) -> std::unique_ptr<IWorldSubSystem> {
+                    return raw->CreateSystem(cfg);
+                },
+                &ValidateAnimationWorldConfig);
             if (!registeredSub) {
                 clipSource.reset();
                 skeletonSource.reset();

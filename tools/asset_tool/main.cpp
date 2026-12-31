@@ -20,8 +20,8 @@
 #include <framework/asset/AssetDataBase.h>
 #include <framework/asset/AssetDdc.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/asset/AssetProduct.h>
 #include <framework/asset/CookEngine.h>
-#include <framework/asset/JsonLines.h>
 #include <framework/asset/SourceGroup.h>
 #include <framework/platform/PlatformBase.h>
 
@@ -440,7 +440,6 @@ namespace {
             const NativeFileSystemPtr workFs   = NativeFileSystem::Create(projectPath);
             const NativeFileSystemPtr engineFs = new NativeFileSystem(enginePath);
 
-            AssetManager::Get()->SetWorkFileSystem(workFs);
             AssetDataBase::Get()->SetLockFileSystem(workFs->CreateSubSystem(".sky/locks", true));
             AssetDataBase::Get()->SetEngineFs(engineFs);
             AssetDataBase::Get()->SetWorkSpaceFs(workFs->CreateSubSystem("assets", true));
@@ -825,7 +824,7 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    if (const auto error = AssetDataBase::Get()->Load(); !error.Complete()) {
+    if (const auto error = AssetDataBase::Get()->RebuildCacheFromScan(); !error.Complete()) {
         if (!error.errors.empty())
             LOG_E(TAG, "asset scan failed at '%s': %s", error.errors.front().path.GetStr().c_str(), error.errors.front().code.message().c_str());
         else

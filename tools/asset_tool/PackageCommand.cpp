@@ -269,14 +269,13 @@ namespace sky {
                 error = "empty asset root specification";
                 return false;
             }
-            if (Uuid::IsCanonicalString(rawSpec)) {
-                const Uuid            id = Uuid::CreateFromString(rawSpec);
+            if (Uuid parsedId; Uuid::TryParseCanonical(rawSpec, parsedId)) {
                 AssetCatalogEntryView view;
-                if (!catalog.FindUuid(id, view)) {
+                if (!parsedId || !catalog.FindUuid(parsedId, view)) {
                     error = "extraRoot UUID not found in cooked catalog.bin: " + rawSpec;
                     return false;
                 }
-                outUuids.push_back(id);
+                outUuids.push_back(parsedId);
                 return true;
             }
             const bool  isPrefix = rawSpec.back() == '/' || rawSpec.back() == '\\';
@@ -384,6 +383,7 @@ namespace sky {
 
         ProductStatus DiscoverSelectedWorlds(const PackageCommandOptions          &options,
                                              const ResolvedPackageConfig          &cfg,
+                                             const AssetCatalog                   &cookedCatalog,
                                              const std::vector<AssetCatalogEntry> &allCatalogEntries,
                                              std::vector<std::string>             &outWorlds,
                                              std::string                          &outCanonicalDefaultScene)
@@ -398,19 +398,71 @@ namespace sky {
                 (void)NormalizeLogicalPath(rawDefaultScene, normalizedDefaultScene);
             }
             std::unordered_set<std::string> chunkOwnedWorlds;
+            std::vector<std::string>        chunkPrefixes;
+            std::vector<std::string>        chunkRootPrefixes;
             if (cfg.hasPreset) {
                 for (const auto &chunk : cfg.preset.chunks) {
                     for (const auto &rootSpec : chunk.roots) {
+                        if (rootSpec.empty()) {
+                            continue;
+                        }
+                        Uuid id;
+                        if (Uuid::TryParseCanonical(rootSpec, id)) {
+                            AssetCatalogEntryView view;
+                            if (id && cookedCatalog.FindUuid(id, view) && !view.path.empty()) {
+                                std::string norm;
+                                if (NormalizeLogicalPath(view.path, norm) && norm.ends_with(".world") && norm != normalizedDefaultScene) {
+                                    chunkOwnedWorlds.insert(std::move(norm));
+                                }
+                            }
+                            continue;
+                        }
+                        const bool  isPrefix = rootSpec.back() == '/' || rootSpec.back() == '\\';
                         std::string norm;
-                        if (NormalizeLogicalPath(rootSpec, norm) && norm.ends_with(".world") && norm != normalizedDefaultScene) {
+                        if (!NormalizeLogicalPath(rootSpec, norm)) {
+                            continue;
+                        }
+                        if (isPrefix) {
+                            chunkRootPrefixes.push_back(std::move(norm));
+                        } else if (norm.ends_with(".world") && norm != normalizedDefaultScene) {
                             chunkOwnedWorlds.insert(std::move(norm));
+                        }
+                    }
+                    for (const auto &rawPrefix : chunk.pathPrefixes) {
+                        std::string_view trimmed(rawPrefix);
+                        while (!trimmed.empty() && (trimmed.back() == '/' || trimmed.back() == '\\')) {
+                            trimmed.remove_suffix(1);
+                        }
+                        std::string norm;
+                        if (!trimmed.empty() && NormalizeLogicalPath(trimmed, norm)) {
+                            chunkPrefixes.push_back(std::move(norm));
                         }
                     }
                 }
             }
 
+            const auto isChunkClaimedWorld = [&](const std::string &norm) {
+                if (norm == normalizedDefaultScene) {
+                    return false;
+                }
+                if (chunkOwnedWorlds.contains(norm)) {
+                    return true;
+                }
+                for (const auto &prefix : chunkPrefixes) {
+                    if (norm == prefix || norm.starts_with(prefix + "/")) {
+                        return true;
+                    }
+                }
+                for (const auto &prefix : chunkRootPrefixes) {
+                    if (norm.starts_with(prefix + "/")) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+
             if (!outWorlds.empty()) {
-                const auto         assetsDir = options.projectDir / "assets";
+                const auto          assetsDir = options.projectDir / "assets";
                 const FileSystemPtr assetsFs =
                     !options.projectDir.empty() ? FileSystemPtr(new NativeFileSystem(FilePath(assetsDir), true)) : FileSystemPtr{};
                 const auto canonicalAssets =
@@ -455,7 +507,7 @@ namespace sky {
                         if (!NormalizeLogicalPath(p.lexically_relative(assetsDir).generic_string(), norm)) {
                             return asset_tool::Invalid("non-canonical world path: " + p.string());
                         }
-                        if (!IsWorldAuxFile(assetsFs, norm) && !chunkOwnedWorlds.contains(norm)) {
+                        if (!IsWorldAuxFile(assetsFs, norm) && !isChunkClaimedWorld(norm)) {
                             outWorlds.push_back(std::move(norm));
                         }
                     }
@@ -463,9 +515,10 @@ namespace sky {
                 }
             } else {
                 for (const auto &entry : allCatalogEntries) {
-                    if (entry.type == "World" && !entry.path.empty() && !scene::IsAuxiliarySceneLayerPath(entry.path) &&
-                        !chunkOwnedWorlds.contains(entry.path)) {
-                        outWorlds.push_back(entry.path);
+                    std::string norm;
+                    if (entry.type == "World" && !entry.path.empty() && NormalizeLogicalPath(entry.path, norm) &&
+                        !scene::IsAuxiliarySceneLayerPath(norm) && !isChunkClaimedWorld(norm)) {
+                        outWorlds.push_back(std::move(norm));
                     }
                 }
                 std::sort(outWorlds.begin(), outWorlds.end());
@@ -528,8 +581,12 @@ namespace sky {
                     }
                 }
                 for (const auto &prefixRaw : chunkRules[i].pathPrefixes) {
+                    std::string_view trimmed(prefixRaw);
+                    while (!trimmed.empty() && (trimmed.back() == '/' || trimmed.back() == '\\')) {
+                        trimmed.remove_suffix(1);
+                    }
                     std::string norm;
-                    if (!NormalizeLogicalPath(prefixRaw, norm)) {
+                    if (trimmed.empty() || !NormalizeLogicalPath(trimmed, norm)) {
                         return asset_tool::Invalid("chunk '" + chunkRules[i].name + "' invalid pathPrefix: " + prefixRaw);
                     }
                     if (MatchCatalogPrefix(allCatalogEntries, norm, true, chunkRoots) == 0u) {
@@ -560,21 +617,32 @@ namespace sky {
             return {};
         }
 
-        bool PathsAliasOrContain(const std::filesystem::path &outCanonical, const std::filesystem::path &protectedPath)
+        bool IsLexicallyStrictlyInside(const std::filesystem::path &candidate, const std::filesystem::path &container)
         {
-            if (protectedPath.empty()) {
+            const auto rel = candidate.lexically_relative(container);
+            if (rel.empty() || rel.is_absolute()) {
+                return false;
+            }
+            const std::string relStr = rel.generic_string();
+            return relStr != "." && relStr != ".." && !relStr.starts_with("../");
+        }
+
+        // True when canonical `outer == inner` or `inner` resides strictly inside `outer`.
+        bool PathAliasesOrContains(const std::filesystem::path &outer, const std::filesystem::path &inner)
+        {
+            if (outer.empty() || inner.empty()) {
                 return false;
             }
             std::error_code ec;
-            const auto      protCanonical = std::filesystem::weakly_canonical(protectedPath, ec);
+            const auto      outerCanonical = std::filesystem::weakly_canonical(outer, ec);
             if (ec) {
-                return false;
-            }
-            if (outCanonical == protCanonical) {
                 return true;
             }
-            const auto rel = protCanonical.lexically_relative(outCanonical);
-            return !rel.empty() && !rel.is_absolute() && rel.generic_string().rfind("..", 0) != 0;
+            const auto innerCanonical = std::filesystem::weakly_canonical(inner, ec);
+            if (ec) {
+                return true;
+            }
+            return outerCanonical == innerCanonical || IsLexicallyStrictlyInside(innerCanonical, outerCanonical);
         }
 
         ProductStatus RemoveDirectoryChecked(const std::filesystem::path &dir, std::string_view label)
@@ -712,9 +780,19 @@ namespace sky {
         if (aliasEc) {
             return asset_tool::Invalid("failed to resolve --out path: " + aliasEc.message());
         }
-        if (PathsAliasOrContain(outCanonical, options.projectDir) || PathsAliasOrContain(outCanonical, options.engineDir) ||
-            PathsAliasOrContain(outCanonical, cfg.cookedDir) || PathsAliasOrContain(outCanonical, options.shadersDir)) {
+        if (PathAliasesOrContains(outCanonical, options.projectDir) || PathAliasesOrContains(outCanonical, options.engineDir) ||
+            PathAliasesOrContains(outCanonical, cfg.cookedDir) || PathAliasesOrContains(outCanonical, options.shadersDir)) {
             return asset_tool::Invalid("--out directory must not alias or contain --project, --engine, --cooked, or --shaders");
+        }
+        const bool insideProjectInputs =
+            !options.projectDir.empty() && (PathAliasesOrContains(options.projectDir / "assets", outCanonical) ||
+                                            PathAliasesOrContains(options.projectDir / "configs", outCanonical));
+        const bool insideEngineInputs =
+            !options.engineDir.empty() && (PathAliasesOrContains(options.engineDir / "assets", outCanonical) ||
+                                           PathAliasesOrContains(options.engineDir / "configs", outCanonical));
+        if (PathAliasesOrContains(cfg.cookedDir, outCanonical) || PathAliasesOrContains(options.shadersDir, outCanonical) ||
+            insideProjectInputs || insideEngineInputs) {
+            return asset_tool::Invalid("--out directory must not reside inside input directories (--cooked, --shaders, assets, or configs)");
         }
 
         const FileSystemPtr cookedFs = new NativeFileSystem(FilePath(cfg.cookedDir), true);
@@ -727,7 +805,9 @@ namespace sky {
 
         std::vector<std::string> selectedWorldPaths;
         std::string              canonicalDefaultScene;
-        if (const auto status = DiscoverSelectedWorlds(options, cfg, allCatalogEntries, selectedWorldPaths, canonicalDefaultScene); !status) {
+        if (const auto status =
+                DiscoverSelectedWorlds(options, cfg, cookedCatalog, allCatalogEntries, selectedWorldPaths, canonicalDefaultScene);
+            !status) {
             return status;
         }
 

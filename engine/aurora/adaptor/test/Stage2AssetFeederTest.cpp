@@ -14,8 +14,10 @@
 #include <core/file/FileSystem.h>
 #include <core/math/GeometryGenerator.h>
 #include <core/util/Uuid.h>
+#include <framework/asset/AssetExecutor.h>
 #include <framework/asset/AssetManager.h>
 #include <framework/asset/AssetProductBundle.h>
+#include <framework/asset/BulkIoService.h>
 #include <gtest/gtest.h>
 
 #include <cstring>
@@ -287,9 +289,17 @@ namespace {
         return n;
     }
 
+    class Stage2AssetFeederTest : public ::testing::Test {
+    protected:
+        void TearDown() override
+        {
+            AssetExecutor::Get()->WaitForAll();
+        }
+    };
+
 } // namespace
 
-TEST(Stage2AssetFeederTest, CrossConsumerDeduplicationSharesHandleAndPreventsDuplicateUploads)
+TEST_F(Stage2AssetFeederTest, CrossConsumerDeduplicationSharesHandleAndPreventsDuplicateUploads)
 {
     ScopedStage2Compiler compilerScope;
     auto                 host = RenderResourceHost::Create();
@@ -376,7 +386,7 @@ TEST(Stage2AssetFeederTest, CrossConsumerDeduplicationSharesHandleAndPreventsDup
     EXPECT_EQ(CountOpsForKind(afterDrop, ResourceOpKind::RELEASE_MATERIAL_INSTANCE), 0u);
 }
 
-TEST(Stage2AssetFeederTest, TracksTruePerAssetRevisionIndependentlyAcrossSiblings)
+TEST_F(Stage2AssetFeederTest, TracksTruePerAssetRevisionIndependentlyAcrossSiblings)
 {
     auto               host = RenderResourceHost::Create();
     InMemoryAssetStore store;
@@ -417,7 +427,7 @@ TEST(Stage2AssetFeederTest, TracksTruePerAssetRevisionIndependentlyAcrossSibling
     EXPECT_EQ(feeder.GetTrackedRevision(texB), 9u);
 }
 
-TEST(Stage2AssetFeederTest, TargetedInvalidateHotReloadsChangedUuidAndDependentInstancesPreservingHandles)
+TEST_F(Stage2AssetFeederTest, TargetedInvalidateHotReloadsChangedUuidAndDependentInstancesPreservingHandles)
 {
     ScopedStage2Compiler compilerScope;
     auto                 host = RenderResourceHost::Create();
@@ -518,7 +528,7 @@ TEST(Stage2AssetFeederTest, TargetedInvalidateHotReloadsChangedUuidAndDependentI
     }
 }
 
-TEST(Stage2AssetFeederTest, RefreshConsumesAssetManagerProductChangesSelectively)
+TEST_F(Stage2AssetFeederTest, RefreshConsumesAssetManagerProductChangesSelectively)
 {
     std::error_code ec;
     const auto      root = std::filesystem::temp_directory_path(ec) / ("sky-stage2-feeder-" + Uuid::Create().ToString());
@@ -529,13 +539,17 @@ TEST(Stage2AssetFeederTest, RefreshConsumesAssetManagerProductChangesSelectively
         {
             AssetExecutor::Get()->WaitForAll();
             EXPECT_TRUE(AssetManager::Get()->ResetRuntimeState());
+            AssetExecutor::Get()->WaitForAll();
+            BulkIoService::Get()->EvictAllHandles();
             std::error_code ignored;
             std::filesystem::remove_all(dir, ignored);
         }
     } cleanup{root};
 
+    AssetExecutor::Get()->WaitForAll();
     auto              *manager = AssetManager::Get();
     ASSERT_TRUE(manager->ResetRuntimeState());
+    BulkIoService::Get()->EvictAllHandles();
     const std::string  bundle = "stage2-feeder-" + Uuid::Create().ToString();
     NativeFileSystemPtr fs    = new NativeFileSystem(FilePath(root));
     manager->AddAssetProductBundle(new AssetProductBundle(fs, bundle));
@@ -615,7 +629,7 @@ TEST(Stage2AssetFeederTest, RefreshConsumesAssetManagerProductChangesSelectively
     EXPECT_EQ(CountOpsForAsset(ops, ResourceOpKind::HOT_RELOAD_TEXTURE, texUuidB), 0u);
 }
 
-TEST(Stage2AssetFeederTest, RejectsInvalidMissingWrongTypeFailedAssetsAndClosedHostCleanly)
+TEST_F(Stage2AssetFeederTest, RejectsInvalidMissingWrongTypeFailedAssetsAndClosedHostCleanly)
 {
     ScopedStage2Compiler compilerScope;
     auto                 host = RenderResourceHost::Create();

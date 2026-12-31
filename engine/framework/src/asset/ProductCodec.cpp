@@ -12,21 +12,16 @@
 
 namespace sky {
     namespace {
-        using asset_io::AppendU32LE;
-        using asset_io::ReadU32LE;
-        using asset_io::ReadU64LE;
-        using asset_io::WriteU32LE;
-        using asset_io::WriteU64LE;
-
         bool ReadBoundedString(ByteSpanReader &reader, std::string &out, uint32_t limit)
         {
-            uint32_t                 length = 0;
-            std::span<const uint8_t> bytes;
-            if (!reader.ReadU32LE(length) || length > limit || !reader.ReadSpan(length, bytes)) {
+            uint32_t    length = 0;
+            std::string candidate;
+            if (!reader.ReadU32LE(length) || length > limit || !reader.ReadString(length, candidate) ||
+                candidate.find('\0') != std::string::npos) {
                 return false;
             }
-            out.assign(reinterpret_cast<const char *>(bytes.data()), bytes.size());
-            return out.find('\0') == std::string::npos;
+            out = std::move(candidate);
+            return true;
         }
 
         void AppendBytes(std::vector<uint8_t> &buf, const void *data, size_t size)

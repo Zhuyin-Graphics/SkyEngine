@@ -5,20 +5,16 @@
 #pragma once
 
 #include <core/environment/Singleton.h>
-#include <framework/asset/Asset.h>
+#include <framework/world/AsyncAssetSlot.h>
 #include <framework/world/Component.h>
 #include <weather/WeatherSnapshot.h>
+#include <weather/assets/WeatherPresetAsset.h>
 #include <weather/assets/WeatherVolumeData.h>
 
 #include <cstdint>
-#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
-
-namespace sky {
-    class AssetLoadRequest;
-} // namespace sky
 
 namespace sky::weather {
     class WeatherVolumeComponent final : public ComponentAdaptor<WeatherVolumeSettings> {
@@ -42,18 +38,9 @@ namespace sky::weather {
         WeatherStatus BuildVolume(WeatherVolume &out) const;
 
     private:
-        enum class PresetResolveState : uint8_t { Ready, Loading, Failed };
-        void               ResetPresetCache() const;
-        PresetResolveState ResolvePresetAsync(WeatherState &outState, std::string &outError) const;
-
-        Uuid                                        attachedWorld;
-        Uuid                                        attachedActor;
-        mutable Uuid                                cachedPresetId;
-        mutable uint64_t                            cachedPresetGeneration = 0;
-        mutable AssetPtr                            cachedPresetAsset;
-        mutable std::shared_ptr<AssetLoadRequest>   pendingPresetRequest;
-        mutable bool                                presetLoadFailed = false;
-        mutable std::string                         cachedPresetError;
+        Uuid                                       attachedWorld;
+        Uuid                                       attachedActor;
+        mutable AsyncAssetSlot<WeatherPresetAsset> presetSlot;
     };
 
     class WeatherVolumeRegistry final : public Singleton<WeatherVolumeRegistry> {

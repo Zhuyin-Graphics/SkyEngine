@@ -9,7 +9,9 @@
 namespace sky::curve {
 
     struct CurveAssetData {
-        uint32_t version    = 1;
+        static constexpr uint32_t CURRENT_VERSION = 1;
+
+        uint32_t version    = CURRENT_VERSION;
         uint64_t sourceHash = 0;
         Curve    curve;
 

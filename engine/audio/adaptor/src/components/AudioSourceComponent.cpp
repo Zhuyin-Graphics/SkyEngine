@@ -47,7 +47,7 @@ namespace sky {
     ComponentPreparation AudioSourceComponent::PollWorldPreparation(std::string &error)
     {
         const auto result = clipSlot.Poll(data.clip, error);
-        if (result == ComponentPreparation::Ready && source != nullptr && !clip) {
+        if (result == ComponentPreparation::Ready && source != nullptr) {
             PollClipAsset();
         }
         return result;
@@ -165,16 +165,17 @@ namespace sky {
 
     void AudioSourceComponent::PollClipAsset()
     {
-        if (clip || source == nullptr || system == nullptr || system->GetEngine() == nullptr) {
+        if (!data.clip || source == nullptr || system == nullptr || system->GetEngine() == nullptr) {
             return;
         }
         clipSlot.ConsumeIfReady([this](const AudioClipAssetPtr &loaded) {
-            clip = CreateAudioClipFromAsset(loaded);
-            if (clip) {
-                source->SetClip(clip.Get());
-                if (pendingPlayOnLoad && actor != nullptr && actor->GetWorld() != nullptr && actor->GetWorld()->IsSimulating()) {
-                    source->Play();
-                }
+            const bool wasPlaying = source->IsPlaying();
+            auto       nextClip   = CreateAudioClipFromAsset(loaded);
+            source->SetClip(nextClip.Get());
+            clip = std::move(nextClip);
+            if (clip && (wasPlaying || pendingPlayOnLoad) && actor != nullptr && actor->GetWorld() != nullptr &&
+                actor->GetWorld()->IsSimulating()) {
+                source->Play();
             }
             pendingPlayOnLoad = false;
         });

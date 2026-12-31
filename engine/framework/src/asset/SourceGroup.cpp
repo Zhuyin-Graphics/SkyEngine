@@ -7,7 +7,6 @@
 #include "SourceManifestTransaction.h"
 #include <algorithm>
 #include <core/util/String.h>
-#include <framework/asset/JsonLines.h>
 #include <rapidjson/document.h>
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>

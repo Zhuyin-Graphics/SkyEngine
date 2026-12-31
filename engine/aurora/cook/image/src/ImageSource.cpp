@@ -357,30 +357,41 @@ namespace sky::aurora::cook {
 
     ImageObjectPtr LoadStbImage(const std::vector<uint8_t> &bytes, bool isHdr)
     {
-        int x        = 0;
-        int y        = 0;
-        int channels = 0;
-
-        if (isHdr) {
-            float *data = stbi_loadf_from_memory(bytes.data(), static_cast<int>(bytes.size()), &x, &y, &channels, 4);
-            if (data == nullptr) {
-                LOG_E(TAG, "stb HDR decode failed");
-                return {};
-            }
-            auto image = ImageObject::CreateImage2D(static_cast<uint32_t>(x), static_cast<uint32_t>(y), PixelFormat::RGBA32_SFLOAT);
-            image->FillMip0(reinterpret_cast<const uint8_t *>(data), static_cast<uint32_t>(x * y * 4 * sizeof(float)));
-            stbi_image_free(data);
-            return image;
-        }
-
-        stbi_uc *data = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &x, &y, &channels, 4);
-        if (data == nullptr) {
-            LOG_E(TAG, "stb decode failed");
+        if (bytes.empty() || bytes.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            LOG_E(TAG, "stb decode rejected: invalid input byte size (%zu)", bytes.size());
             return {};
         }
-        auto image = ImageObject::CreateImage2D(static_cast<uint32_t>(x), static_cast<uint32_t>(y), PixelFormat::RGBA8_UNORM);
-        image->FillMip0(data, static_cast<uint32_t>(x * y * 4));
-        stbi_image_free(data);
+
+        int       x         = 0;
+        int       y         = 0;
+        int       channels  = 0;
+        const int inputSize = static_cast<int>(bytes.size());
+
+        void *decoded = isHdr ? static_cast<void *>(stbi_loadf_from_memory(bytes.data(), inputSize, &x, &y, &channels, 4))
+                              : static_cast<void *>(stbi_load_from_memory(bytes.data(), inputSize, &x, &y, &channels, 4));
+        if (decoded == nullptr) {
+            LOG_E(TAG, "%s", isHdr ? "stb HDR decode failed" : "stb decode failed");
+            return {};
+        }
+
+        if (!(x > 0 && y > 0 && static_cast<uint32_t>(x) <= MAX_KTX_DIM && static_cast<uint32_t>(y) <= MAX_KTX_DIM)) {
+            LOG_E(TAG, "stb image dimensions out of bounds (%dx%d)", x, y);
+            stbi_image_free(decoded);
+            return {};
+        }
+
+        const uint64_t elemBytes  = isHdr ? sizeof(float) : sizeof(stbi_uc);
+        const uint64_t totalBytes = static_cast<uint64_t>(x) * static_cast<uint64_t>(y) * 4ull * elemBytes;
+        if (totalBytes > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+            LOG_E(TAG, "stb image byte count exceeds uint32 limit (%llu)", static_cast<unsigned long long>(totalBytes));
+            stbi_image_free(decoded);
+            return {};
+        }
+
+        const PixelFormat fmt   = isHdr ? PixelFormat::RGBA32_SFLOAT : PixelFormat::RGBA8_UNORM;
+        const auto        image = ImageObject::CreateImage2D(static_cast<uint32_t>(x), static_cast<uint32_t>(y), fmt);
+        image->FillMip0(static_cast<const uint8_t *>(decoded), static_cast<uint32_t>(totalBytes));
+        stbi_image_free(decoded);
         return image;
     }
 

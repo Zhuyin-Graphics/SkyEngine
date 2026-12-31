@@ -24,7 +24,6 @@
 #include <framework/asset/CookEngine.h>
 #include <framework/asset/CookSettingsCodec.h>
 #include <framework/asset/ISourceCatalog.h>
-#include <framework/asset/JsonLines.h>
 #include <framework/asset/ProductCodec.h>
 #include <framework/asset/SourceGroup.h>
 #include <framework/asset/SourceSnapshot.h>

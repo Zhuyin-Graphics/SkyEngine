@@ -77,6 +77,26 @@ namespace sky {
             {
                 CloseHandle(handle);
             }
+            bool OverwriteText(std::string_view text) override
+            {
+                if (handle == INVALID_HANDLE_VALUE) {
+                    return false;
+                }
+                const LARGE_INTEGER zero{};
+                if (!SetFilePointerEx(handle, zero, nullptr, FILE_BEGIN) || !SetEndOfFile(handle)) {
+                    return false;
+                }
+                size_t offset = 0;
+                while (offset < text.size()) {
+                    const DWORD chunk   = static_cast<DWORD>((std::min)(text.size() - offset, static_cast<size_t>(MAXDWORD)));
+                    DWORD       written = 0;
+                    if (!WriteFile(handle, text.data() + offset, chunk, &written, nullptr) || written != chunk) {
+                        return false;
+                    }
+                    offset += written;
+                }
+                return true;
+            }
 
         private:
             HANDLE handle;

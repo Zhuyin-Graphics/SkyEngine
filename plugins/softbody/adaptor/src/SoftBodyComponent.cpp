@@ -8,6 +8,7 @@
 #include <framework/interface/Interface.h>
 #include <framework/serialization/PropertyCommon.h>
 #include <framework/world/Actor.h>
+#include <framework/world/AsyncAssetSlot.h>
 #include <framework/world/ComponentFactory.h>
 #include <framework/world/TransformComponent.h>
 #include <physics/IPhysicsSystem.h>
@@ -20,6 +21,31 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <utility>
+
+namespace sky::softbody {
+    struct AuroraMeshDep : RefObject {};
+    struct AuroraSkinDep : RefObject {};
+    struct AuroraSkeletonDep : RefObject {};
+} // namespace sky::softbody
+
+namespace sky {
+    template <>
+    struct AssetTraits<softbody::AuroraMeshDep> {
+        using DataType                               = uint8_t;
+        static constexpr std::string_view ASSET_TYPE = "AuroraMesh";
+    };
+    template <>
+    struct AssetTraits<softbody::AuroraSkinDep> {
+        using DataType                               = uint8_t;
+        static constexpr std::string_view ASSET_TYPE = "AuroraSkin";
+    };
+    template <>
+    struct AssetTraits<softbody::AuroraSkeletonDep> {
+        using DataType                               = uint8_t;
+        static constexpr std::string_view ASSET_TYPE = "AuroraSkeleton";
+    };
+} // namespace sky
 
 namespace sky::softbody {
     namespace {
@@ -44,81 +70,106 @@ namespace sky::softbody {
     } // namespace
 
     struct SoftBodyComponent::Resources {
-        Uuid                                             requested;
-        uint64_t                                         rigGeneration = 0;
-        std::array<Uuid, 3>                              depIds{};
-        std::array<uint64_t, 3>                          depGenerations{};
-        std::shared_ptr<AssetLoadRequest>                request;
-        std::shared_ptr<Asset<SoftBodyAsset>>            rig;
-        std::array<std::shared_ptr<AssetLoadRequest>, 3> dependencies;
-        std::array<AssetPtr, 3>                          leases;
-        ComponentPreparation                             result = ComponentPreparation::Preparing;
-        std::string                                      error;
+        Uuid                                  requested;
+        AsyncAssetSlot<SoftBodyAsset>         rigSlot;
+        AsyncAssetSlot<AuroraMeshDep>         meshSlot;
+        AsyncAssetSlot<AuroraSkinDep>         skinSlot;
+        AsyncAssetSlot<AuroraSkeletonDep>     skeletonSlot;
+        std::array<Uuid, 3>                   depIds{};
+        std::shared_ptr<Asset<SoftBodyAsset>> rig;
+        std::array<AssetPtr, 3>               leases;
+        ComponentPreparation                  result = ComponentPreparation::Preparing;
+        std::string                           error;
 
         bool IsCurrent() const
         {
-            auto *mgr = AssetManager::Get();
-            if (!mgr || !requested || mgr->GetAssetGeneration(requested) != rigGeneration) {
+            const auto *mgr = AssetManager::Get();
+            if (!mgr || !requested || mgr->GetAssetGeneration(requested) != rigSlot.GetBoundGeneration()) {
                 return false;
             }
-            for (size_t i = 0; i < depIds.size(); ++i) {
-                if (depIds[i] && mgr->GetAssetGeneration(depIds[i]) != depGenerations[i]) {
-                    return false;
-                }
+            if (depIds[0] && mgr->GetAssetGeneration(depIds[0]) != meshSlot.GetBoundGeneration()) {
+                return false;
+            }
+            if (depIds[1] && mgr->GetAssetGeneration(depIds[1]) != skinSlot.GetBoundGeneration()) {
+                return false;
+            }
+            if (depIds[2] && mgr->GetAssetGeneration(depIds[2]) != skeletonSlot.GetBoundGeneration()) {
+                return false;
             }
             return true;
         }
         void Start(const Uuid &id)
         {
-            requested      = id;
-            rigGeneration  = AssetManager::Get()->GetAssetGeneration(id);
-            depIds         = {};
-            depGenerations = {};
-            request        = AssetManager::Get()->LoadAssetAsync(id, AssetLoadPolicy::ProductsOnly);
-            if (!request)
-                Fail("Soft body product request could not be started");
+            requested = id;
+            depIds    = {};
+            rig.reset();
+            leases = {};
+            error.clear();
+            result = ComponentPreparation::Preparing;
+            rigSlot.SetAutoReload(false);
+            meshSlot.SetAutoReload(false);
+            skinSlot.SetAutoReload(false);
+            skeletonSlot.SetAutoReload(false);
+            rigSlot.Request(id);
         }
-        ComponentPreparation Fail(const char *message)
+        ComponentPreparation Fail(std::string message)
         {
-            error  = message;
+            error  = std::move(message);
             result = ComponentPreparation::Failed;
             return result;
         }
         ComponentPreparation Poll()
         {
-            if (result != ComponentPreparation::Preparing)
+            if (result != ComponentPreparation::Preparing) {
                 return result;
-            if (!rig) {
-                if (!request || !request->IsResolved())
-                    return result;
-                const auto value = request->GetAsset();
-                if (!value || value->GetType() != Name(SOFT_BODY_ASSET_TYPE.data()) || value->GetStatus() == AssetBase::Status::FAILED)
-                    return Fail("Soft body product is missing or has the wrong type");
-                if (!value->IsLoaded())
-                    return result;
-                rig = std::static_pointer_cast<Asset<SoftBodyAsset>>(value);
-                if (const auto valid = ValidateSoftBodyAsset(rig->Data()); !valid)
-                    return Fail(valid.message.c_str());
-                const auto               &data = rig->Data();
-                const std::array<Uuid, 3> ids{data.mesh, data.skin, data.skeleton};
-                for (size_t i = 0; i < ids.size(); ++i) {
-                    depIds[i]         = ids[i];
-                    depGenerations[i] = AssetManager::Get()->GetAssetGeneration(ids[i]);
-                    dependencies[i]   = AssetManager::Get()->LoadAssetAsync(ids[i], AssetLoadPolicy::ProductsOnly);
-                    if (!dependencies[i])
-                        return Fail("Soft body dependency request could not be started");
-                }
             }
-            constexpr std::array<const char *, 3> types{"AuroraMesh", "AuroraSkin", "AuroraSkeleton"};
-            for (size_t i = 0; i < dependencies.size(); ++i) {
-                if (!dependencies[i]->IsResolved())
+            if (!rig) {
+                std::string rigErr;
+                const auto  rigPrep = rigSlot.Poll(requested, rigErr);
+                if (rigPrep == ComponentPreparation::Failed) {
+                    return Fail(rigErr.empty() ? "Soft body product is missing or has the wrong type" : std::move(rigErr));
+                }
+                if (rigPrep == ComponentPreparation::Preparing) {
                     return result;
-                const auto value = dependencies[i]->GetAsset();
-                if (!value || value->GetType() != Name(types[i]) || value->GetStatus() == AssetBase::Status::FAILED)
-                    return Fail("Soft body dependency is missing or has the wrong type");
-                if (!value->IsLoaded())
-                    return result;
-                leases[i] = value;
+                }
+                const auto loadedRig = rigSlot.GetLoaded();
+                if (!loadedRig) {
+                    return Fail("Soft body product is missing or has the wrong type");
+                }
+                if (const auto valid = ValidateSoftBodyAsset(loadedRig->Data()); !valid) {
+                    return Fail(valid.message);
+                }
+                rig              = loadedRig;
+                const auto &data = rig->Data();
+                depIds           = {data.mesh, data.skin, data.skeleton};
+                meshSlot.Request(depIds[0]);
+                skinSlot.Request(depIds[1]);
+                skeletonSlot.Request(depIds[2]);
+            }
+            std::string meshErr;
+            std::string skinErr;
+            std::string skelErr;
+            const auto  meshPrep = meshSlot.Poll(depIds[0], meshErr);
+            const auto  skinPrep = skinSlot.Poll(depIds[1], skinErr);
+            const auto  skelPrep = skeletonSlot.Poll(depIds[2], skelErr);
+            if (meshPrep == ComponentPreparation::Failed) {
+                return Fail(meshErr.empty() ? "Soft body dependency is missing or has the wrong type" : std::move(meshErr));
+            }
+            if (skinPrep == ComponentPreparation::Failed) {
+                return Fail(skinErr.empty() ? "Soft body dependency is missing or has the wrong type" : std::move(skinErr));
+            }
+            if (skelPrep == ComponentPreparation::Failed) {
+                return Fail(skelErr.empty() ? "Soft body dependency is missing or has the wrong type" : std::move(skelErr));
+            }
+            if (meshPrep == ComponentPreparation::Preparing || skinPrep == ComponentPreparation::Preparing ||
+                skelPrep == ComponentPreparation::Preparing) {
+                return result;
+            }
+            leases[0] = meshSlot.GetLoaded();
+            leases[1] = skinSlot.GetLoaded();
+            leases[2] = skeletonSlot.GetLoaded();
+            if (!leases[0] || !leases[1] || !leases[2]) {
+                return Fail("Soft body dependency is missing or has the wrong type");
             }
             result = ComponentPreparation::Ready;
             return result;
@@ -336,8 +387,13 @@ namespace sky::softbody {
         {
             if (!Live())
                 return Unavailable("Soft body world binding is stale");
-            if (rig == resources.rig)
-                return Bind(binding, self);
+            if (rig == resources.rig) {
+                if (const auto result = Bind(binding, self); !result)
+                    return result;
+                leases     = resources.leases;
+                diagnostic = {};
+                return {};
+            }
             auto desc              = resources.rig->Data().body;
             desc.transform         = ActorRoot(*actor);
             const auto candidateId = Uuid::Create();
@@ -395,7 +451,7 @@ namespace sky::softbody {
             error.clear();
             return ComponentPreparation::Ready;
         }
-        if (!resources || resources->requested != data.rig.GetId()) {
+        if (!resources || resources->requested != data.rig.GetId() || !resources->IsCurrent()) {
             resources = std::make_unique<Resources>();
             resources->Start(data.rig.GetId());
         }

@@ -8,7 +8,6 @@
 #include <core/cmdline/CmdParser.h>
 #include <string>
 
-#include <core/file/FileIO.h>
 #include <core/file/FileSystem.h>
 #include <core/file/MultiFileSystem.h>
 #include <core/logger/Logger.h>
@@ -136,9 +135,6 @@ namespace sky {
         const bool mountBundles = !hasProjectArg;
         // Writable user data is strictly isolated from the read-only bundle root on all 6 platforms.
         workFs = Platform::Get()->GetUserDataFileSystem();
-        if (workFs != nullptr) {
-            AssetManager::Get()->SetWorkFileSystem(workFs);
-        }
         if (mountBundles && !MountProductBundles(Platform::Get()->GetBundleFileSystem())) {
             return false;
         }
@@ -181,7 +177,6 @@ namespace sky {
             if (project.Read(path)) {
                 hasProject = true;
                 workFs     = new NativeFileSystem(project.Dir());
-                AssetManager::Get()->SetWorkFileSystem(workFs);
                 LOG_I(TAG, "Project mounted: %s (%s)", project.name.c_str(), project.Dir().c_str());
             } else {
                 LOG_E(TAG, "Failed to read project: %s", path.c_str());

@@ -1289,7 +1289,7 @@ namespace sky::animation {
                 BinaryInputArchive skelBin(*insp.payload);
                 SkeletonAssetData  skelData;
                 skelData.Load(skelBin);
-                if (skelData.IsLoadValid()) {
+                if (skelBin.IsValid() && skelData.IsLoadValid()) {
                     outData = std::move(skelData);
                     return true;
                 }

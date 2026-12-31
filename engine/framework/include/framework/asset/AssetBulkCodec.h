@@ -19,6 +19,19 @@ namespace sky {
         return offset <= totalBulkSize && size <= totalBulkSize - offset;
     }
 
+    inline constexpr bool SliceRelativeBulk(std::span<const uint8_t>  bulkSpan,
+                                            uint64_t                  spanBaseOffset,
+                                            uint64_t                  sliceOffset,
+                                            uint64_t                  sliceSize,
+                                            std::span<const uint8_t> &outSlice) noexcept
+    {
+        if (sliceOffset < spanBaseOffset || !BulkSliceFits(sliceOffset - spanBaseOffset, sliceSize, bulkSpan.size())) {
+            return false;
+        }
+        outSlice = bulkSpan.subspan(static_cast<size_t>(sliceOffset - spanBaseOffset), static_cast<size_t>(sliceSize));
+        return true;
+    }
+
     inline bool AppendBulkBytes(std::vector<uint8_t>    &bulk,
                                 std::span<const uint8_t> bytes,
                                 uint64_t                &outOffset,

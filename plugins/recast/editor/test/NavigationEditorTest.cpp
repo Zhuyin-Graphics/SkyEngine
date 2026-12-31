@@ -385,7 +385,6 @@ TEST_F(NavigationEditorTest, BuildAndSaveWritesRealScenePathRegistersAssetAndPub
     NativeFileSystemPtr workspaceFs = new NativeFileSystem(FilePath((tempDir / "assets").string()));
     NativeFileSystemPtr productsFs  = new NativeFileSystem(FilePath((tempDir / "products").string()));
     AssetDataBase::Get()->SetWorkSpaceFs(workspaceFs);
-    AssetManager::Get()->SetWorkFileSystem(new NativeFileSystem(FilePath(tempDir.string())));
     AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(productsFs, "editor-test"));
 
     // Saving without an active workspace scene path must fail cleanly instead of writing a broken self-referential scene.

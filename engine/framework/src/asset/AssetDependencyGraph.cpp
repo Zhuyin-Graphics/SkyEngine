@@ -119,7 +119,7 @@ namespace sky {
         }
 
         const auto sortUuids = [](std::vector<Uuid> &vec) {
-            std::sort(vec.begin(), vec.end(), [](const Uuid &a, const Uuid &b) { return a.ToString() < b.ToString(); });
+            std::sort(vec.begin(), vec.end(), UuidBytesLess);
         };
 
         size_t visited = 0;

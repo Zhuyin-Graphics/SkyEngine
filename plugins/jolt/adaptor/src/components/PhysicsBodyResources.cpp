@@ -4,21 +4,18 @@
 #include <cmath>
 #include <framework/asset/AssetManager.h>
 #include <framework/world/Actor.h>
+#include <framework/world/AsyncAssetSlot.h>
 #include <framework/world/TransformComponent.h>
 #include <physics/IPhysicsSystem.h>
 
 namespace sky::phy {
     struct PhysicsBodyComponent::Resources {
-        std::shared_ptr<AssetLoadRequest>      collisionRequest;
-        std::shared_ptr<AssetLoadRequest>      materialRequest;
-        Uuid                                   world;
-        Vector3                                scale               = VEC3_ONE;
-        uint64_t                               collisionGeneration = 0;
-        uint64_t                               materialGeneration  = 0;
-        std::shared_ptr<Asset<CollisionAsset>> collision;
-        std::shared_ptr<Asset<MaterialAsset>>  material;
-        std::shared_ptr<const ShapeDesc>       source;
-        std::shared_ptr<IPhysicsShapeRequest>  request;
+        AsyncAssetSlot<CollisionAsset>        collision;
+        AsyncAssetSlot<MaterialAsset>         material;
+        Uuid                                  world;
+        Vector3                               scale = VEC3_ONE;
+        std::shared_ptr<const ShapeDesc>      source;
+        std::shared_ptr<IPhysicsShapeRequest> request;
     };
 
     PhysicsBodyComponent::PhysicsBodyComponent()  = default;
@@ -43,85 +40,96 @@ namespace sky::phy {
         };
         auto *system = static_cast<IPhysicsSystem *>(destination.GetSubSystem(Name(PHYSICS_SYSTEM_NAME.data())));
         auto *world  = system ? system->GetWorld() : nullptr;
-        if (!world)
+        if (!world) {
             return fail({PhysicsError::InvalidState, "Physics subsystem is unavailable"});
+        }
+        if (data.shapeSource >= PhysicsShapeSource::END) {
+            return fail({PhysicsError::InvalidArgument, "Unknown shape source"});
+        }
+        if (data.shapeSource == PhysicsShapeSource::Asset && !data.collisionAsset) {
+            return fail({PhysicsError::InvalidArgument, "Asset shape requires a Collision asset UUID"});
+        }
+
         const auto   *transform = actor ? actor->GetComponent<TransformComponent>() : nullptr;
         const Vector3 scale     = transform ? transform->GetWorldTransform().scale : VEC3_ONE;
-        auto         *manager   = AssetManager::Get();
-        const uint64_t collisionGen =
-            (manager && data.shapeSource == PhysicsShapeSource::Asset && data.collisionAsset)
-                ? manager->GetAssetGeneration(data.collisionAsset.GetId())
-                : 0u;
-        const uint64_t materialGen = (manager && data.materialAsset) ? manager->GetAssetGeneration(data.materialAsset.GetId()) : 0u;
         if (resources && (resources->world != destination.GetRuntimeId() || resources->scale.x != scale.x || resources->scale.y != scale.y ||
-                          resources->scale.z != scale.z || resources->collisionGeneration != collisionGen ||
-                          resources->materialGeneration != materialGen))
+                          resources->scale.z != scale.z)) {
             resources.reset();
+        }
         if (!resources) {
-            resources                      = std::make_unique<Resources>();
-            resources->world               = destination.GetRuntimeId();
-            resources->scale               = scale;
-            resources->collisionGeneration = collisionGen;
-            resources->materialGeneration  = materialGen;
-            if (data.shapeSource == PhysicsShapeSource::Asset) {
-                if (!data.collisionAsset)
-                    return fail({PhysicsError::InvalidArgument, "Asset shape requires a Collision asset UUID"});
-                resources->collisionRequest = manager->LoadAssetAsync(data.collisionAsset.GetId(), AssetLoadPolicy::ProductsOnly);
+            resources        = std::make_unique<Resources>();
+            resources->world = destination.GetRuntimeId();
+            resources->scale = scale;
+        }
+
+        const auto formatAssetError = [](const std::string &slotError) {
+            constexpr std::string_view prefix = "Physics asset product is unavailable or has the wrong type";
+            return slotError.empty() ? std::string(prefix) : (std::string(prefix) + ": " + slotError);
+        };
+
+        ComponentPreparation collisionPrep = ComponentPreparation::Ready;
+        if (data.shapeSource == PhysicsShapeSource::Asset) {
+            std::string    slotError;
+            const uint64_t prevGen    = resources->collision.GetBoundGeneration();
+            const auto     prevLoaded = resources->collision.GetLoaded();
+            collisionPrep             = resources->collision.Prepare(data.collisionAsset, slotError);
+            if (resources->collision.GetBoundGeneration() != prevGen || resources->collision.GetLoaded() != prevLoaded) {
+                resources->source.reset();
+                resources->request.reset();
             }
-            if (data.materialAsset)
-                resources->materialRequest = manager->LoadAssetAsync(data.materialAsset.GetId(), AssetLoadPolicy::ProductsOnly);
+            if (collisionPrep == ComponentPreparation::Failed) {
+                return fail({PhysicsError::InvalidArgument, formatAssetError(slotError)});
+            }
+        } else {
+            resources->collision.Reset();
         }
-        if (resources->collisionRequest) {
-            if (!resources->collisionRequest->IsResolved())
-                return ComponentPreparation::Preparing;
-            const auto asset = resources->collisionRequest->GetAsset();
-            if (asset && asset->GetType() == Name(COLLISION_ASSET_TYPE.data()))
-                resources->collision = std::static_pointer_cast<Asset<CollisionAsset>>(asset);
+
+        ComponentPreparation materialPrep = ComponentPreparation::Ready;
+        if (data.materialAsset) {
+            std::string slotError;
+            materialPrep = resources->material.Prepare(data.materialAsset, slotError);
+            if (materialPrep == ComponentPreparation::Failed) {
+                return fail({PhysicsError::InvalidArgument, formatAssetError(slotError)});
+            }
+        } else {
+            resources->material.Reset();
         }
-        if (resources->materialRequest) {
-            if (!resources->materialRequest->IsResolved())
-                return ComponentPreparation::Preparing;
-            const auto asset = resources->materialRequest->GetAsset();
-            if (asset && asset->GetType() == Name(MATERIAL_ASSET_TYPE.data()))
-                resources->material = std::static_pointer_cast<Asset<MaterialAsset>>(asset);
+
+        if (collisionPrep == ComponentPreparation::Preparing || materialPrep == ComponentPreparation::Preparing) {
+            return ComponentPreparation::Preparing;
         }
-        if ((data.shapeSource == PhysicsShapeSource::Asset && !resources->collision) || (data.materialAsset && !resources->material))
-            return fail({PhysicsError::InvalidArgument, "Physics asset product is unavailable or has the wrong type"});
-        const AssetPtr inputs[] = {resources->collision, resources->material};
-        for (const auto &asset : inputs) {
-            if (!asset)
-                continue;
-            if (asset->GetStatus() == AssetBase::Status::FAILED)
-                return fail({PhysicsError::InvalidArgument, "Physics asset product failed validation"});
-            if (asset->GetStatus() != AssetBase::Status::LOADED)
-                return ComponentPreparation::Preparing;
-        }
+
         if (!resources->source) {
-            if (resources->collision) {
-                resources->source = std::shared_ptr<const ShapeDesc>(resources->collision, &resources->collision->Data().shape);
+            if (const auto collision = resources->collision.GetLoaded()) {
+                resources->source = std::shared_ptr<const ShapeDesc>(collision, &collision->Data().shape);
             } else {
                 std::vector<const ShapeDesc *> pending{&data.shape};
                 while (!pending.empty()) {
                     const auto *shape = pending.back();
                     pending.pop_back();
-                    if (shape->type == ShapeType::TriangleMesh && shape->mesh && !shape->meshData)
+                    if (shape->type == ShapeType::TriangleMesh && shape->mesh && !shape->meshData) {
                         return fail({PhysicsError::Unsupported, "Streaming requires an independent Collision product for legacy render meshes"});
-                    for (const auto &child : shape->children)
+                    }
+                    for (const auto &child : shape->children) {
                         pending.push_back(&child);
+                    }
                 }
                 resources->source = std::make_shared<const ShapeDesc>(data.shape);
             }
         }
         if (!resources->request) {
             resources->request = world->PrepareShape(resources->source, scale);
-            if (!resources->request)
+            if (!resources->request) {
                 return fail(world->GetLastStatus());
+            }
         }
         const auto state = resources->request->GetState();
-        if (state == ShapePreparationState::Failed)
+        if (state == ShapePreparationState::Failed) {
             return fail(resources->request->GetStatus());
-        if (state == ShapePreparationState::Preparing)
+        }
+        if (state == ShapePreparationState::Preparing) {
             return ComponentPreparation::Preparing;
+        }
         PhysicsBodyDesc desc;
         desc.kind            = data.kind;
         desc.mass            = data.mass;
@@ -129,10 +137,9 @@ namespace sky::phy {
         desc.transform.scale = scale;
         desc.linearDamping   = Vector3(data.linearDamping, data.linearDamping, data.linearDamping);
         desc.angularDamping  = Vector3(data.angularDamping, data.angularDamping, data.angularDamping);
-        if (data.shapeSource >= PhysicsShapeSource::END)
-            return fail({PhysicsError::InvalidArgument, "Unknown shape source"});
-        if (!ValidateBodyDesc(desc, &error))
+        if (!ValidateBodyDesc(desc, &error)) {
             return fail({PhysicsError::InvalidArgument, error});
+        }
         status = {};
         return ComponentPreparation::Ready;
     }
@@ -140,8 +147,9 @@ namespace sky::phy {
     bool PhysicsBodyComponent::BindPrepared()
     {
         auto *world = GetPhysicsWorld();
-        if (!world || !resources || !resources->request || resources->request->GetState() != ShapePreparationState::Ready)
+        if (!world || !resources || !resources->request || resources->request->GetState() != ShapePreparationState::Ready) {
             return false;
+        }
         PhysicsBodyDesc desc;
         desc.preparedShape  = resources->request->GetShape();
         desc.shape          = *resources->source;
@@ -154,10 +162,11 @@ namespace sky::phy {
         desc.isTrigger      = data.isTrigger;
         desc.linearDamping  = Vector3(data.linearDamping, data.linearDamping, data.linearDamping);
         desc.angularDamping = Vector3(data.angularDamping, data.angularDamping, data.angularDamping);
-        if (auto *transform = actor->GetComponent<TransformComponent>())
+        if (const auto *transform = actor->GetComponent<TransformComponent>()) {
             desc.transform = transform->GetWorldTransform();
-        if (resources->material) {
-            desc.material = world->CreateMaterial(resources->material->Data());
+        }
+        if (const auto material = resources->material.GetLoaded()) {
+            desc.material = world->CreateMaterial(material->Data());
             if (!IsValid(desc.material)) {
                 status = world->GetLastStatus();
                 return false;
@@ -174,12 +183,14 @@ namespace sky::phy {
         }
         if (!success) {
             status = world->GetLastStatus();
-            if (IsValid(desc.material))
+            if (IsValid(desc.material)) {
                 world->DestroyMaterial(desc.material);
+            }
             return false;
         }
-        if (IsValid(materialId))
+        if (IsValid(materialId)) {
             world->DestroyMaterial(materialId);
+        }
         materialId     = desc.material;
         installedShape = resources->source;
         pendingBinding = false;
@@ -202,12 +213,14 @@ namespace sky::phy {
             return ComponentPreparation::Failed;
         }
         const auto prepared = PrepareForWorld(*actor->GetWorld(), error);
-        if (prepared == ComponentPreparation::Preparing)
+        if (prepared == ComponentPreparation::Preparing) {
             return prepared;
+        }
         if (prepared == ComponentPreparation::Failed || !BindPrepared()) {
             pendingBinding = false;
-            if (error.empty())
+            if (error.empty()) {
                 error = status.message.empty() ? "Physics body attachment failed" : status.message;
+            }
             return ComponentPreparation::Failed;
         }
         error.clear();
@@ -218,19 +231,21 @@ namespace sky::phy {
     {
         if (!pendingBinding) {
             if (resources && actor && actor->GetWorld()) {
-                if (auto *manager = AssetManager::Get()) {
+                if (const auto *manager = AssetManager::Get()) {
                     const bool collisionChanged = data.shapeSource == PhysicsShapeSource::Asset && data.collisionAsset &&
-                                                  manager->GetAssetGeneration(data.collisionAsset.GetId()) != resources->collisionGeneration;
-                    const bool materialChanged  = data.materialAsset &&
-                                                  manager->GetAssetGeneration(data.materialAsset.GetId()) != resources->materialGeneration;
+                                                  manager->GetAssetGeneration(data.collisionAsset.GetId()) !=
+                                                      resources->collision.GetBoundGeneration();
+                    const bool materialChanged = data.materialAsset &&
+                                                 manager->GetAssetGeneration(data.materialAsset.GetId()) !=
+                                                     resources->material.GetBoundGeneration();
                     if (collisionChanged || materialChanged) {
-                        resources.reset();
                         pendingBinding = true;
                     }
                 }
             }
-            if (!pendingBinding)
+            if (!pendingBinding) {
                 return;
+            }
         }
         std::string error;
         PollWorldPreparation(error);
