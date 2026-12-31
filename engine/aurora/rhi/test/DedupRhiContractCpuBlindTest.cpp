@@ -549,7 +549,10 @@ namespace sky::aurora {
             expectFailUntouched(0u, 256u);
             expectFailUntouched(1025u, 1u);
             expectFailUntouched(std::numeric_limits<uint64_t>::max(), 1u);
-            for (const uint64_t badAlign : {0ull, 3ull, 5ull, 6ull, 7ull, 12ull, 24ull, 255ull, std::numeric_limits<uint64_t>::max()}) {
+            const std::array<uint64_t, 9> badAligns = {
+                0u, 3u, 5u, 6u, 7u, 12u, 24u, 255u, std::numeric_limits<uint64_t>::max(),
+            };
+            for (const uint64_t badAlign : badAligns) {
                 expectFailUntouched(16u, badAlign);
             }
             EXPECT_TRUE(ring.Empty());
