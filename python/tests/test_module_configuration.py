@@ -289,8 +289,8 @@ endif()
 set(SKY_DEVELOP {"ON" if develop else "OFF"})
 set(SKY_MODULE_PACKAGING static)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${{CMAKE_BINARY_DIR}}/bin")
-set_property(GLOBAL PROPERTY SKY_RUNTIME_BUILD_OPTIONS SKY_DEVELOP SKY_BUILD_AUDIO SKY_BUILD_JOLT SKY_BUILD_RECAST SKY_BUILD_TERRAIN SKY_BUILD_VEGETATION SKY_BUILD_PVS SKY_BUILD_ANIMATION SKY_BUILD_PARTICLE SKY_BUILD_SOFTBODY SKY_BUILD_WEATHER SKY_BUILD_WATER SKY_BUILD_USD SKY_BUILD_NETWORK)
-foreach(option SKY_BUILD_AUDIO SKY_BUILD_JOLT SKY_BUILD_RECAST SKY_BUILD_TERRAIN SKY_BUILD_VEGETATION SKY_BUILD_PVS SKY_BUILD_ANIMATION SKY_BUILD_PARTICLE SKY_BUILD_SOFTBODY SKY_BUILD_WEATHER SKY_BUILD_WATER SKY_BUILD_USD SKY_BUILD_NETWORK)
+set_property(GLOBAL PROPERTY SKY_RUNTIME_BUILD_OPTIONS SKY_DEVELOP SKY_BUILD_AUDIO SKY_BUILD_JOLT SKY_BUILD_RECAST SKY_BUILD_TERRAIN SKY_BUILD_VEGETATION SKY_BUILD_PVS SKY_BUILD_ANIMATION SKY_BUILD_PARTICLE SKY_BUILD_SOFTBODY SKY_BUILD_WEATHER SKY_BUILD_WATER SKY_BUILD_USD SKY_BUILD_NETWORK SKY_BUILD_TEXCOMP_BC SKY_BUILD_TEXCOMP_ASTC)
+foreach(option SKY_BUILD_AUDIO SKY_BUILD_JOLT SKY_BUILD_RECAST SKY_BUILD_TERRAIN SKY_BUILD_VEGETATION SKY_BUILD_PVS SKY_BUILD_ANIMATION SKY_BUILD_PARTICLE SKY_BUILD_SOFTBODY SKY_BUILD_WEATHER SKY_BUILD_WATER SKY_BUILD_USD SKY_BUILD_NETWORK SKY_BUILD_TEXCOMP_BC SKY_BUILD_TEXCOMP_ASTC)
     set(${{option}} OFF)
 endforeach()
 set(SKY_BUILD_SOFTBODY {"ON" if softbody else "OFF"})
@@ -434,6 +434,96 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/nav-deps" "${{nav_deps}}")
                     self.assertIn("Content.Metadata", nav_deps)
                     self.assertEqual("JoltPhysics.Builder" in nav_deps, jolt)
                     self.assertEqual("SkyTerrain.Builder" in nav_deps, terrain)
+
+    def test_texcomp_plugins_builder_manifest_and_develop_mobile_gating(self):
+        plugins = {p["name"]: p for p in json.loads((ROOT / "plugins/plugins.json").read_text(encoding="utf-8"))["plugins"]}
+        self.assertEqual(plugins["texcomp-bc"], {
+            "name": "texcomp-bc",
+            "dir": "texcomp/bc",
+            "cmake_var": "SKY_BUILD_TEXCOMP_BC",
+            "enabled": False,
+        })
+        self.assertEqual(plugins["texcomp-astc"], {
+            "name": "texcomp-astc",
+            "dir": "texcomp/astc",
+            "cmake_var": "SKY_BUILD_TEXCOMP_ASTC",
+            "enabled": False,
+        })
+
+        for rel in ("configs/modules_editor.json", "configs/modules_asset_tool.json"):
+            entries = {m["name"]: m for m in json.loads((ROOT / rel).read_text(encoding="utf-8"))["modules"]}
+            self.assertEqual(entries["TexComp.BC"]["buildOption"], "SKY_BUILD_TEXCOMP_BC")
+            self.assertEqual(entries["TexComp.BC"]["dependencies"], ["Aurora.Cook"])
+            self.assertEqual(entries["TexComp.ASTC"]["buildOption"], "SKY_BUILD_TEXCOMP_ASTC")
+            self.assertEqual(entries["TexComp.ASTC"]["dependencies"], ["Aurora.Cook"])
+
+        for rel in ("configs/modules_game.json", "engine/templates/game/configs/modules_game.json", "configs/modules_asset_audit.json"):
+            entries = {m["name"] for m in json.loads((ROOT / rel).read_text(encoding="utf-8"))["modules"]}
+            self.assertNotIn("TexComp.BC", entries)
+            self.assertNotIn("TexComp.ASTC", entries)
+
+        # Verify plugin_switches.cmake forces both switches OFF for Shipping (SKY_DEVELOP=OFF) and mobile targets.
+        for label, develop, mobile, requested, expected in (
+            ("default-off", True, False, False, False),
+            ("develop-desktop-on", True, False, True, True),
+            ("shipping-forces-off", False, False, True, False),
+            ("mobile-forces-off", True, True, True, False),
+        ):
+            with self.subTest(case=label):
+                sys_name = 'set(CMAKE_SYSTEM_NAME "Android")' if mobile else ""
+                req_val = "ON" if requested else "OFF"
+                result, build = self.configure(f'''
+{sys_name}
+set(SKY_DEVELOP {"ON" if develop else "OFF"})
+set(SKY_BUILD_TEXCOMP_BC {req_val} CACHE BOOL "" FORCE)
+set(SKY_BUILD_TEXCOMP_ASTC {req_val} CACHE BOOL "" FORCE)
+include("{ROOT.as_posix()}/cmake/plugin_switches.cmake")
+''')
+                self.assertEqual(result.returncode, 0, result.stdout)
+                header = (build / "generated/framework/BuildOptions.h").read_text(encoding="utf-8")
+                expected_lit = "true" if expected else "false"
+                self.assertIn(f'{{"SKY_BUILD_TEXCOMP_BC", {expected_lit}}}', header)
+                self.assertIn(f'{{"SKY_BUILD_TEXCOMP_ASTC", {expected_lit}}}', header)
+
+        # Verify both plugin CMakeLists respect SKY_DEVELOP and SKY_MOBILE and attach only to SandboxEditor & AssetTool.
+        for develop, mobile in ((False, False), (True, True), (True, False)):
+            with self.subTest(develop=develop, mobile=mobile):
+                result, build = self.configure(f'''
+set(SKY_DEVELOP {"ON" if develop else "OFF"})
+set(SKY_MOBILE {"ON" if mobile else "OFF"})
+set(SKY_BUILD_TEST OFF)
+set(SKY_MODULE_PACKAGING static)
+function(sky_find_3rd)
+endfunction()
+foreach(dependency Core Framework AuroraCook.Static)
+    add_library(${{dependency}} INTERFACE)
+endforeach()
+add_library(3rdParty::bc7enc_rdo INTERFACE IMPORTED)
+add_library(3rdParty::astc INTERFACE IMPORTED)
+add_subdirectory("{ROOT.as_posix()}/plugins/texcomp/bc" texcomp_bc)
+add_subdirectory("{ROOT.as_posix()}/plugins/texcomp/astc" texcomp_astc)
+file(WRITE "${{CMAKE_BINARY_DIR}}/targets.txt" "")
+foreach(target TexComp.BC.Static TexComp.BC TexComp.ASTC.Static TexComp.ASTC)
+    if(TARGET ${{target}})
+        file(APPEND "${{CMAKE_BINARY_DIR}}/targets.txt" "${{target}}\\n")
+    endif()
+endforeach()
+foreach(consumer Launcher SandboxEditor AssetTool)
+    get_property(deps GLOBAL PROPERTY ${{consumer}}_DEP)
+    file(WRITE "${{CMAKE_BINARY_DIR}}/${{consumer}}-deps.txt" "${{deps}}")
+endforeach()
+''')
+                self.assertEqual(result.returncode, 0, result.stdout)
+                targets = set((build / "targets.txt").read_text(encoding="utf-8").splitlines())
+                active = develop and not mobile
+                for target in ("TexComp.BC.Static", "TexComp.BC", "TexComp.ASTC.Static", "TexComp.ASTC"):
+                    self.assertEqual(target in targets, active)
+                self.assertNotIn("TexComp.BC", (build / "Launcher-deps.txt").read_text(encoding="utf-8"))
+                self.assertNotIn("TexComp.ASTC", (build / "Launcher-deps.txt").read_text(encoding="utf-8"))
+                for consumer in ("SandboxEditor", "AssetTool"):
+                    deps = (build / f"{consumer}-deps.txt").read_text(encoding="utf-8").split(";")
+                    self.assertEqual("TexComp.BC" in deps, active)
+                    self.assertEqual("TexComp.ASTC" in deps, active)
 
 
 if __name__ == "__main__":

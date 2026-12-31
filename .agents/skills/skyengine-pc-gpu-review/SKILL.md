@@ -23,7 +23,7 @@ Relevant repository facts:
 - Aurora shaders live under `engine/aurora/assets/shaders`; plugins own their `assets/shaders` roots through module inventories
 - Material assets define explicit stage source/entry identities; inspect the selected project's assets and registered programs
 - Desktop cook targets inherit `pc_base` in `configs/cook_targets.jsonc` (`windows` uses BC7; `macos`/`linux` override to ASTC)
-- The texture-compression/build pipeline distinguishes Windows BC7 (`ispc_texcomp`) from mobile/Apple/Linux ASTC (`mobile_base` / `macos` / `linux`)
+- The texture-compression/build pipeline distinguishes Windows BC7 (`TexComp.BC` via `bc7enc_rdo`, gated by `SKY_BUILD_TEXCOMP_BC`) from mobile/Apple/Linux ASTC (`TexComp.ASTC` via `astc-encoder`, gated by `SKY_BUILD_TEXCOMP_ASTC`); both are optional developer-only builder plugins disabled by default and dispatched via `ImageBlockEncoderRegistry`
 
 ## Working rules
 

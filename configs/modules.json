@@ -125,6 +125,18 @@
       ]
     },
     {
+      "name": "TexComp.BC",
+      "roles": ["builder"],
+      "buildOption": "SKY_BUILD_TEXCOMP_BC",
+      "dependencies": ["Aurora.Cook"]
+    },
+    {
+      "name": "TexComp.ASTC",
+      "roles": ["builder"],
+      "buildOption": "SKY_BUILD_TEXCOMP_ASTC",
+      "dependencies": ["Aurora.Cook"]
+    },
+    {
       "name": "Aurora.Render.Editor",
       "roles": ["editor"],
       "dependencies": [

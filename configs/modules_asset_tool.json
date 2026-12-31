@@ -32,6 +32,20 @@
       ]
     },
     {
+      "name": "TexComp.BC",
+      "buildOption": "SKY_BUILD_TEXCOMP_BC",
+      "dependencies": [
+        "Aurora.Cook"
+      ]
+    },
+    {
+      "name": "TexComp.ASTC",
+      "buildOption": "SKY_BUILD_TEXCOMP_ASTC",
+      "dependencies": [
+        "Aurora.Cook"
+      ]
+    },
+    {
       "name": "Audio.Metadata",
       "dependencies": []
     },

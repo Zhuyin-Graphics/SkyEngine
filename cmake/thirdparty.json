@@ -381,15 +381,19 @@
 			}
 		},
 		{
-			"name": "ispc_texcomp",
-			"url": "https://github.com/bluesky013/ISPCTextureCompressor.git",
+			"name": "bc7enc_rdo",
+			"url": "https://github.com/richgel999/bc7enc_rdo.git",
+			"commit": "b9438627eef73a1157e84201b6fa6eb2ffd6d9f0",
 			"header_only": false,
 			"platforms": [
 				"Win32",
-				"MacOS-x86"
+				"MacOS-x86",
+				"MacOS-arm",
+				"Linux"
 			],
-			"custom": "build.py",
-			"custom_need_platform": true
+			"options_Linux": {
+				"CMAKE_POSITION_INDEPENDENT_CODE": "ON"
+			}
 		},
 		{
 			"name": "slang",

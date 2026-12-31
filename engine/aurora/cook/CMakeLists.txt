@@ -22,36 +22,13 @@ file(GLOB_RECURSE SRC_FILES image/src/* mesh/src/* material/src/* lodgroup/src/*
 file(GLOB_RECURSE INC_FILES image/include/* mesh/include/* material/include/* lodgroup/include/*)
 
 sky_find_3rd(TARGET stb          DIR stb)
-sky_find_3rd(TARGET astc         DIR astc)
 sky_find_3rd(TARGET assimp       DIR assimp)
 sky_find_3rd(TARGET meshoptimizer DIR meshoptimizer)
 
 set(COOK_THIRD_PARTY_LIBS
     3rdParty::stb
-    3rdParty::astc
     3rdParty::assimp
     3rdParty::meshoptimizer)
-
-# BC7 uses ispc_texcomp, which currently ships only Win32 and MacOS-x86 binaries.
-set(_sky_cook_has_ispc_texcomp ON)
-if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    set(_sky_cook_has_ispc_texcomp OFF)
-elseif (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-    if (CMAKE_OSX_ARCHITECTURES)
-        if (CMAKE_OSX_ARCHITECTURES MATCHES "arm64")
-            set(_sky_cook_has_ispc_texcomp OFF)
-        endif ()
-    elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
-        set(_sky_cook_has_ispc_texcomp OFF)
-    endif ()
-endif ()
-set(COOK_DEFINITIONS)
-if (_sky_cook_has_ispc_texcomp)
-    sky_find_3rd(TARGET ispc_texcomp DIR ispc_texcomp)
-    list(APPEND COOK_THIRD_PARTY_LIBS 3rdParty::ispc_texcomp)
-    list(APPEND COOK_DEFINITIONS SKY_COOK_HAS_ISPC_TEXCOMP=1)
-endif ()
-unset(_sky_cook_has_ispc_texcomp)
 
 sky_add_library(TARGET AuroraCook.Static STATIC
     SOURCES
@@ -76,9 +53,6 @@ sky_add_library(TARGET AuroraCook.Static STATIC
         Core
         ${COOK_THIRD_PARTY_LIBS}
     )
-if (COOK_DEFINITIONS)
-    target_compile_definitions(AuroraCook.Static PUBLIC ${COOK_DEFINITIONS})
-endif ()
 
 sky_add_module(TARGET Aurora.Cook
     SOURCES

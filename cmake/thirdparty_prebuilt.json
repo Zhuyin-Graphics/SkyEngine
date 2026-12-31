@@ -10,6 +10,7 @@
     "openssl",
     "asio",
     "protobuf",
-    "gns"
+    "gns",
+    "bc7enc_rdo"
   ]
 }
