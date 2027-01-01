@@ -179,16 +179,16 @@ namespace sky::water {
         }
 
         struct WaterDetailMipChain {
-            std::vector<uint8_t>        stagingBytes;
-            std::array<uint64_t, 9>     mipOffsets{};
-            std::array<uint32_t, 9>     mipExtents{};
+            std::vector<uint8_t>    stagingBytes;
+            std::array<uint64_t, 9> mipOffsets{};
+            std::array<uint32_t, 9> mipExtents{};
         };
 
         const WaterDetailMipChain &GetWaterDetailMipChain256()
         {
             static const WaterDetailMipChain chain = [] {
-                constexpr uint32_t  kSize = 256u;
-                WaterDetailMipChain result;
+                constexpr uint32_t   kSize = 256u;
+                WaterDetailMipChain  result;
                 std::vector<uint8_t> prevMip(static_cast<size_t>(kSize) * kSize * 4u);
                 const auto           toByte = [](float x) noexcept -> uint8_t {
                     return static_cast<uint8_t>(std::clamp(std::lround(std::clamp(x, 0.f, 1.f) * 255.f), 0l, 255l));
@@ -205,9 +205,9 @@ namespace sky::water {
 
                         constexpr std::array<uint32_t, 4> kPeriods = {{6u, 12u, 24u, 48u}};
                         constexpr std::array<float, 4>    kWeights = {{1.0f, 0.56f, 0.30f, 0.16f}};
-                        float gx = 0.f;
-                        float gy = 0.f;
-                        float fbm = 0.f;
+                        float                             gx       = 0.f;
+                        float                             gy       = 0.f;
+                        float                             fbm      = 0.f;
                         for (size_t o = 0; o < kPeriods.size(); ++o) {
                             float val = 0.f;
                             float dx  = 0.f;
@@ -226,8 +226,8 @@ namespace sky::water {
                         const float clump   = smoothstep(0.20f, 0.82f, fbm);
                         const float foam    = std::clamp(lace0 * 0.48f + lace1 * 0.34f + clump * 0.28f, 0.f, 1.f);
 
-                        const float cWall0 = std::pow(1.f - std::clamp(vCoarse * 1.9f, 0.f, 1.f), 3.0f);
-                        const float cWall1 = std::pow(1.f - std::clamp(vFine * 2.1f, 0.f, 1.f), 3.4f);
+                        const float cWall0  = std::pow(1.f - std::clamp(vCoarse * 1.9f, 0.f, 1.f), 3.0f);
+                        const float cWall1  = std::pow(1.f - std::clamp(vFine * 2.1f, 0.f, 1.f), 3.4f);
                         const float caustic = std::clamp(cWall0 * 0.65f + cWall1 * 0.55f, 0.f, 1.f);
 
                         const size_t idx = (static_cast<size_t>(y) * kSize + x) * 4u;
@@ -240,9 +240,9 @@ namespace sky::water {
 
                 uint64_t totalBytes = 0;
                 for (uint32_t mip = 0; mip < 9u; ++mip) {
-                    const uint32_t ext = std::max(1u, kSize >> mip);
-                    result.mipExtents[mip] = ext;
-                    result.mipOffsets[mip] = totalBytes;
+                    const uint32_t ext      = std::max(1u, kSize >> mip);
+                    result.mipExtents[mip]  = ext;
+                    result.mipOffsets[mip]  = totalBytes;
                     const uint64_t mipBytes = static_cast<uint64_t>(ext) * ext * 4u;
                     totalBytes += (mipBytes + 255ull) & ~255ull;
                 }
@@ -250,8 +250,8 @@ namespace sky::water {
                 std::memcpy(result.stagingBytes.data() + result.mipOffsets[0], prevMip.data(), prevMip.size());
 
                 for (uint32_t mip = 1; mip < 9u; ++mip) {
-                    const uint32_t prevExt = result.mipExtents[mip - 1u];
-                    const uint32_t curExt  = result.mipExtents[mip];
+                    const uint32_t       prevExt = result.mipExtents[mip - 1u];
+                    const uint32_t       curExt  = result.mipExtents[mip];
                     std::vector<uint8_t> curMip(static_cast<size_t>(curExt) * curExt * 4u);
                     for (uint32_t y = 0; y < curExt; ++y) {
                         for (uint32_t x = 0; x < curExt; ++x) {
@@ -282,7 +282,7 @@ namespace sky::water {
         const TemplateMeshCpu &GetPolarFunnelTemplateCpu(uint32_t tier)
         {
             static const std::array<TemplateMeshCpu, 4> kTiers = [] {
-                constexpr std::array<std::pair<uint32_t, uint32_t>, 4> kDims = {{{64u, 128u}, {40u, 80u}, {24u, 48u}, {12u, 24u}}};
+                constexpr std::array<std::pair<uint32_t, uint32_t>, 4> kDims  = {{{64u, 128u}, {40u, 80u}, {24u, 48u}, {12u, 24u}}};
                 constexpr float                                        kGamma = 1.65f;
                 std::array<TemplateMeshCpu, 4>                         out;
                 for (size_t t = 0; t < kDims.size(); ++t) {
@@ -326,8 +326,8 @@ namespace sky::water {
                 constexpr std::array<std::pair<uint32_t, uint32_t>, 4> kDims = {{{144u, 72u}, {96u, 48u}, {56u, 28u}, {28u, 16u}}};
                 std::array<TemplateMeshCpu, 4>                         out;
                 for (size_t t = 0; t < kDims.size(); ++t) {
-                    const uint32_t uSubdiv = kDims[t].first;
-                    const uint32_t vSubdiv = kDims[t].second;
+                    const uint32_t     uSubdiv = kDims[t].first;
+                    const uint32_t     vSubdiv = kDims[t].second;
                     std::vector<float> vCoords(vSubdiv + 1u, 0.f);
                     float              invSum = 0.f;
                     for (uint32_t j = 0; j < vSubdiv; ++j) {
@@ -384,12 +384,7 @@ namespace sky::water {
             return true;
         }
 
-        bool IsMeshletInsideAnyWhirlpoolHole(float                    mMinX,
-                                             float                    mMinZ,
-                                             float                    mMaxX,
-                                             float                    mMaxZ,
-                                             float                    xzPad,
-                                             std::span<const Vector4> holes) noexcept
+        bool IsMeshletInsideAnyWhirlpoolHole(float mMinX, float mMinZ, float mMaxX, float mMaxZ, float xzPad, std::span<const Vector4> holes) noexcept
         {
             for (const auto &hole : holes) {
                 if (hole.w <= 0.5f)
@@ -402,8 +397,8 @@ namespace sky::water {
                 const float dx1      = mMaxX - hole.x;
                 const float dz0      = mMinZ - hole.y;
                 const float dz1      = mMaxZ - hole.y;
-                if ((dx0 * dx0 + dz0 * dz0) < innerRSq && (dx1 * dx1 + dz0 * dz0) < innerRSq &&
-                    (dx0 * dx0 + dz1 * dz1) < innerRSq && (dx1 * dx1 + dz1 * dz1) < innerRSq) {
+                if ((dx0 * dx0 + dz0 * dz0) < innerRSq && (dx1 * dx1 + dz0 * dz0) < innerRSq && (dx0 * dx0 + dz1 * dz1) < innerRSq &&
+                    (dx1 * dx1 + dz1 * dz1) < innerRSq) {
                     return true;
                 }
             }
@@ -445,26 +440,24 @@ namespace sky::water {
             return false;
         }
 
-        void FillDepthAnomalyParams(shared::WaterDepthParams  &depthParams,
-                                    const WaterRenderBodyDraw &bodyDraw,
-                                    double                     wavePhaseSeconds) noexcept
+        void FillDepthAnomalyParams(shared::WaterDepthParams &depthParams, const WaterRenderBodyDraw &bodyDraw, double wavePhaseSeconds) noexcept
         {
-            const uint32_t wpCount = std::min(bodyDraw.whirlpoolCount, WaterStateLimits::MAX_OCEAN_WHIRLPOOLS);
-            const uint32_t bwCount = std::min(bodyDraw.breakingWaveCount, WaterStateLimits::MAX_OCEAN_BREAKING_WAVES);
+            const uint32_t wpCount  = std::min(bodyDraw.whirlpoolCount, WaterStateLimits::MAX_OCEAN_WHIRLPOOLS);
+            const uint32_t bwCount  = std::min(bodyDraw.breakingWaveCount, WaterStateLimits::MAX_OCEAN_BREAKING_WAVES);
             depthParams.anomalyMeta = {0.f, 0.f, static_cast<float>(wpCount), static_cast<float>(bwCount)};
             for (uint32_t i = 0u; i < wpCount; ++i) {
-                const auto &wp   = bodyDraw.whirlpools[i];
-                const float seam = wp.seamRadiusRatio * wp.outerRadius;
-                const float mode = wp.enabled ? 1.f : 0.f;
+                const auto &wp                         = bodyDraw.whirlpools[i];
+                const float seam                       = wp.seamRadiusRatio * wp.outerRadius;
+                const float mode                       = wp.enabled ? 1.f : 0.f;
                 depthParams.whirlpoolGeom[i]           = {wp.centerXZ.x, wp.centerXZ.y, wp.outerRadius, wp.coreRadius};
                 depthParams.whirlpoolSeamAndSpeed[i]   = {seam, wp.tangentialSpeed, wp.inflowSpeed, wp.drawdownDepth};
                 depthParams.whirlpoolSpiralAndFlags[i] = {static_cast<float>(wp.spiralArms), wp.spiralTwist, wp.spiralWaveAmp, 0.f};
                 depthParams.whirlpoolFoamAndSeed[i]    = {wp.foamIntensity, wp.throatMist, static_cast<float>(wp.seed), mode};
             }
             for (uint32_t i = 0u; i < bwCount; ++i) {
-                const auto &bw    = bodyDraw.breakingWaves[i];
-                const float phase = ResolveBreakingWavePhase(bw, wavePhaseSeconds);
-                const float mode  = bw.enabled ? (bw.mode == BreakingWaveMode::PLUNGING_RIBBON ? 3.f : 1.f) : 0.f;
+                const auto &bw                      = bodyDraw.breakingWaves[i];
+                const float phase                   = ResolveBreakingWavePhase(bw, wavePhaseSeconds);
+                const float mode                    = bw.enabled ? (bw.mode == BreakingWaveMode::PLUNGING_RIBBON ? 3.f : 1.f) : 0.f;
                 depthParams.breakingPosAndDir[i]    = {bw.centerXZ.x, bw.centerXZ.y, bw.directionXZ.x, bw.directionXZ.y};
                 depthParams.breakingShape[i]        = {bw.crestLength, bw.wavelength, bw.waveHeight, bw.curlStrength};
                 depthParams.breakingTiming[i]       = {phase, bw.barrelThickness, bw.trailLength, mode};
@@ -492,25 +485,23 @@ namespace sky::water {
                 const auto       &spec        = kAttrs[idx];
                 const std::string indexedName = std::string(spec.semantic) + std::to_string(spec.semanticIndex);
                 const auto        found       = std::find_if(inputs.begin(), inputs.end(), [&](const auto &input) {
-                    return (input.semantic == spec.semantic && input.semanticIndex == spec.semanticIndex) ||
-                           input.semantic == indexedName;
+                    return (input.semantic == spec.semantic && input.semanticIndex == spec.semanticIndex) || input.semantic == indexedName;
                 });
                 if (found == inputs.end())
                     return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, "WaterDepth vertex input is missing"};
-                outAttrs[idx] = {found->location, spec.binding, spec.offset, aurora::Format::F_RGBA32, spec.semantic,
-                                 spec.semanticIndex};
+                outAttrs[idx] = {found->location, spec.binding, spec.offset, aurora::Format::F_RGBA32, spec.semantic, spec.semanticIndex};
             }
             return {};
         }
 
         void ResolveLighting(const aurora::SceneRenderStageContext &stage,
-                             const Vector3                       &cameraPos,
-                             Vector4                             &outSunDirAndIntensity,
-                             Vector4                             &outSunColorAndHasScene,
-                             Vector4                             &outSkyZenithAndAmbient,
-                             Vector4                             &outSkyHorizonAndTime,
-                             bool                                 hasSceneColor,
-                             double                               wavePhaseSeconds)
+                             const Vector3                         &cameraPos,
+                             Vector4                               &outSunDirAndIntensity,
+                             Vector4                               &outSunColorAndHasScene,
+                             Vector4                               &outSkyZenithAndAmbient,
+                             Vector4                               &outSkyHorizonAndTime,
+                             bool                                   hasSceneColor,
+                             double                                 wavePhaseSeconds)
         {
             Vector3 sunDir{0.45f, 0.72f, 0.52f};
             Vector3 sunColor{1.0f, 0.96f, 0.88f};
@@ -520,11 +511,11 @@ namespace sky::water {
             for (const auto &l : stage.view.lights) {
                 if (l.light.kind != aurora::RenderLightKind::DIRECTIONAL)
                     continue;
-                sunDir       = NormalizeSafe({-l.light.direction.x, -l.light.direction.y, -l.light.direction.z}, sunDir);
-                sunColor     = l.light.color;
+                sunDir            = NormalizeSafe({-l.light.direction.x, -l.light.direction.y, -l.light.direction.z}, sunDir);
+                sunColor          = l.light.color;
                 const float scale = (l.light.unit == aurora::RenderLightUnit::PHOTOMETRIC) ? (1.f / aurora::PHYSICAL_LUMINANCE_SCALE) : 1.f;
-                sunIntensity = std::max(0.f, l.light.intensity * scale);
-                foundSun     = true;
+                sunIntensity      = std::max(0.f, l.light.intensity * scale);
+                foundSun          = true;
                 break;
             }
 
@@ -545,8 +536,7 @@ namespace sky::water {
                     }
                 }
                 const Vector3 skyEst = aurora::EvaluateSceneSkyRadiance(medium, cameraPos);
-                if (std::isfinite(skyEst.x) && std::isfinite(skyEst.y) && std::isfinite(skyEst.z) &&
-                    (skyEst.x + skyEst.y + skyEst.z) > 1e-4f) {
+                if (std::isfinite(skyEst.x) && std::isfinite(skyEst.y) && std::isfinite(skyEst.z) && (skyEst.x + skyEst.y + skyEst.z) > 1e-4f) {
                     skyZenith  = skyEst;
                     skyHorizon = skyEst * 1.45f + Vector3{0.15f, 0.22f, 0.28f};
                 }
@@ -582,26 +572,24 @@ namespace sky::water {
     void WaterRenderFeature::PruneCustomMeshes(std::span<const uint64_t> activeKeys)
     {
         std::lock_guard<std::mutex> lock(customMeshMutex);
-        std::erase_if(registeredCustomMeshes, [&](const auto &entry) {
-            return std::find(activeKeys.begin(), activeKeys.end(), entry.first) == activeKeys.end();
-        });
+        std::erase_if(registeredCustomMeshes,
+                      [&](const auto &entry) { return std::find(activeKeys.begin(), activeKeys.end(), entry.first) == activeKeys.end(); });
     }
 
     std::optional<aurora::FrameError> WaterRenderFeature::PreparePersistentMesh(aurora::FrameFeaturePrepareContext &context,
-                                                                                PersistentMeshGpu                &entry,
-                                                                                const void                       *vertexData,
-                                                                                uint32_t                          vertexCount,
-                                                                                uint64_t                          vertexBytes,
-                                                                                const void                       *indexData,
-                                                                                uint32_t                          indexCount,
-                                                                                uint64_t                          indexBytes,
-                                                                                aurora::IndexType                 indexType)
+                                                                                PersistentMeshGpu                  &entry,
+                                                                                const void                         *vertexData,
+                                                                                uint32_t                            vertexCount,
+                                                                                uint64_t                            vertexBytes,
+                                                                                const void                         *indexData,
+                                                                                uint32_t                            indexCount,
+                                                                                uint64_t                            indexBytes,
+                                                                                aurora::IndexType                   indexType)
     {
         if (entry.vb.IsValid() && entry.ib.IsValid())
             return {};
 
-        const auto createStaged = [&](const void *srcData, uint64_t bytes, aurora::BufferUsageFlags gpuUsage,
-                                      aurora::BufferHandle &stagingOut,
+        const auto createStaged = [&](const void *srcData, uint64_t bytes, aurora::BufferUsageFlags gpuUsage, aurora::BufferHandle &stagingOut,
                                       aurora::BufferHandle &gpuOut) -> std::optional<aurora::FrameError> {
             aurora::Buffer::Descriptor stageDesc;
             stageDesc.size   = bytes;
@@ -705,19 +693,19 @@ namespace sky::water {
             retiredBuffers.clear();
         } else {
             retiredBuffers.clear();
-            flowSampler                = {};
-            sceneColorSampler          = {};
-            depthSampler               = {};
-            depthShaders               = {};
-            depthAttributesByVariant   = {};
-            surfaceShaders             = {};
-            reactiveShaders            = {};
-            detailImage                = {};
-            detailImageSupported       = true;
-            detailImageUploadedGraph   = 0;
-            fftH0Image                 = {};
-            fftH0Supported             = true;
-            fftH0Key                   = {};
+            flowSampler              = {};
+            sceneColorSampler        = {};
+            depthSampler             = {};
+            depthShaders             = {};
+            depthAttributesByVariant = {};
+            surfaceShaders           = {};
+            reactiveShaders          = {};
+            detailImage              = {};
+            detailImageSupported     = true;
+            detailImageUploadedGraph = 0;
+            fftH0Image               = {};
+            fftH0Supported           = true;
+            fftH0Key                 = {};
             flowFallback.Reset();
             fftFallback.Reset();
             sceneFallback.Reset();
@@ -761,7 +749,7 @@ namespace sky::water {
         }
         if (needStaticShaders) {
             std::vector<aurora::ShaderHandle> newlyCreated;
-            const auto destroyNewlyCreated = [&]() {
+            const auto                        destroyNewlyCreated = [&]() {
                 for (const auto &h : newlyCreated)
                     (void)context.DestroyShader(h);
             };
@@ -859,9 +847,8 @@ namespace sky::water {
                                              static_cast<uint64_t>(grid.indices.size()) * sizeof(uint16_t), aurora::IndexType::U16);
             };
 
-            const auto preparePersistentInstanceSlot = [&](PersistentBufferSlot     &slot,
-                                                           const WaterPatchInstance &inst,
-                                                           bool                      withStaging) -> std::optional<aurora::FrameError> {
+            const auto preparePersistentInstanceSlot = [&](PersistentBufferSlot &slot, const WaterPatchInstance &inst,
+                                                           bool withStaging) -> std::optional<aurora::FrameError> {
                 if (slot.gpu.IsValid())
                     return {};
                 constexpr uint64_t   kBytes = sizeof(WaterPatchInstance);
@@ -946,120 +933,119 @@ namespace sky::water {
             };
 
             const auto *preparedInputs = context.GetInputs().prepared.get();
-            if (persistentBuffersSupported && preparedInputs) for (const auto &extPayload : preparedInputs->extensions) {
-                if (extPayload.feature != GetName())
-                    continue;
-                const auto inspected = InspectWaterPayloadGeometry(extPayload);
-                if (const auto *summary = std::get_if<WaterPayloadGeometrySummary>(&inspected)) {
-                    const uint32_t activeDraws = summary->enabled ? summary->drawCount : 0u;
-                    for (uint32_t bodyIdx = 0; bodyIdx < activeDraws; ++bodyIdx) {
-                        const auto &geomEntry = summary->entries[bodyIdx];
-                        const uint64_t meshKey = geomEntry.customMeshKey;
-                        if (meshKey != 0u) {
-                            if (customMeshGpuCache.size() >= 128u && !customMeshGpuCache.contains(meshKey)) {
-                                for (auto &[k, v] : customMeshGpuCache) {
-                                    (void)k;
-                                    destroyMeshEntry(v);
-                                }
-                                customMeshGpuCache.clear();
-                            }
-                            auto &gpuEntry = customMeshGpuCache[meshKey];
-                            if (!gpuEntry.vb.IsValid()) {
-                                std::shared_ptr<const WaterMeshPatch> cpuPatch;
-                                {
-                                    std::lock_guard<std::mutex> lock(customMeshMutex);
-                                    const auto it = registeredCustomMeshes.find(meshKey);
-                                    if (it != registeredCustomMeshes.end())
-                                        cpuPatch = it->second;
-                                }
-                                if (cpuPatch && !cpuPatch->vertices.empty() && !cpuPatch->indices.empty()) {
-                                    const auto err = PreparePersistentMesh(
-                                        context, gpuEntry, cpuPatch->vertices.data(),
-                                        static_cast<uint32_t>(cpuPatch->vertices.size()),
-                                        static_cast<uint64_t>(cpuPatch->vertices.size()) * sizeof(WaterMeshVertex),
-                                        cpuPatch->indices.data(), static_cast<uint32_t>(cpuPatch->indices.size()),
-                                        static_cast<uint64_t>(cpuPatch->indices.size()) * sizeof(uint32_t), aurora::IndexType::U32);
-                                    if (err)
-                                        return *err;
-                                    if (!persistentBuffersSupported)
-                                        break;
-                                }
-                            }
-                            continue;
-                        }
-                        if (geomEntry.hasInlineCustomMesh)
-                            continue;
-                        if (geomEntry.type == WaterGeometryType::INFINITE_OCEAN_MESH) {
-                            const uint32_t meshletSubdiv = SelectOceanMeshletSubdiv(geomEntry.subdivX);
-                            if (const auto err = ensureUnitGrid(meshletSubdiv, meshletSubdiv))
-                                return *err;
-                            for (const auto &viewData : preparedInputs->views) {
-                                if (std::find(extPayload.outputs.begin(), extPayload.outputs.end(), viewData.view.output) ==
-                                    extPayload.outputs.end()) {
-                                    continue;
-                                }
-                                const uint64_t vbKey = MakeViewBodyKey(MakeViewKey(viewData.id, viewData.view.output), bodyIdx);
-                                if (const auto err = ensureOceanSeedSlot(vbKey))
-                                    return *err;
-                            }
-                            for (const auto &outId : extPayload.outputs) {
-                                const bool hasMatchingView = std::any_of(
-                                    preparedInputs->views.begin(), preparedInputs->views.end(),
-                                    [&](const auto &viewData) { return viewData.view.output == outId; });
-                                if (!hasMatchingView) {
-                                    const uint64_t fallbackVbKey = MakeViewBodyKey(MakeViewKey({}, outId), bodyIdx);
-                                    if (const auto err = ensureOceanSeedSlot(fallbackVbKey))
-                                        return *err;
-                                }
-                            }
-                        } else {
-                            const uint32_t nx = std::clamp(geomEntry.subdivX, 1u, 64u);
-                            const uint32_t nz = std::clamp(geomEntry.subdivZ, 1u, 64u);
-                            if (const auto err = ensureUnitGrid(nx, nz))
-                                return *err;
-                            if (!geomEntry.followCamera && persistentBuffersSupported) {
-                                const WaterPatchInstance staticInst{
-                                    {geomEntry.centerOffset.x - geomEntry.extentX * 0.5f, geomEntry.elevation,
-                                     geomEntry.centerOffset.z - geomEntry.extentZ * 0.5f, geomEntry.extentX},
-                                    {geomEntry.extentZ, 0.f, static_cast<float>(nx | (nz << 8u)), 1.f},
-                                };
-                                const uint64_t instKey = HashBytesFnv1a64(&staticInst, sizeof(WaterPatchInstance));
-                                if (staticInstanceCache.size() >= 64u && !staticInstanceCache.contains(instKey)) {
-                                    for (auto &[k, v] : staticInstanceCache) {
+            if (persistentBuffersSupported && preparedInputs)
+                for (const auto &extPayload : preparedInputs->extensions) {
+                    if (extPayload.feature != GetName())
+                        continue;
+                    const auto inspected = InspectWaterPayloadGeometry(extPayload);
+                    if (const auto *summary = std::get_if<WaterPayloadGeometrySummary>(&inspected)) {
+                        const uint32_t activeDraws = summary->enabled ? summary->drawCount : 0u;
+                        for (uint32_t bodyIdx = 0; bodyIdx < activeDraws; ++bodyIdx) {
+                            const auto    &geomEntry = summary->entries[bodyIdx];
+                            const uint64_t meshKey   = geomEntry.customMeshKey;
+                            if (meshKey != 0u) {
+                                if (customMeshGpuCache.size() >= 128u && !customMeshGpuCache.contains(meshKey)) {
+                                    for (auto &[k, v] : customMeshGpuCache) {
                                         (void)k;
-                                        destroySlotEntry(v);
+                                        destroyMeshEntry(v);
                                     }
-                                    staticInstanceCache.clear();
+                                    customMeshGpuCache.clear();
                                 }
-                                if (const auto err = preparePersistentInstanceSlot(staticInstanceCache[instKey], staticInst, true))
-                                    return *err;
+                                auto &gpuEntry = customMeshGpuCache[meshKey];
+                                if (!gpuEntry.vb.IsValid()) {
+                                    std::shared_ptr<const WaterMeshPatch> cpuPatch;
+                                    {
+                                        std::lock_guard<std::mutex> lock(customMeshMutex);
+                                        const auto                  it = registeredCustomMeshes.find(meshKey);
+                                        if (it != registeredCustomMeshes.end())
+                                            cpuPatch = it->second;
+                                    }
+                                    if (cpuPatch && !cpuPatch->vertices.empty() && !cpuPatch->indices.empty()) {
+                                        const auto err = PreparePersistentMesh(
+                                            context, gpuEntry, cpuPatch->vertices.data(), static_cast<uint32_t>(cpuPatch->vertices.size()),
+                                            static_cast<uint64_t>(cpuPatch->vertices.size()) * sizeof(WaterMeshVertex), cpuPatch->indices.data(),
+                                            static_cast<uint32_t>(cpuPatch->indices.size()),
+                                            static_cast<uint64_t>(cpuPatch->indices.size()) * sizeof(uint32_t), aurora::IndexType::U32);
+                                        if (err)
+                                            return *err;
+                                        if (!persistentBuffersSupported)
+                                            break;
+                                    }
+                                }
+                                continue;
                             }
+                            if (geomEntry.hasInlineCustomMesh)
+                                continue;
+                            if (geomEntry.type == WaterGeometryType::INFINITE_OCEAN_MESH) {
+                                const uint32_t meshletSubdiv = SelectOceanMeshletSubdiv(geomEntry.subdivX);
+                                if (const auto err = ensureUnitGrid(meshletSubdiv, meshletSubdiv))
+                                    return *err;
+                                for (const auto &viewData : preparedInputs->views) {
+                                    if (std::find(extPayload.outputs.begin(), extPayload.outputs.end(), viewData.view.output) ==
+                                        extPayload.outputs.end()) {
+                                        continue;
+                                    }
+                                    const uint64_t vbKey = MakeViewBodyKey(MakeViewKey(viewData.id, viewData.view.output), bodyIdx);
+                                    if (const auto err = ensureOceanSeedSlot(vbKey))
+                                        return *err;
+                                }
+                                for (const auto &outId : extPayload.outputs) {
+                                    const bool hasMatchingView = std::any_of(preparedInputs->views.begin(), preparedInputs->views.end(),
+                                                                             [&](const auto &viewData) { return viewData.view.output == outId; });
+                                    if (!hasMatchingView) {
+                                        const uint64_t fallbackVbKey = MakeViewBodyKey(MakeViewKey({}, outId), bodyIdx);
+                                        if (const auto err = ensureOceanSeedSlot(fallbackVbKey))
+                                            return *err;
+                                    }
+                                }
+                            } else {
+                                const uint32_t nx = std::clamp(geomEntry.subdivX, 1u, 64u);
+                                const uint32_t nz = std::clamp(geomEntry.subdivZ, 1u, 64u);
+                                if (const auto err = ensureUnitGrid(nx, nz))
+                                    return *err;
+                                if (!geomEntry.followCamera && persistentBuffersSupported) {
+                                    const WaterPatchInstance staticInst{
+                                        {geomEntry.centerOffset.x - geomEntry.extentX * 0.5f, geomEntry.elevation,
+                                         geomEntry.centerOffset.z - geomEntry.extentZ * 0.5f, geomEntry.extentX},
+                                        {geomEntry.extentZ, 0.f, static_cast<float>(nx | (nz << 8u)), 1.f},
+                                    };
+                                    const uint64_t instKey = HashBytesFnv1a64(&staticInst, sizeof(WaterPatchInstance));
+                                    if (staticInstanceCache.size() >= 64u && !staticInstanceCache.contains(instKey)) {
+                                        for (auto &[k, v] : staticInstanceCache) {
+                                            (void)k;
+                                            destroySlotEntry(v);
+                                        }
+                                        staticInstanceCache.clear();
+                                    }
+                                    if (const auto err = preparePersistentInstanceSlot(staticInstanceCache[instKey], staticInst, true))
+                                        return *err;
+                                }
+                            }
+                            if (!persistentBuffersSupported)
+                                break;
                         }
-                        if (!persistentBuffersSupported)
-                            break;
                     }
                 }
-            }
 
             for (uint32_t tier = 0u; tier < 4u && persistentBuffersSupported; ++tier) {
                 if (!polarFunnelGpu[tier].vb.IsValid()) {
                     const auto &mesh = GetPolarFunnelTemplateCpu(tier);
-                    if (const auto err = PreparePersistentMesh(
-                            context, polarFunnelGpu[tier], mesh.vertices.data(), static_cast<uint32_t>(mesh.vertices.size()),
-                            static_cast<uint64_t>(mesh.vertices.size()) * sizeof(WaterMeshVertex), mesh.indices.data(),
-                            static_cast<uint32_t>(mesh.indices.size()), static_cast<uint64_t>(mesh.indices.size()) * sizeof(uint16_t),
-                            aurora::IndexType::U16))
+                    if (const auto err =
+                            PreparePersistentMesh(context, polarFunnelGpu[tier], mesh.vertices.data(), static_cast<uint32_t>(mesh.vertices.size()),
+                                                  static_cast<uint64_t>(mesh.vertices.size()) * sizeof(WaterMeshVertex), mesh.indices.data(),
+                                                  static_cast<uint32_t>(mesh.indices.size()),
+                                                  static_cast<uint64_t>(mesh.indices.size()) * sizeof(uint16_t), aurora::IndexType::U16))
                         return *err;
                 }
             }
             for (uint32_t tier = 0u; tier < 4u && persistentBuffersSupported; ++tier) {
                 if (!plungingRibbonGpu[tier].vb.IsValid()) {
                     const auto &mesh = GetPlungingRibbonTemplateCpu(tier);
-                    if (const auto err = PreparePersistentMesh(
-                            context, plungingRibbonGpu[tier], mesh.vertices.data(), static_cast<uint32_t>(mesh.vertices.size()),
-                            static_cast<uint64_t>(mesh.vertices.size()) * sizeof(WaterMeshVertex), mesh.indices.data(),
-                            static_cast<uint32_t>(mesh.indices.size()), static_cast<uint64_t>(mesh.indices.size()) * sizeof(uint16_t),
-                            aurora::IndexType::U16))
+                    if (const auto err =
+                            PreparePersistentMesh(context, plungingRibbonGpu[tier], mesh.vertices.data(), static_cast<uint32_t>(mesh.vertices.size()),
+                                                  static_cast<uint64_t>(mesh.vertices.size()) * sizeof(WaterMeshVertex), mesh.indices.data(),
+                                                  static_cast<uint32_t>(mesh.indices.size()),
+                                                  static_cast<uint64_t>(mesh.indices.size()) * sizeof(uint16_t), aurora::IndexType::U16))
                         return *err;
                 }
             }
@@ -1076,16 +1062,12 @@ namespace sky::water {
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, error->message};
 
         const auto target = context.GetOutput(stage.view.view.output);
-        if (!shaders[static_cast<size_t>(Program::FFT_INIT)].IsValid() ||
-            !shaders[static_cast<size_t>(Program::FFT_HORIZ)].IsValid() ||
-            !shaders[static_cast<size_t>(Program::FFT_VERT)].IsValid() ||
-            !shaders[static_cast<size_t>(Program::FFT_MIP)].IsValid() ||
-            !shaders[static_cast<size_t>(Program::HIZ_BASE)].IsValid() ||
-            !shaders[static_cast<size_t>(Program::HIZ_MIP)].IsValid() ||
-            !shaders[static_cast<size_t>(Program::MESHLET_INIT)].IsValid() ||
-            !shaders[static_cast<size_t>(Program::MESHLET_CULL)].IsValid() ||
-            !shaders[static_cast<size_t>(Program::SCENE_COPY)].IsValid() || !depthShaders[0].IsValid() || !target ||
-            !stage.depth.graph || !stage.extent.width || !stage.extent.height) {
+        if (!shaders[static_cast<size_t>(Program::FFT_INIT)].IsValid() || !shaders[static_cast<size_t>(Program::FFT_HORIZ)].IsValid() ||
+            !shaders[static_cast<size_t>(Program::FFT_VERT)].IsValid() || !shaders[static_cast<size_t>(Program::FFT_MIP)].IsValid() ||
+            !shaders[static_cast<size_t>(Program::HIZ_BASE)].IsValid() || !shaders[static_cast<size_t>(Program::HIZ_MIP)].IsValid() ||
+            !shaders[static_cast<size_t>(Program::MESHLET_INIT)].IsValid() || !shaders[static_cast<size_t>(Program::MESHLET_CULL)].IsValid() ||
+            !shaders[static_cast<size_t>(Program::SCENE_COPY)].IsValid() || !depthShaders[0].IsValid() || !target || !stage.depth.graph ||
+            !stage.extent.width || !stage.extent.height) {
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Water shader or scene attachments are unavailable"};
         }
 
@@ -1096,43 +1078,24 @@ namespace sky::water {
         const auto caps      = context.GetBackendCapabilities();
         const auto colorDesc = context.GetImageDescriptor(stage.color);
 
-        uint32_t stageColorBytes = 8u;
-        if (colorDesc) {
-            switch (colorDesc->format) {
-            case aurora::PixelFormat::RGBA8_UNORM:
-            case aurora::PixelFormat::BGRA8_UNORM:
-                stageColorBytes = 4u;
-                break;
-            case aurora::PixelFormat::RGBA16_SFLOAT:
-                stageColorBytes = 8u;
-                break;
-            case aurora::PixelFormat::RGBA32_SFLOAT:
-            default:
-                stageColorBytes = 16u;
-                break;
-            }
-        }
-        const uint32_t compositeDebugMode = static_cast<uint32_t>(wire.compositeShading.debugView);
-        const bool     wantDebug          = compositeDebugMode != 0u;
-        const uint32_t totalTileBytes     = 8u + 4u + 4u + stageColorBytes + (stage.temporalResponse.graph ? 4u : 0u);
-        const bool     useTileLocalRead   = caps.supportsTileLocalRead &&
-                                      (caps.maxTileColorBytesPerPixel == 0u || totalTileBytes <= caps.maxTileColorBytesPerPixel);
+        const aurora::PixelFormat stageColorFormat   = colorDesc ? colorDesc->format : aurora::PixelFormat::UNDEFINED;
+        const uint32_t            blockBytes         = aurora::GetImageFormatInfo(stageColorFormat).blockSize;
+        const uint32_t            stageColorBytes    = blockBytes > 0u ? blockBytes : 16u;
+        const uint32_t            compositeDebugMode = static_cast<uint32_t>(wire.compositeShading.debugView);
+        const bool                wantDebug          = compositeDebugMode != 0u;
+        const uint32_t            totalTileBytes     = 8u + 4u + 4u + stageColorBytes + (stage.temporalResponse.graph ? 4u : 0u);
+        const bool                useTileLocalRead =
+            caps.supportsTileLocalRead && (caps.maxTileColorBytesPerPixel == 0u || totalTileBytes <= caps.maxTileColorBytesPerPixel);
 
-        const auto compileSpecializedShader = [&](const char *path,
-                                                  const char *vertEntry,
-                                                  const char *fragEntry,
-                                                  bool tileLocalRead,
-                                                  bool includeTileKey,
-                                                  bool debugVariant,
+        const auto compileSpecializedShader = [&](const char *path, const char *vertEntry, const char *fragEntry, bool tileLocalRead,
+                                                  bool includeTileKey, bool debugVariant,
                                                   aurora::ShaderHandle &outShader) -> aurora::FrameOperationResult {
             aurora::ShaderTechnique technique;
             technique.vertex   = {.relativePath = path, .entry = vertEntry};
             technique.fragment = {.relativePath = path, .entry = fragEntry};
             if (includeTileKey)
-                technique.variant.entries.push_back(
-                    {Name("AURORA_TILE_LOCAL_READ"), tileLocalRead ? 1u : 0u, aurora::ShaderVariantType::BOOL});
-            technique.variant.entries.push_back(
-                {Name("WATER_DEBUG_VIEW"), debugVariant ? 1u : 0u, aurora::ShaderVariantType::BOOL});
+                technique.variant.entries.push_back({Name("AURORA_TILE_LOCAL_READ"), tileLocalRead ? 1u : 0u, aurora::ShaderVariantType::BOOL});
+            technique.variant.entries.push_back({Name("WATER_DEBUG_VIEW"), debugVariant ? 1u : 0u, aurora::ShaderVariantType::BOOL});
             auto compiled = aurora::CompileShaderTechnique(files, backend, technique);
             if (const auto *error = std::get_if<aurora::RendererError>(&compiled))
                 return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, error->message};
@@ -1149,8 +1112,7 @@ namespace sky::water {
 
         if (!depthShaders[depthVarIdx].IsValid()) {
             aurora::ShaderHandle compiledDepth;
-            if (auto res = compileSpecializedShader("water/WaterDepth.slang", "VSMain", "FSMain", false, false, wantDebug,
-                                                    compiledDepth);
+            if (auto res = compileSpecializedShader("water/WaterDepth.slang", "VSMain", "FSMain", false, false, wantDebug, compiledDepth);
                 std::holds_alternative<aurora::FrameError>(res))
                 return res;
             const auto refl = context.GetShaderReflection(compiledDepth);
@@ -1167,47 +1129,46 @@ namespace sky::water {
             depthAttributesByVariant[depthVarIdx] = std::move(attrs);
         }
         if (!surfaceShaders[surfaceVarIdx].IsValid()) {
-            if (auto res = compileSpecializedShader("water/WaterSurface.slang", "VSMain", "FSMain", useTileLocalRead, true,
-                                                    wantDebug, surfaceShaders[surfaceVarIdx]);
+            if (auto res = compileSpecializedShader("water/WaterSurface.slang", "VSMain", "FSMain", useTileLocalRead, true, wantDebug,
+                                                    surfaceShaders[surfaceVarIdx]);
                 std::holds_alternative<aurora::FrameError>(res))
                 return res;
         }
         if (stage.temporalResponse.graph && !reactiveShaders[reactiveVarIdx].IsValid()) {
-            if (auto res = compileSpecializedShader("water/WaterSurface.slang", "VSReactive", "FSReactive", useTileLocalRead, true,
-                                                    false, reactiveShaders[reactiveVarIdx]);
+            if (auto res = compileSpecializedShader("water/WaterSurface.slang", "VSReactive", "FSReactive", useTileLocalRead, true, false,
+                                                    reactiveShaders[reactiveVarIdx]);
                 std::holds_alternative<aurora::FrameError>(res))
                 return res;
         }
         const auto &activeDepthShader = depthShaders[depthVarIdx];
         const auto &activeDepthAttrs  = depthAttributesByVariant[depthVarIdx];
 
-        auto        sceneToLogical = aurora::RenderIdentityMatrix();
-        sceneToLogical.v[5]        = -1.f;
-        const auto projClip        = target->logicalToClip * sceneToLogical * stage.view.view.projection;
-        const auto viewProj        = projClip * stage.view.view.view;
-        const auto invViewProj     = viewProj.Inverse();
-        const auto camera          = stage.view.view.view.Inverse();
+        auto sceneToLogical    = aurora::RenderIdentityMatrix();
+        sceneToLogical.v[5]    = -1.f;
+        const auto projClip    = target->logicalToClip * sceneToLogical * stage.view.view.projection;
+        const auto viewProj    = projClip * stage.view.view.view;
+        const auto invViewProj = viewProj.Inverse();
+        const auto camera      = stage.view.view.view.Inverse();
         for (uint32_t i = 0; i < 16; ++i) {
             if (!std::isfinite(invViewProj.v[i]) || !std::isfinite(camera.v[i]))
                 return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, "Water requires invertible camera matrices"};
         }
 
-        const bool  isPerspLayout = std::abs(projClip.v[2]) < 1e-5f && std::abs(projClip.v[3]) < 1e-5f &&
-                                    std::abs(projClip.v[6]) < 1e-5f && std::abs(projClip.v[7]) < 1e-5f &&
-                                    std::abs(projClip.v[15]) < 1e-5f && std::abs(projClip.v[11]) > 1e-5f;
-        const float projA         = isPerspLayout ? (projClip.v[10] / projClip.v[11]) : 0.f;
-        const float projB         = isPerspLayout ? (projClip.v[14] / projClip.v[11]) : 1.f;
-        const bool  isFastPersp   = isPerspLayout && std::isfinite(projA) && std::isfinite(projB) && std::abs(projB) > 1e-5f &&
-                                    std::abs(0.5f - projA) > 1e-3f;
+        const bool isPerspLayout = std::abs(projClip.v[2]) < 1e-5f && std::abs(projClip.v[3]) < 1e-5f && std::abs(projClip.v[6]) < 1e-5f &&
+                                   std::abs(projClip.v[7]) < 1e-5f && std::abs(projClip.v[15]) < 1e-5f && std::abs(projClip.v[11]) > 1e-5f;
+        const float projA = isPerspLayout ? (projClip.v[10] / projClip.v[11]) : 0.f;
+        const float projB = isPerspLayout ? (projClip.v[14] / projClip.v[11]) : 1.f;
+        const bool  isFastPersp =
+            isPerspLayout && std::isfinite(projA) && std::isfinite(projB) && std::abs(projB) > 1e-5f && std::abs(0.5f - projA) > 1e-3f;
 
         if (!flowSampler.IsValid()) {
             aurora::Sampler::Descriptor samplerDesc;
-            samplerDesc.minFilter    = aurora::Filter::LINEAR;
-            samplerDesc.magFilter    = aurora::Filter::LINEAR;
-            samplerDesc.mipmapMode   = aurora::MipFilter::LINEAR;
-            samplerDesc.addressModeU = aurora::WrapMode::REPEAT;
-            samplerDesc.addressModeV = aurora::WrapMode::REPEAT;
-            samplerDesc.addressModeW = aurora::WrapMode::REPEAT;
+            samplerDesc.minFilter     = aurora::Filter::LINEAR;
+            samplerDesc.magFilter     = aurora::Filter::LINEAR;
+            samplerDesc.mipmapMode    = aurora::MipFilter::LINEAR;
+            samplerDesc.addressModeU  = aurora::WrapMode::REPEAT;
+            samplerDesc.addressModeV  = aurora::WrapMode::REPEAT;
+            samplerDesc.addressModeW  = aurora::WrapMode::REPEAT;
             const auto createdSampler = context.CreateSampler(samplerDesc);
             if (const auto *error = std::get_if<aurora::FrameError>(&createdSampler))
                 return *error;
@@ -1216,12 +1177,12 @@ namespace sky::water {
 
         if (!sceneColorSampler.IsValid()) {
             aurora::Sampler::Descriptor samplerDesc;
-            samplerDesc.minFilter    = aurora::Filter::LINEAR;
-            samplerDesc.magFilter    = aurora::Filter::LINEAR;
-            samplerDesc.mipmapMode   = aurora::MipFilter::LINEAR;
-            samplerDesc.addressModeU = aurora::WrapMode::CLAMP_TO_EDGE;
-            samplerDesc.addressModeV = aurora::WrapMode::CLAMP_TO_EDGE;
-            samplerDesc.addressModeW = aurora::WrapMode::CLAMP_TO_EDGE;
+            samplerDesc.minFilter     = aurora::Filter::LINEAR;
+            samplerDesc.magFilter     = aurora::Filter::LINEAR;
+            samplerDesc.mipmapMode    = aurora::MipFilter::LINEAR;
+            samplerDesc.addressModeU  = aurora::WrapMode::CLAMP_TO_EDGE;
+            samplerDesc.addressModeV  = aurora::WrapMode::CLAMP_TO_EDGE;
+            samplerDesc.addressModeW  = aurora::WrapMode::CLAMP_TO_EDGE;
             const auto createdSampler = context.CreateSampler(samplerDesc);
             if (const auto *error = std::get_if<aurora::FrameError>(&createdSampler))
                 return *error;
@@ -1230,12 +1191,12 @@ namespace sky::water {
 
         if (!depthSampler.IsValid()) {
             aurora::Sampler::Descriptor samplerDesc;
-            samplerDesc.minFilter    = aurora::Filter::NEAREST;
-            samplerDesc.magFilter    = aurora::Filter::NEAREST;
-            samplerDesc.mipmapMode   = aurora::MipFilter::NEAREST;
-            samplerDesc.addressModeU = aurora::WrapMode::CLAMP_TO_EDGE;
-            samplerDesc.addressModeV = aurora::WrapMode::CLAMP_TO_EDGE;
-            samplerDesc.addressModeW = aurora::WrapMode::CLAMP_TO_EDGE;
+            samplerDesc.minFilter     = aurora::Filter::NEAREST;
+            samplerDesc.magFilter     = aurora::Filter::NEAREST;
+            samplerDesc.mipmapMode    = aurora::MipFilter::NEAREST;
+            samplerDesc.addressModeU  = aurora::WrapMode::CLAMP_TO_EDGE;
+            samplerDesc.addressModeV  = aurora::WrapMode::CLAMP_TO_EDGE;
+            samplerDesc.addressModeW  = aurora::WrapMode::CLAMP_TO_EDGE;
             const auto createdSampler = context.CreateSampler(samplerDesc);
             if (const auto *error = std::get_if<aurora::FrameError>(&createdSampler))
                 return *error;
@@ -1245,23 +1206,22 @@ namespace sky::water {
         const bool    reverseDepth = stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE;
         const Vector3 cameraPos{camera.v[12], camera.v[13], camera.v[14]};
         const Vector4 cameraVec{cameraPos.x, cameraPos.y, cameraPos.z, stage.view.view.projection.v[15] != 0.f ? 1.f : 0.f};
-        const Vector4 displayVec{1.f / stage.extent.width, 1.f / stage.extent.height, -1.f,
-                                 static_cast<float>(wire.drawCount)};
+        const Vector4 displayVec{1.f / stage.extent.width, 1.f / stage.extent.height, -1.f, static_cast<float>(wire.drawCount)};
         const Vector4 depthPolicy{reverseDepth ? 1.f : 0.f, projA, isFastPersp ? 1.f : 0.f, projB};
 
-        const bool     hasSceneColor      = colorDesc && colorDesc->usage.TestBit(aurora::ImageUsageFlagBit::SAMPLED);
+        const bool hasSceneColor = colorDesc && colorDesc->usage.TestBit(aurora::ImageUsageFlagBit::SAMPLED);
 
         std::optional<aurora::GraphImageHandle> fallback1x1;
-        const auto getFallback1x1 = [&](const char *label, aurora::ClearValue clearColor)
-            -> std::variant<aurora::FrameError, aurora::GraphImageHandle> {
+        const auto                              getFallback1x1 = [&](const char        *label,
+                                        aurora::ClearValue clearColor) -> std::variant<aurora::FrameError, aurora::GraphImageHandle> {
             aurora::Image::Descriptor desc;
-            desc.format = aurora::PixelFormat::RGBA16_SFLOAT;
-            desc.extent = {1, 1, 1};
-            desc.usage  = aurora::ImageUsageFlagBit::RENDER_TARGET | aurora::ImageUsageFlagBit::SAMPLED;
+            desc.format        = aurora::PixelFormat::RGBA16_SFLOAT;
+            desc.extent        = {1, 1, 1};
+            desc.usage         = aurora::ImageUsageFlagBit::RENDER_TARGET | aurora::ImageUsageFlagBit::SAMPLED;
             const auto created = context.CreateImage(desc);
             if (const auto *error = std::get_if<aurora::FrameError>(&created))
                 return *error;
-            const auto handle = std::get<aurora::GraphImageHandle>(created);
+            const auto             handle = std::get<aurora::GraphImageHandle>(created);
             aurora::ClearImagePass clear;
             clear.image        = handle;
             clear.color        = clearColor;
@@ -1271,8 +1231,7 @@ namespace sky::water {
             return handle;
         };
         const auto getPersistent1x1 = [&](PersistentColor1x1 &slot, const char *label, std::array<uint8_t, 4> rgba8,
-                                          aurora::ClearValue clearColor)
-            -> std::variant<aurora::FrameError, aurora::GraphImageHandle> {
+                                          aurora::ClearValue clearColor) -> std::variant<aurora::FrameError, aurora::GraphImageHandle> {
             if (slot.supported) {
                 aurora::Image::Descriptor desc;
                 desc.format    = aurora::PixelFormat::RGBA8_UNORM;
@@ -1302,22 +1261,21 @@ namespace sky::water {
                     } else {
                         const auto impInfo = std::get<aurora::FrameImportedImage>(imported);
                         if (!impInfo.initialized && slot.uploadedGraph != impInfo.image.graph) {
-                            auto staged = context.Upload(std::as_bytes(std::span<const uint8_t>(rgba8)),
-                                                         aurora::BufferUsageFlagBit::STORAGE, 256u);
+                            auto staged = context.Upload(std::as_bytes(std::span<const uint8_t>(rgba8)), aurora::BufferUsageFlagBit::STORAGE, 256u);
                             if (const auto *error = std::get_if<aurora::FrameError>(&staged))
                                 return *error;
-                            const auto stageRange = std::get<aurora::RasterBufferRange>(staged);
+                            const auto                  stageRange = std::get<aurora::RasterBufferRange>(staged);
                             aurora::BufferImageCopyPass copyPass;
                             copyPass.buffer    = stageRange.buffer;
                             copyPass.image     = impInfo.image;
                             copyPass.direction = aurora::ImageCopyDirection::BUFFER_TO_IMAGE;
                             copyPass.region    = aurora::BufferImageCopy{
-                                .bufferOffset      = stageRange.offset,
-                                .bufferRowLength   = 0u,
-                                .bufferImageHeight = 0u,
-                                .subRange          = {0u, 0u, 1u, aurora::AspectFlagBit::COLOR_BIT},
-                                .imageOffset       = {0, 0, 0},
-                                .imageExtent       = {1u, 1u, 1u},
+                                   .bufferOffset      = stageRange.offset,
+                                   .bufferRowLength   = 0u,
+                                   .bufferImageHeight = 0u,
+                                   .subRange          = {0u, 0u, 1u, aurora::AspectFlagBit::COLOR_BIT},
+                                   .imageOffset       = {0, 0, 0},
+                                   .imageExtent       = {1u, 1u, 1u},
                             };
                             copyPass.profileLabel = label;
                             if (auto res = context.Copy(std::move(copyPass)); std::holds_alternative<aurora::FrameError>(res))
@@ -1339,10 +1297,10 @@ namespace sky::water {
             aurora::IndexType         indexType  = aurora::IndexType::U16;
             uint32_t                  indexCount = 0;
         };
-        std::unordered_map<const PersistentMeshGpu *, ResolvedMeshBinding>      importedPersistent;
-        std::vector<PersistentMeshGpu *>                                        newlyUploadedPersistent;
+        std::unordered_map<const PersistentMeshGpu *, ResolvedMeshBinding>          importedPersistent;
+        std::vector<PersistentMeshGpu *>                                            newlyUploadedPersistent;
         std::unordered_map<const PersistentBufferSlot *, aurora::RasterBufferRange> importedInstanceSlots;
-        std::vector<PersistentBufferSlot *>                                     newlyUploadedSlots;
+        std::vector<PersistentBufferSlot *>                                         newlyUploadedSlots;
         struct PendingOceanSeedCommit {
             PersistentBufferSlot *slot  = nullptr;
             uint64_t              hash  = 0;
@@ -1351,10 +1309,8 @@ namespace sky::water {
         std::vector<PendingOceanSeedCommit> pendingOceanSeedCommits;
         const uint64_t                      viewKey = MakeViewKey(stage.view.id, stage.view.view.output);
 
-        const auto resolvePersistentInstance = [&](PersistentBufferSlot     &slot,
-                                                   const WaterPatchInstance &inst,
-                                                   const char               *label)
-            -> std::variant<aurora::FrameError, aurora::RasterBufferRange> {
+        const auto resolvePersistentInstance = [&](PersistentBufferSlot &slot, const WaterPatchInstance &inst,
+                                                   const char *label) -> std::variant<aurora::FrameError, aurora::RasterBufferRange> {
             const auto existing = importedInstanceSlots.find(&slot);
             if (existing != importedInstanceSlots.end())
                 return existing->second;
@@ -1370,8 +1326,8 @@ namespace sky::water {
                 } else {
                     const auto gpuHandle = std::get<aurora::GraphBufferHandle>(gpuImp);
                     if (!slot.uploaded) {
-                        const auto stageImp = context.ImportBuffer(slot.staging, aurora::CopyBufferState::HOST_WRITE,
-                                                                   aurora::CopyBufferState::HOST_WRITE, true);
+                        const auto stageImp =
+                            context.ImportBuffer(slot.staging, aurora::CopyBufferState::HOST_WRITE, aurora::CopyBufferState::HOST_WRITE, true);
                         if (const auto *error = std::get_if<aurora::FrameError>(&stageImp))
                             return *error;
                         if (auto res = context.Copy({std::get<aurora::GraphBufferHandle>(stageImp), gpuHandle, 0, 0, kBytes, false, label});
@@ -1410,8 +1366,8 @@ namespace sky::water {
                     context.ImportBuffer(entry.vbStaging, aurora::CopyBufferState::HOST_WRITE, aurora::CopyBufferState::HOST_WRITE, true);
                 if (const auto *error = std::get_if<aurora::FrameError>(&vbStageImp))
                     return *error;
-                if (auto res = context.Copy({std::get<aurora::GraphBufferHandle>(vbStageImp), vbHandle, 0, 0, entry.vertexBytes, false,
-                                             "water.mesh.vb.upload"});
+                if (auto res = context.Copy(
+                        {std::get<aurora::GraphBufferHandle>(vbStageImp), vbHandle, 0, 0, entry.vertexBytes, false, "water.mesh.vb.upload"});
                     std::holds_alternative<aurora::FrameError>(res))
                     return std::get<aurora::FrameError>(res);
 
@@ -1419,8 +1375,8 @@ namespace sky::water {
                     context.ImportBuffer(entry.ibStaging, aurora::CopyBufferState::HOST_WRITE, aurora::CopyBufferState::HOST_WRITE, true);
                 if (const auto *error = std::get_if<aurora::FrameError>(&ibStageImp))
                     return *error;
-                if (auto res = context.Copy({std::get<aurora::GraphBufferHandle>(ibStageImp), ibHandle, 0, 0, entry.indexBytes, false,
-                                             "water.mesh.ib.upload"});
+                if (auto res = context.Copy(
+                        {std::get<aurora::GraphBufferHandle>(ibStageImp), ibHandle, 0, 0, entry.indexBytes, false, "water.mesh.ib.upload"});
                     std::holds_alternative<aurora::FrameError>(res))
                     return std::get<aurora::FrameError>(res);
 
@@ -1440,8 +1396,8 @@ namespace sky::water {
         // Resolve persistent 9-mip 256x256 Voronoi/FBM detail texture once per device lifecycle.
         aurora::GraphImageHandle detailTexHandle;
         if (detailImageSupported) {
-            constexpr uint32_t kDetailSize = 256u;
-            constexpr uint32_t kDetailMips = 9u;
+            constexpr uint32_t        kDetailSize = 256u;
+            constexpr uint32_t        kDetailMips = 9u;
             aurora::Image::Descriptor detailDesc;
             detailDesc.format    = aurora::PixelFormat::RGBA8_UNORM;
             detailDesc.extent    = {kDetailSize, kDetailSize, 1u};
@@ -1472,8 +1428,8 @@ namespace sky::water {
                     detailTexHandle    = impInfo.image;
                     if (!impInfo.initialized && detailImageUploadedGraph != detailTexHandle.graph) {
                         const auto &detailChain = GetWaterDetailMipChain256();
-                        auto        staged = context.Upload(std::as_bytes(std::span<const uint8_t>(detailChain.stagingBytes)),
-                                                            aurora::BufferUsageFlagBit::STORAGE, 256u);
+                        auto        staged      = context.Upload(std::as_bytes(std::span<const uint8_t>(detailChain.stagingBytes)),
+                                                                 aurora::BufferUsageFlagBit::STORAGE, 256u);
                         if (const auto *error = std::get_if<aurora::FrameError>(&staged))
                             return *error;
                         const auto stageRange = std::get<aurora::RasterBufferRange>(staged);
@@ -1484,12 +1440,12 @@ namespace sky::water {
                             copyPass.image     = detailTexHandle;
                             copyPass.direction = aurora::ImageCopyDirection::BUFFER_TO_IMAGE;
                             copyPass.region    = aurora::BufferImageCopy{
-                                .bufferOffset      = stageRange.offset + detailChain.mipOffsets[mip],
-                                .bufferRowLength   = 0u,
-                                .bufferImageHeight = 0u,
-                                .subRange          = {mip, 0u, 1u, aurora::AspectFlagBit::COLOR_BIT},
-                                .imageOffset       = {0, 0, 0},
-                                .imageExtent       = {mipExt, mipExt, 1u},
+                                   .bufferOffset      = stageRange.offset + detailChain.mipOffsets[mip],
+                                   .bufferRowLength   = 0u,
+                                   .bufferImageHeight = 0u,
+                                   .subRange          = {mip, 0u, 1u, aurora::AspectFlagBit::COLOR_BIT},
+                                   .imageOffset       = {0, 0, 0},
+                                   .imageExtent       = {mipExt, mipExt, 1u},
                             };
                             copyPass.profileLabel = "water.detail.upload";
                             if (auto res = context.Copy(std::move(copyPass)); std::holds_alternative<aurora::FrameError>(res))
@@ -1524,9 +1480,9 @@ namespace sky::water {
             }
         }
 
-        const OceanFftResolvedParams fftParams =
-            (hasFftOcean && primaryOcean) ? ResolveOceanFftRuntimeParams(primaryOcean->fft, primaryOcean->gerstner, wire.wind)
-                                          : OceanFftResolvedParams{};
+        const OceanFftResolvedParams fftParams = (hasFftOcean && primaryOcean)
+                                                     ? ResolveOceanFftRuntimeParams(primaryOcean->fft, primaryOcean->gerstner, wire.wind)
+                                                     : OceanFftResolvedParams{};
 
         std::array<aurora::GraphImageHandle, 3> fftDispHandles{};
         std::array<aurora::GraphImageHandle, 3> fftDerivHandles{};
@@ -1587,16 +1543,14 @@ namespace sky::water {
             }
 
             shared::WaterFftHorizontalParams hParams{};
-            hParams.cascadeLengths       = {fftParams.cascadeLengths[0], fftParams.cascadeLengths[1], fftParams.cascadeLengths[2],
-                                            fftParams.fetchMeters};
-            hParams.cascadeKMin          = {fftParams.kMin[0], fftParams.kMin[1], fftParams.kMin[2], 0.f};
-            hParams.cascadeKMax          = {fftParams.kMax[0], fftParams.kMax[1], fftParams.kMax[2], 0.f};
-            hParams.cascadeSeeds         = {static_cast<float>(fftParams.seeds[0]), static_cast<float>(fftParams.seeds[1]),
-                                            static_cast<float>(fftParams.seeds[2]), 0.f};
-            hParams.cascadeAmpScales     = {fftParams.ampScales[0], fftParams.ampScales[1], fftParams.ampScales[2],
-                                            fftParams.speedScale};
-            hParams.cascadeDirAligns     = {fftParams.dirAligns[0], fftParams.dirAligns[1], fftParams.dirAligns[2], 0.f};
-            hParams.cascadeWindXY01      = {fftParams.windCX[0], fftParams.windCZ[0], fftParams.windCX[1], fftParams.windCZ[1]};
+            hParams.cascadeLengths   = {fftParams.cascadeLengths[0], fftParams.cascadeLengths[1], fftParams.cascadeLengths[2], fftParams.fetchMeters};
+            hParams.cascadeKMin      = {fftParams.kMin[0], fftParams.kMin[1], fftParams.kMin[2], 0.f};
+            hParams.cascadeKMax      = {fftParams.kMax[0], fftParams.kMax[1], fftParams.kMax[2], 0.f};
+            hParams.cascadeSeeds     = {static_cast<float>(fftParams.seeds[0]), static_cast<float>(fftParams.seeds[1]),
+                                        static_cast<float>(fftParams.seeds[2]), 0.f};
+            hParams.cascadeAmpScales = {fftParams.ampScales[0], fftParams.ampScales[1], fftParams.ampScales[2], fftParams.speedScale};
+            hParams.cascadeDirAligns = {fftParams.dirAligns[0], fftParams.dirAligns[1], fftParams.dirAligns[2], 0.f};
+            hParams.cascadeWindXY01  = {fftParams.windCX[0], fftParams.windCZ[0], fftParams.windCX[1], fftParams.windCZ[1]};
             hParams.cascadeWindXY2AndEnv = {fftParams.windCX[2], fftParams.windCZ[2], fftParams.effectiveWind, phaseSec};
 
             auto hUni = context.WriteUniform(1u, 0u, std::as_bytes(std::span{&hParams, 1}), aurora::ShaderResourceType::UNIFORM_BUFFER);
@@ -1612,11 +1566,9 @@ namespace sky::water {
                 aurora::ComputeBindingDraft initDraft;
                 initDraft.buffers.push_back({1u, 0u, hUniRange, 0u, aurora::FrameAccessMode::READ});
                 initDraft.images.push_back({1u, 1u, h0Handle, mip0View, aurora::FrameAccessMode::WRITE});
-                if (auto bound = aurora::SetComputeBindings(initSpecPass, std::move(initDraft));
-                    std::holds_alternative<aurora::FrameError>(bound))
+                if (auto bound = aurora::SetComputeBindings(initSpecPass, std::move(initDraft)); std::holds_alternative<aurora::FrameError>(bound))
                     return bound;
-                if (auto dispatched = context.Compute(std::move(initSpecPass));
-                    std::holds_alternative<aurora::FrameError>(dispatched))
+                if (auto dispatched = context.Compute(std::move(initSpecPass)); std::holds_alternative<aurora::FrameError>(dispatched))
                     return dispatched;
                 if (h0Export) {
                     if (auto res = context.Export(h0Handle); std::holds_alternative<aurora::FrameError>(res))
@@ -1671,8 +1623,7 @@ namespace sky::water {
             hDraft.images.push_back({1u, 2u, h0Handle, mip0View, aurora::FrameAccessMode::READ});
             hDraft.images.push_back({1u, 3u, fftTemp0, mip0View, aurora::FrameAccessMode::WRITE});
             hDraft.images.push_back({1u, 4u, fftTemp1, mip0View, aurora::FrameAccessMode::WRITE});
-            if (auto bound = aurora::SetComputeBindings(hPass, std::move(hDraft));
-                std::holds_alternative<aurora::FrameError>(bound))
+            if (auto bound = aurora::SetComputeBindings(hPass, std::move(hDraft)); std::holds_alternative<aurora::FrameError>(bound))
                 return bound;
             if (auto dispatched = context.Compute(std::move(hPass)); std::holds_alternative<aurora::FrameError>(dispatched))
                 return dispatched;
@@ -1699,8 +1650,7 @@ namespace sky::water {
             vDraft.images.push_back({1u, 6u, fftDerivHandles[0], mip0View, aurora::FrameAccessMode::WRITE});
             vDraft.images.push_back({1u, 7u, fftDerivHandles[1], mip0View, aurora::FrameAccessMode::WRITE});
             vDraft.images.push_back({1u, 8u, fftDerivHandles[2], mip0View, aurora::FrameAccessMode::WRITE});
-            if (auto bound = aurora::SetComputeBindings(vPass, std::move(vDraft));
-                std::holds_alternative<aurora::FrameError>(bound))
+            if (auto bound = aurora::SetComputeBindings(vPass, std::move(vDraft)); std::holds_alternative<aurora::FrameError>(bound))
                 return bound;
             if (auto dispatched = context.Compute(std::move(vPass)); std::holds_alternative<aurora::FrameError>(dispatched))
                 return dispatched;
@@ -1717,8 +1667,7 @@ namespace sky::water {
                     const aurora::RasterImageView dstView{aurora::ImageViewType::VIEW_2D, mip, 1u, 0u, 1u};
                     mDraft.images.push_back({1u, mip, fftDerivHandles[c], dstView, aurora::FrameAccessMode::WRITE});
                 }
-                if (auto bound = aurora::SetComputeBindings(mPass, std::move(mDraft));
-                    std::holds_alternative<aurora::FrameError>(bound))
+                if (auto bound = aurora::SetComputeBindings(mPass, std::move(mDraft)); std::holds_alternative<aurora::FrameError>(bound))
                     return bound;
                 if (auto dispatched = context.Compute(std::move(mPass)); std::holds_alternative<aurora::FrameError>(dispatched))
                     return dispatched;
@@ -1763,7 +1712,7 @@ namespace sky::water {
         uint32_t                 hizW     = 1u;
         uint32_t                 hizH     = 1u;
         aurora::GraphImageHandle hizTex{};
-        const auto ensureHiz = [&]() -> std::variant<aurora::FrameError, bool> {
+        const auto               ensureHiz = [&]() -> std::variant<aurora::FrameError, bool> {
             if (hizBuilt)
                 return hizReady;
             hizBuilt = true;
@@ -1789,13 +1738,13 @@ namespace sky::water {
             hizTex = std::get<aurora::GraphImageHandle>(hizRes);
 
             shared::WaterHiZParams hizParams{};
-            hizParams.dimsAndMode = {static_cast<float>(stage.extent.width), static_cast<float>(stage.extent.height),
-                                     static_cast<float>(hizW), static_cast<float>(hizH)};
-            hizParams.flags       = {reverseDepth ? 1.f : 0.f, 0.f, 0.f, 0.f};
+            hizParams.dimsAndMode = {static_cast<float>(stage.extent.width), static_cast<float>(stage.extent.height), static_cast<float>(hizW),
+                                     static_cast<float>(hizH)};
+            hizParams.flags = {reverseDepth ? 1.f : 0.f, 0.f, 0.f, 0.f};
             auto hizUni = context.WriteUniform(1u, 0u, std::as_bytes(std::span{&hizParams, 1}), aurora::ShaderResourceType::UNIFORM_BUFFER);
             if (const auto *error = std::get_if<aurora::FrameError>(&hizUni))
                 return *error;
-            const auto hizUniRange = std::get<aurora::RasterUniformBinding>(hizUni).range;
+            const auto                    hizUniRange = std::get<aurora::RasterUniformBinding>(hizUni).range;
             const aurora::RasterImageView mip0View{aurora::ImageViewType::VIEW_2D, 0u, 1u, 0u, 1u};
 
             aurora::FrameComputePass basePass;
@@ -1807,8 +1756,7 @@ namespace sky::water {
             bDraft.images.push_back({1u, 1u, stage.depth, mip0View, aurora::FrameAccessMode::READ});
             bDraft.images.push_back({1u, 3u, hizTex, mip0View, aurora::FrameAccessMode::WRITE});
             bDraft.samplers.push_back({1u, 8u, depthSampler});
-            if (auto bound = aurora::SetComputeBindings(basePass, std::move(bDraft));
-                std::holds_alternative<aurora::FrameError>(bound))
+            if (auto bound = aurora::SetComputeBindings(basePass, std::move(bDraft)); std::holds_alternative<aurora::FrameError>(bound))
                 return std::get<aurora::FrameError>(bound);
             if (auto dispatched = context.Compute(std::move(basePass)); std::holds_alternative<aurora::FrameError>(dispatched))
                 return std::get<aurora::FrameError>(dispatched);
@@ -1824,8 +1772,7 @@ namespace sky::water {
                 const aurora::RasterImageView dstView{aurora::ImageViewType::VIEW_2D, mip, 1u, 0u, 1u};
                 mDraft.images.push_back({1u, 3u + mip, hizTex, dstView, aurora::FrameAccessMode::WRITE});
             }
-            if (auto bound = aurora::SetComputeBindings(mipPass, std::move(mDraft));
-                std::holds_alternative<aurora::FrameError>(bound))
+            if (auto bound = aurora::SetComputeBindings(mipPass, std::move(mDraft)); std::holds_alternative<aurora::FrameError>(bound))
                 return std::get<aurora::FrameError>(bound);
             if (auto dispatched = context.Compute(std::move(mipPass)); std::holds_alternative<aurora::FrameError>(dispatched))
                 return std::get<aurora::FrameError>(dispatched);
@@ -1861,9 +1808,9 @@ namespace sky::water {
                     registeredCustom = it->second;
             }
 
-            const bool hasInlineCustom     = !inlineCustom.vertices.empty() && !inlineCustom.indices.empty();
-            const bool hasRegisteredCustom = static_cast<bool>(registeredCustom) && !registeredCustom->vertices.empty() &&
-                                             !registeredCustom->indices.empty();
+            const bool hasInlineCustom = !inlineCustom.vertices.empty() && !inlineCustom.indices.empty();
+            const bool hasRegisteredCustom =
+                static_cast<bool>(registeredCustom) && !registeredCustom->vertices.empty() && !registeredCustom->indices.empty();
             const bool hasCustomMesh = hasInlineCustom || hasRegisteredCustom;
 
             bool                     hasFlowMap = false;
@@ -1877,8 +1824,8 @@ namespace sky::water {
             }
             if (!hasFlowMap) {
                 if (!fallback1x1) {
-                    auto fb = getPersistent1x1(flowFallback, "water.flow.fallback", {128u, 128u, 0u, 255u},
-                                               aurora::ClearValue{0.5f, 0.5f, 0.0f, 1.0f});
+                    auto fb =
+                        getPersistent1x1(flowFallback, "water.flow.fallback", {128u, 128u, 0u, 255u}, aurora::ClearValue{0.5f, 0.5f, 0.0f, 1.0f});
                     if (const auto *error = std::get_if<aurora::FrameError>(&fb))
                         return *error;
                     fallback1x1 = std::get<aurora::GraphImageHandle>(fb);
@@ -1891,51 +1838,46 @@ namespace sky::water {
             const float              waveCountNorm      = std::max(1.f, static_cast<float>(waveCount));
             const float              phaseSec           = static_cast<float>(wire.wavePhaseSeconds);
             shared::WaterDepthParams depthParams{};
-            depthParams.viewProjection             = viewProj;
-            depthParams.inverseViewProjection      = invViewProj;
-            depthParams.modelMatrix                = bodyDraw.modelMatrix;
-            depthParams.normalMatrix               = ComputeNormalMatrix(bodyDraw.modelMatrix);
-            depthParams.camera                     = cameraVec;
-            depthParams.display                    = displayVec;
-            depthParams.depthPolicy                = depthPolicy;
-            depthParams.surfaceLevel               = {bodyDraw.baseElevation, bodyDraw.bedElevation,
-                                                      static_cast<float>(bodyDraw.gerstner.waveCount),
-                                                      static_cast<float>(bodyDraw.bodyType)};
-            depthParams.windAndTime                = {wire.wind.x, wire.wind.y, wire.wind.z, phaseSec};
-            depthParams.bodyParams                 = {bodyDraw.shading.foam.enabled ? bodyDraw.shading.foam.crestFoamScale : 0.f,
-                                                      bodyDraw.shading.foam.shorelineFoamWidth,
-                                                      bodyDraw.shading.foam.enabled ? bodyDraw.shorelineFoamIntensity : 0.f,
-                                                      static_cast<float>(bodyDraw.gpuImpulseCount)};
-            depthParams.flowParams                 = {bodyDraw.flowVelocity.x, bodyDraw.flowVelocity.y, bodyDraw.flowMapStrength,
-                                                      bodyDraw.flowUvScale};
-            depthParams.cascadeParams              = {static_cast<float>(bodyDraw.bodyType), bodyDraw.waterfallDropAndSpeed.x,
-                                                      bodyDraw.waterfallDropAndSpeed.y, packedDebugAndFlow};
-            depthParams.waveletParams              = bodyDraw.waveletParams;
-            depthParams.whirlpoolParams            = bodyDraw.whirlpoolParams;
+            depthParams.viewProjection        = viewProj;
+            depthParams.inverseViewProjection = invViewProj;
+            depthParams.modelMatrix           = bodyDraw.modelMatrix;
+            depthParams.normalMatrix          = ComputeNormalMatrix(bodyDraw.modelMatrix);
+            depthParams.camera                = cameraVec;
+            depthParams.display               = displayVec;
+            depthParams.depthPolicy           = depthPolicy;
+            depthParams.surfaceLevel          = {bodyDraw.baseElevation, bodyDraw.bedElevation, static_cast<float>(bodyDraw.gerstner.waveCount),
+                                                 static_cast<float>(bodyDraw.bodyType)};
+            depthParams.windAndTime           = {wire.wind.x, wire.wind.y, wire.wind.z, phaseSec};
+            depthParams.bodyParams            = {bodyDraw.shading.foam.enabled ? bodyDraw.shading.foam.crestFoamScale : 0.f,
+                                      bodyDraw.shading.foam.shorelineFoamWidth, bodyDraw.shading.foam.enabled ? bodyDraw.shorelineFoamIntensity : 0.f,
+                                      static_cast<float>(bodyDraw.gpuImpulseCount)};
+            depthParams.flowParams      = {bodyDraw.flowVelocity.x, bodyDraw.flowVelocity.y, bodyDraw.flowMapStrength, bodyDraw.flowUvScale};
+            depthParams.cascadeParams   = {static_cast<float>(bodyDraw.bodyType), bodyDraw.waterfallDropAndSpeed.x, bodyDraw.waterfallDropAndSpeed.y,
+                                           packedDebugAndFlow};
+            depthParams.waveletParams   = bodyDraw.waveletParams;
+            depthParams.whirlpoolParams = bodyDraw.whirlpoolParams;
             depthParams.whirlpoolMotionAndBreaking = bodyDraw.whirlpoolMotionAndBreaking;
             depthParams.proceduralMisc             = bodyDraw.proceduralMisc;
             depthParams.lakeRippleOrWaterfall      = bodyDraw.lakeRippleOrWaterfall;
             depthParams.bodyMeta                   = {static_cast<float>(bodyIdx), hasCustomMesh ? 1.f : 0.f, 0.f, 0.f};
             const bool bodyUsesFft                 = fftActive && (bodyDraw.bodyType == WaterBodyType::OCEAN);
-            depthParams.fftCascadeInvLengths       = bodyUsesFft
-                                                         ? Vector4{1.f / fftParams.cascadeLengths[0], 1.f / fftParams.cascadeLengths[1],
-                                                                   1.f / fftParams.cascadeLengths[2], 1.f}
-                                                         : Vector4{0.f, 0.f, 0.f, 0.f};
+            depthParams.fftCascadeInvLengths =
+                bodyUsesFft ? Vector4{1.f / fftParams.cascadeLengths[0], 1.f / fftParams.cascadeLengths[1], 1.f / fftParams.cascadeLengths[2], 1.f}
+                            : Vector4{0.f, 0.f, 0.f, 0.f};
             FillDepthAnomalyParams(depthParams, bodyDraw, wire.wavePhaseSeconds);
             const auto clearAnomalyHoleFlags = [&]() noexcept {
                 const uint32_t wpCount = std::min(bodyDraw.whirlpoolCount, WaterStateLimits::MAX_OCEAN_WHIRLPOOLS);
                 for (uint32_t wi = 0u; wi < wpCount; ++wi) {
-                    const uint32_t wpFlags = static_cast<uint32_t>(depthParams.whirlpoolFoamAndSeed[wi].w + 0.5f);
+                    const uint32_t wpFlags                 = static_cast<uint32_t>(depthParams.whirlpoolFoamAndSeed[wi].w + 0.5f);
                     depthParams.whirlpoolFoamAndSeed[wi].w = static_cast<float>(wpFlags & ~2u);
                 }
                 const uint32_t bwCount = std::min(bodyDraw.breakingWaveCount, WaterStateLimits::MAX_OCEAN_BREAKING_WAVES);
                 for (uint32_t bi = 0u; bi < bwCount; ++bi) {
-                    const uint32_t bwFlags = static_cast<uint32_t>(depthParams.breakingTiming[bi].w + 0.5f);
+                    const uint32_t bwFlags           = static_cast<uint32_t>(depthParams.breakingTiming[bi].w + 0.5f);
                     depthParams.breakingTiming[bi].w = static_cast<float>(bwFlags & ~4u);
                 }
             };
-            if (hasCustomMesh || bodyDraw.geometry.type != WaterGeometryType::INFINITE_OCEAN_MESH ||
-                bodyDraw.bodyType != WaterBodyType::OCEAN) {
+            if (hasCustomMesh || bodyDraw.geometry.type != WaterGeometryType::INFINITE_OCEAN_MESH || bodyDraw.bodyType != WaterBodyType::OCEAN) {
                 clearAnomalyHoleFlags();
             }
 
@@ -1965,16 +1907,14 @@ namespace sky::water {
 
                 const uint32_t wpCount = std::min(bodyDraw.whirlpoolCount, WaterStateLimits::MAX_OCEAN_WHIRLPOOLS);
                 for (uint32_t wi = 0u; wi < wpCount; ++wi) {
-                    const auto &wp = bodyDraw.whirlpools[wi];
+                    const auto &wp                         = bodyDraw.whirlpools[wi];
                     depthParams.whirlpoolFoamAndSeed[wi].w = wp.enabled ? 1.f : 0.f;
                     if (!wp.enabled || wp.mode != WhirlpoolMode::POLAR_FUNNEL)
                         continue;
                     const float   seamR  = wp.seamRadiusRatio * wp.outerRadius;
                     const float   rBound = seamR + std::max(0.35f, seamR * 0.025f);
-                    const Vector3 bMin{wp.centerXZ.x - rBound, bodyDraw.baseElevation - wp.drawdownDepth - cullVertPad,
-                                       wp.centerXZ.y - rBound};
-                    const Vector3 bMax{wp.centerXZ.x + rBound, bodyDraw.baseElevation + wp.spiralWaveAmp + cullVertPad,
-                                       wp.centerXZ.y + rBound};
+                    const Vector3 bMin{wp.centerXZ.x - rBound, bodyDraw.baseElevation - wp.drawdownDepth - cullVertPad, wp.centerXZ.y - rBound};
+                    const Vector3 bMax{wp.centerXZ.x + rBound, bodyDraw.baseElevation + wp.spiralWaveAmp + cullVertPad, wp.centerXZ.y + rBound};
                     if (!IsAabbVisibleInFrustum(bMin, bMax, frustumPlanes))
                         continue;
 
@@ -1997,8 +1937,8 @@ namespace sky::water {
 
                 const uint32_t bwCount = std::min(bodyDraw.breakingWaveCount, WaterStateLimits::MAX_OCEAN_BREAKING_WAVES);
                 for (uint32_t bi = 0u; bi < bwCount; ++bi) {
-                    const auto &bw   = bodyDraw.breakingWaves[bi];
-                    const float base = bw.enabled ? (bw.mode == BreakingWaveMode::PLUNGING_RIBBON ? 3.f : 1.f) : 0.f;
+                    const auto &bw                   = bodyDraw.breakingWaves[bi];
+                    const float base                 = bw.enabled ? (bw.mode == BreakingWaveMode::PLUNGING_RIBBON ? 3.f : 1.f) : 0.f;
                     depthParams.breakingTiming[bi].w = base;
                     if (!bw.enabled || bw.mode != BreakingWaveMode::PLUNGING_RIBBON)
                         continue;
@@ -2011,19 +1951,17 @@ namespace sky::water {
                     peakAmp *= bw.waveHeight;
                     if (peakAmp < 0.03f)
                         continue;
-                    const float dLenSq = bw.directionXZ.x * bw.directionXZ.x + bw.directionXZ.y * bw.directionXZ.y;
-                    const float invLen = dLenSq > 1e-8f ? (1.f / std::sqrt(dLenSq)) : 0.f;
-                    const float dirX   = dLenSq > 1e-8f ? bw.directionXZ.x * invLen : 1.f;
-                    const float dirZ   = dLenSq > 1e-8f ? bw.directionXZ.y * invLen : 0.f;
-                    const float halfL  = std::max(bw.crestLength * 0.5f, 0.1f);
-                    const float halfW  = std::max(bw.wavelength * 0.5f, 0.5f);
-                    const float bHalfW = halfW + bw.waveHeight * bw.curlStrength;
-                    const float extX   = std::abs(-dirZ) * halfL + std::abs(dirX) * bHalfW;
-                    const float extZ   = std::abs(dirX) * halfL + std::abs(dirZ) * bHalfW;
-                    const Vector3 bMin{bw.centerXZ.x - extX, bodyDraw.baseElevation - bw.waveHeight * 0.6f - cullVertPad,
-                                       bw.centerXZ.y - extZ};
-                    const Vector3 bMax{bw.centerXZ.x + extX, bodyDraw.baseElevation + bw.waveHeight * 1.4f + cullVertPad,
-                                       bw.centerXZ.y + extZ};
+                    const float   dLenSq = bw.directionXZ.x * bw.directionXZ.x + bw.directionXZ.y * bw.directionXZ.y;
+                    const float   invLen = dLenSq > 1e-8f ? (1.f / std::sqrt(dLenSq)) : 0.f;
+                    const float   dirX   = dLenSq > 1e-8f ? bw.directionXZ.x * invLen : 1.f;
+                    const float   dirZ   = dLenSq > 1e-8f ? bw.directionXZ.y * invLen : 0.f;
+                    const float   halfL  = std::max(bw.crestLength * 0.5f, 0.1f);
+                    const float   halfW  = std::max(bw.wavelength * 0.5f, 0.5f);
+                    const float   bHalfW = halfW + bw.waveHeight * bw.curlStrength;
+                    const float   extX   = std::abs(-dirZ) * halfL + std::abs(dirX) * bHalfW;
+                    const float   extZ   = std::abs(dirX) * halfL + std::abs(dirZ) * bHalfW;
+                    const Vector3 bMin{bw.centerXZ.x - extX, bodyDraw.baseElevation - bw.waveHeight * 0.6f - cullVertPad, bw.centerXZ.y - extZ};
+                    const Vector3 bMax{bw.centerXZ.x + extX, bodyDraw.baseElevation + bw.waveHeight * 1.4f + cullVertPad, bw.centerXZ.y + extZ};
                     if (!IsAabbVisibleInFrustum(bMin, bMax, frustumPlanes))
                         continue;
 
@@ -2032,9 +1970,9 @@ namespace sky::water {
                     const float    ratio = dist / scale;
                     const uint32_t tier  = (ratio < 2.5f) ? 0u : ((ratio < 5.5f) ? 1u : ((ratio < 11.f) ? 2u : 3u));
 
-                    depthParams.breakingTiming[bi].w         = 7.f; // enabled | PLUNGING_RIBBON | holeActive (bit 4u)
-                    breakingHolesPosDir[breakingHoleCount]   = {bw.centerXZ.x, bw.centerXZ.y, dirX, dirZ};
-                    breakingHolesExtents[breakingHoleCount]  = {halfL, halfW, 1.f, 0.f};
+                    depthParams.breakingTiming[bi].w        = 7.f; // enabled | PLUNGING_RIBBON | holeActive (bit 4u)
+                    breakingHolesPosDir[breakingHoleCount]  = {bw.centerXZ.x, bw.centerXZ.y, dirX, dirZ};
+                    breakingHolesExtents[breakingHoleCount] = {halfL, halfW, 1.f, 0.f};
                     ++breakingHoleCount;
                     drawnRibbons.push_back({bi, tier});
                 }
@@ -2085,16 +2023,14 @@ namespace sky::water {
                     return {};
                 };
 
-                const auto resolveTemplate = [&](PersistentMeshGpu &gpuSlot,
+                const auto resolveTemplate = [&](PersistentMeshGpu     &gpuSlot,
                                                  const TemplateMeshCpu &cpuMesh) -> std::variant<aurora::FrameError, ResolvedMeshBinding> {
                     if (persistentBuffersSupported && gpuSlot.vb.IsValid() && gpuSlot.ib.IsValid())
                         return resolvePersistentMesh(gpuSlot);
-                    auto vbUp = context.Upload(std::as_bytes(std::span<const WaterMeshVertex>(cpuMesh.vertices)),
-                                               aurora::BufferUsageFlagBit::VERTEX);
+                    auto vbUp = context.Upload(std::as_bytes(std::span<const WaterMeshVertex>(cpuMesh.vertices)), aurora::BufferUsageFlagBit::VERTEX);
                     if (const auto *error = std::get_if<aurora::FrameError>(&vbUp))
                         return *error;
-                    auto ibUp = context.Upload(std::as_bytes(std::span<const uint16_t>(cpuMesh.indices)),
-                                               aurora::BufferUsageFlagBit::INDEX);
+                    auto ibUp = context.Upload(std::as_bytes(std::span<const uint16_t>(cpuMesh.indices)), aurora::BufferUsageFlagBit::INDEX);
                     if (const auto *error = std::get_if<aurora::FrameError>(&ibUp))
                         return *error;
                     return ResolvedMeshBinding{
@@ -2134,15 +2070,14 @@ namespace sky::water {
                     draw.vertices.push_back(
                         {std::get<aurora::RasterBufferRange>(instR), sizeof(WaterPatchInstance), aurora::VertexInputRate::PER_INSTANCE});
                     draw.attributes.assign(activeDepthAttrs.begin(), activeDepthAttrs.end());
-                    draw.indexed = aurora::RasterIndexedDraw{mesh.ibRange, mesh.indexType,
-                                                             aurora::CmdDrawIndexed{mesh.indexCount, 1u, 0u, 0, 0u}};
+                    draw.indexed = aurora::RasterIndexedDraw{mesh.ibRange, mesh.indexType, aurora::CmdDrawIndexed{mesh.indexCount, 1u, 0u, 0, 0u}};
                     pendingDepthDraws.push_back({std::move(draw), std::move(bindings)});
                 }
 
                 for (const auto &drawn : drawnRibbons) {
-                    const uint32_t bi   = drawn.index;
-                    const uint32_t tier = drawn.tier;
-                    auto meshR = resolveTemplate(plungingRibbonGpu[tier], GetPlungingRibbonTemplateCpu(tier));
+                    const uint32_t bi    = drawn.index;
+                    const uint32_t tier  = drawn.tier;
+                    auto           meshR = resolveTemplate(plungingRibbonGpu[tier], GetPlungingRibbonTemplateCpu(tier));
                     if (const auto *error = std::get_if<aurora::FrameError>(&meshR))
                         return *error;
                     auto instR = resolvePersistentInstance(identityInstanceGpu, identityInst, "water.instance.identity");
@@ -2167,8 +2102,7 @@ namespace sky::water {
                     draw.vertices.push_back(
                         {std::get<aurora::RasterBufferRange>(instR), sizeof(WaterPatchInstance), aurora::VertexInputRate::PER_INSTANCE});
                     draw.attributes.assign(activeDepthAttrs.begin(), activeDepthAttrs.end());
-                    draw.indexed = aurora::RasterIndexedDraw{mesh.ibRange, mesh.indexType,
-                                                             aurora::CmdDrawIndexed{mesh.indexCount, 1u, 0u, 0, 0u}};
+                    draw.indexed = aurora::RasterIndexedDraw{mesh.ibRange, mesh.indexType, aurora::CmdDrawIndexed{mesh.indexCount, 1u, 0u, 0, 0u}};
                     pendingDepthDraws.push_back({std::move(draw), std::move(bindings)});
                 }
                 return {};
@@ -2176,32 +2110,23 @@ namespace sky::water {
 
             const auto setWaveSteepness = [&](uint32_t idx, float val) noexcept {
                 switch (idx) {
-                case 0u:
-                    depthParams.waveSteepness.x = val;
-                    break;
-                case 1u:
-                    depthParams.waveSteepness.y = val;
-                    break;
-                case 2u:
-                    depthParams.waveSteepness.z = val;
-                    break;
-                case 3u:
-                    depthParams.waveSteepness.w = val;
-                    break;
-                default:
-                    break;
+                case 0u: depthParams.waveSteepness.x = val; break;
+                case 1u: depthParams.waveSteepness.y = val; break;
+                case 2u: depthParams.waveSteepness.z = val; break;
+                case 3u: depthParams.waveSteepness.w = val; break;
+                default: break;
                 }
             };
             for (uint32_t i = 0; i < WaterStateLimits::MAX_GERSTNER_WAVES; ++i) {
-                const auto &w     = bodyDraw.gerstner.waves[i];
-                const float dirX  = std::cos(w.directionRadians);
-                const float dirZ  = std::sin(w.directionRadians);
-                const float wl    = std::max(w.wavelength, 0.08f);
-                const float k     = (2.f * kPi) / wl;
-                const float omega = std::sqrt(kGravity * k) * w.speedScale;
-                const float wa    = k * w.amplitude;
-                const float  q         = (w.amplitude > 1e-5f) ? (w.steepness / std::max(wa * waveCountNorm, 1e-4f)) : 0.f;
-                const double timePhase = std::fmod(static_cast<double>(omega) * wire.wavePhaseSeconds, 2.0 * static_cast<double>(kPi));
+                const auto  &w                = bodyDraw.gerstner.waves[i];
+                const float  dirX             = std::cos(w.directionRadians);
+                const float  dirZ             = std::sin(w.directionRadians);
+                const float  wl               = std::max(w.wavelength, 0.08f);
+                const float  k                = (2.f * kPi) / wl;
+                const float  omega            = std::sqrt(kGravity * k) * w.speedScale;
+                const float  wa               = k * w.amplitude;
+                const float  q                = (w.amplitude > 1e-5f) ? (w.steepness / std::max(wa * waveCountNorm, 1e-4f)) : 0.f;
+                const double timePhase        = std::fmod(static_cast<double>(omega) * wire.wavePhaseSeconds, 2.0 * static_cast<double>(kPi));
                 depthParams.waveDirections[i] = {dirX, dirZ, k, w.phaseOffset - static_cast<float>(timePhase)};
                 depthParams.waveParams[i]     = {q * w.amplitude, w.amplitude, q * wa, wa};
                 setWaveSteepness(i, w.steepness);
@@ -2230,8 +2155,7 @@ namespace sky::water {
                         context.Upload(std::as_bytes(std::span<const WaterMeshVertex>(patch.vertices)), aurora::BufferUsageFlagBit::VERTEX);
                     if (const auto *error = std::get_if<aurora::FrameError>(&vbUploaded))
                         return *error;
-                    auto ibUploaded =
-                        context.Upload(std::as_bytes(std::span<const uint32_t>(patch.indices)), aurora::BufferUsageFlagBit::INDEX);
+                    auto ibUploaded = context.Upload(std::as_bytes(std::span<const uint32_t>(patch.indices)), aurora::BufferUsageFlagBit::INDEX);
                     if (const auto *error = std::get_if<aurora::FrameError>(&ibUploaded))
                         return *error;
                     meshBinding.vbRange    = std::get<aurora::RasterBufferRange>(vbUploaded);
@@ -2245,11 +2169,10 @@ namespace sky::water {
                 // CustomMesh leaves VS morph off (patchMeta.w == 0), so bodyMeta.zw safely carry debug metadata.
                 depthParams.bodyMeta.z =
                     static_cast<float>(std::clamp<long>(std::lround(std::sqrt(static_cast<double>(meshBinding.indexCount) / 6.0)), 4l, 64l));
-                depthParams.bodyMeta.w =
-                    std::max({bodyDraw.geometry.extentX, bodyDraw.geometry.extentZ, bodyDraw.waterfallDropAndSpeed.x, 1.f});
+                depthParams.bodyMeta.w = std::max({bodyDraw.geometry.extentX, bodyDraw.geometry.extentZ, bodyDraw.waterfallDropAndSpeed.x, 1.f});
 
                 const WaterPatchInstance singleInstance{{0.f, 0.f, 0.f, 1.f}, {1.f, 0.f, 1.f, 0.f}};
-                auto instUploaded = resolvePersistentInstance(identityInstanceGpu, singleInstance, "water.instance.identity");
+                auto                     instUploaded = resolvePersistentInstance(identityInstanceGpu, singleInstance, "water.instance.identity");
                 if (const auto *error = std::get_if<aurora::FrameError>(&instUploaded))
                     return *error;
 
@@ -2311,7 +2234,7 @@ namespace sky::water {
             }
 
             buckets.clear();
-            const auto &geom = bodyDraw.geometry;
+            const auto &geom        = bodyDraw.geometry;
             const auto  addToBucket = [&](uint32_t bNx, uint32_t bNz, const WaterPatchInstance &inst) {
                 for (auto &b : buckets) {
                     if (b.nx == bNx && b.nz == bNz) {
@@ -2363,15 +2286,13 @@ namespace sky::water {
                 float       bodyRms      = std::sqrt(0.5f * bodyAmpSqSum);
                 if (bodyActiveW == 0u && windSpeedRaw > 0.25f)
                     bodyRms = std::clamp(0.035f * windSpeedRaw, 0.05f, 1.5f);
-                const float cullVertPad = std::clamp(std::max(4.f, bodyRms * 5.f + bodyDraw.whirlpoolDrawdown + 2.f), 4.f,
-                                                     std::max(4.f, geom.verticalBoundsPadding));
+                const float cullVertPad =
+                    std::clamp(std::max(4.f, bodyRms * 5.f + bodyDraw.whirlpoolDrawdown + 2.f), 4.f, std::max(4.f, geom.verticalBoundsPadding));
                 const float xzPad = std::min(cullVertPad, 6.f);
                 prepareOceanAnomalies(cullVertPad);
 
-                const Vector3 boundsMin{geom.centerOffset.x - geom.extentX * 0.5f, geom.elevation,
-                                        geom.centerOffset.z - geom.extentZ * 0.5f};
-                const Vector3 boundsMax{geom.centerOffset.x + geom.extentX * 0.5f, geom.elevation,
-                                        geom.centerOffset.z + geom.extentZ * 0.5f};
+                const Vector3 boundsMin{geom.centerOffset.x - geom.extentX * 0.5f, geom.elevation, geom.centerOffset.z - geom.extentZ * 0.5f};
+                const Vector3 boundsMax{geom.centerOffset.x + geom.extentX * 0.5f, geom.elevation, geom.centerOffset.z + geom.extentZ * 0.5f};
 
                 // Cache CPU 3D octree traversal across frames when camera/viewProj/params are unchanged.
                 const uint64_t viewBodyKey = MakeViewBodyKey(viewKey, bodyIdx);
@@ -2398,13 +2319,12 @@ namespace sky::water {
                 std::memcpy(nextOctKey.viewProj.data(), viewProj.v, sizeof(float) * 16u);
 
                 if (!octEntry.key.Matches(nextOctKey)) {
-                    const auto octNodes =
-                        InfiniteOceanGeometry(s).BuildOctreeNodes(cameraPos, boundsMin, boundsMax, &viewProj, cullVertPad, &ssLod);
+                    const auto octNodes = InfiniteOceanGeometry(s).BuildOctreeNodes(cameraPos, boundsMin, boundsMax, &viewProj, cullVertPad, &ssLod);
                     octEntry.seeds.clear();
                     octEntry.seeds.reserve(octNodes.size());
                     for (const auto &node : octNodes) {
-                        const uint32_t packedMask = (static_cast<uint32_t>(node.edgeStitchMask) & 0xFu) |
-                                                    ((static_cast<uint32_t>(node.finerNeighborMask) & 0xFu) << 4u);
+                        const uint32_t packedMask =
+                            (static_cast<uint32_t>(node.edgeStitchMask) & 0xFu) | ((static_cast<uint32_t>(node.finerNeighborMask) & 0xFu) << 4u);
                         const float minX = node.center.x - node.size * 0.5f;
                         const float minZ = node.center.z - node.size * 0.5f;
                         octEntry.seeds.push_back(WaterPatchInstance{
@@ -2412,19 +2332,17 @@ namespace sky::water {
                             {static_cast<float>(packedMask), 0.f, 0.f, 0.f},
                         });
                     }
-                    octEntry.seedHash = octEntry.seeds.empty()
-                                            ? 0u
-                                            : HashBytesFnv1a64(octEntry.seeds.data(),
-                                                               octEntry.seeds.size() * sizeof(WaterPatchInstance));
-                    octEntry.key      = nextOctKey;
+                    octEntry.seedHash =
+                        octEntry.seeds.empty() ? 0u : HashBytesFnv1a64(octEntry.seeds.data(), octEntry.seeds.size() * sizeof(WaterPatchInstance));
+                    octEntry.key = nextOctKey;
                 }
 
                 // Try single-grid GPU Compute Soft-Meshlet culling + Hi-Z occlusion + DrawIndexedIndirect.
                 const uint32_t seedCount = static_cast<uint32_t>(octEntry.seeds.size());
                 if (seedCount > 0u) {
-                    const uint32_t maxOutMeshlets  = seedCount * 4u;
-                    const uint64_t outMeshletBytes = static_cast<uint64_t>(maxOutMeshlets) * sizeof(WaterPatchInstance);
-                    constexpr uint64_t kIndBytes   = sizeof(aurora::CmdDrawIndexed);
+                    const uint32_t     maxOutMeshlets  = seedCount * 4u;
+                    const uint64_t     outMeshletBytes = static_cast<uint64_t>(maxOutMeshlets) * sizeof(WaterPatchInstance);
+                    constexpr uint64_t kIndBytes       = sizeof(aurora::CmdDrawIndexed);
 
                     aurora::Buffer::Descriptor meshletBufDesc;
                     meshletBufDesc.size   = outMeshletBytes;
@@ -2461,13 +2379,13 @@ namespace sky::water {
                                     return *error;
                                 gridBinding = std::get<ResolvedMeshBinding>(resolved);
                             } else {
-                                const auto grid = BuildWaterUnitGrid(meshletSubdiv, meshletSubdiv);
-                                auto vbUploaded = context.Upload(std::as_bytes(std::span<const WaterMeshVertex>(grid.vertices)),
-                                                                 aurora::BufferUsageFlagBit::VERTEX);
+                                const auto grid       = BuildWaterUnitGrid(meshletSubdiv, meshletSubdiv);
+                                auto       vbUploaded = context.Upload(std::as_bytes(std::span<const WaterMeshVertex>(grid.vertices)),
+                                                                       aurora::BufferUsageFlagBit::VERTEX);
                                 if (const auto *error = std::get_if<aurora::FrameError>(&vbUploaded))
                                     return *error;
-                                auto ibUploaded = context.Upload(std::as_bytes(std::span<const uint16_t>(grid.indices)),
-                                                                 aurora::BufferUsageFlagBit::INDEX);
+                                auto ibUploaded =
+                                    context.Upload(std::as_bytes(std::span<const uint16_t>(grid.indices)), aurora::BufferUsageFlagBit::INDEX);
                                 if (const auto *error = std::get_if<aurora::FrameError>(&ibUploaded))
                                     return *error;
                                 gridBinding.vbRange    = std::get<aurora::RasterBufferRange>(vbUploaded);
@@ -2488,15 +2406,13 @@ namespace sky::water {
                         auto                      seedSlotIt         = oceanSeedGpuCache.find(viewBodyKey);
                         if (seedSlotIt == oceanSeedGpuCache.end()) {
                             const uint64_t fallbackViewBodyKey = MakeViewBodyKey(MakeViewKey({}, stage.view.view.output), bodyIdx);
-                            seedSlotIt = oceanSeedGpuCache.find(fallbackViewBodyKey);
+                            seedSlotIt                         = oceanSeedGpuCache.find(fallbackViewBodyKey);
                         }
                         if (persistentBuffersSupported && seedSlotIt != oceanSeedGpuCache.end()) {
                             auto &seedSlot = seedSlotIt->second;
                             if (seedSlot.gpu.IsValid() && seedSlot.capacityBytes >= seedBytes) {
-                                const auto initState = seedSlot.uploaded ? aurora::CopyBufferState::SHADER_READ
-                                                                         : aurora::CopyBufferState::COMMON;
-                                auto imp = context.ImportBuffer(seedSlot.gpu, initState, aurora::CopyBufferState::SHADER_READ,
-                                                                seedSlot.uploaded);
+                                const auto initState = seedSlot.uploaded ? aurora::CopyBufferState::SHADER_READ : aurora::CopyBufferState::COMMON;
+                                auto imp = context.ImportBuffer(seedSlot.gpu, initState, aurora::CopyBufferState::SHADER_READ, seedSlot.uploaded);
                                 if (const auto *error = std::get_if<aurora::FrameError>(&imp)) {
                                     if (error->code == aurora::FrameErrorCode::UNSUPPORTED)
                                         persistentBuffersSupported = false;
@@ -2504,17 +2420,16 @@ namespace sky::water {
                                         return *error;
                                 } else {
                                     const auto seedHandle = std::get<aurora::GraphBufferHandle>(imp);
-                                    const bool needUpload = !seedSlot.uploaded || seedSlot.contentHash != octEntry.seedHash ||
-                                                            seedSlot.validBytes != seedBytes;
+                                    const bool needUpload =
+                                        !seedSlot.uploaded || seedSlot.contentHash != octEntry.seedHash || seedSlot.validBytes != seedBytes;
                                     if (needUpload) {
-                                        auto seedUploaded = context.Upload(
-                                            std::as_bytes(std::span<const WaterPatchInstance>(octEntry.seeds)),
-                                            aurora::BufferUsageFlagBit::STORAGE);
+                                        auto seedUploaded = context.Upload(std::as_bytes(std::span<const WaterPatchInstance>(octEntry.seeds)),
+                                                                           aurora::BufferUsageFlagBit::STORAGE);
                                         if (const auto *error = std::get_if<aurora::FrameError>(&seedUploaded))
                                             return *error;
                                         const auto stageRange = std::get<aurora::RasterBufferRange>(seedUploaded);
-                                        if (auto res = context.Copy({stageRange.buffer, seedHandle, stageRange.offset, 0, seedBytes, false,
-                                                                     "water.ocean.seed.upload"});
+                                        if (auto res = context.Copy(
+                                                {stageRange.buffer, seedHandle, stageRange.offset, 0, seedBytes, false, "water.ocean.seed.upload"});
                                             std::holds_alternative<aurora::FrameError>(res))
                                             return std::get<aurora::FrameError>(res);
                                         if (auto res = context.Export(aurora::GraphBufferExport{seedHandle, 0, seedBytes});
@@ -2540,16 +2455,14 @@ namespace sky::water {
                         for (uint32_t i = 0u; i < 6u; ++i)
                             cParams.frustumPlanes[i] = frustumPlanes[i];
                         cParams.cameraAndCounts   = {cameraPos.x, cameraPos.y, cameraPos.z, static_cast<float>(seedCount)};
-                        cParams.boundsAndSettings = {cullVertPad, xzPad, static_cast<float>(meshletSubdiv),
-                                                     static_cast<float>(maxOutMeshlets)};
-                        cParams.hizInfo           = {static_cast<float>(hizW), static_cast<float>(hizH),
-                                                     static_cast<float>(kHizMips - 1u), reverseDepth ? 1.f : 0.f};
-                        cParams.displayAndFft     = {displayVec.z,
-                                                     fftActive ? (1.f / fftParams.cascadeLengths[0]) : 0.f,
-                                                     fftActive ? (1.f / fftParams.cascadeLengths[1]) : 0.f,
-                                                     fftActive ? (1.f / fftParams.cascadeLengths[2]) : 0.f};
-                        cParams.indirectAndFlags  = {static_cast<float>(gridBinding.indexCount), bodyUsesFft ? 1.f : 0.f,
-                                                     useHiz ? 1.f : 0.f, static_cast<float>(whirlpoolHoleCount)};
+                        cParams.boundsAndSettings = {cullVertPad, xzPad, static_cast<float>(meshletSubdiv), static_cast<float>(maxOutMeshlets)};
+                        cParams.hizInfo           = {static_cast<float>(hizW), static_cast<float>(hizH), static_cast<float>(kHizMips - 1u),
+                                           reverseDepth ? 1.f : 0.f};
+                        cParams.displayAndFft     = {displayVec.z, fftActive ? (1.f / fftParams.cascadeLengths[0]) : 0.f,
+                                                 fftActive ? (1.f / fftParams.cascadeLengths[1]) : 0.f,
+                                                 fftActive ? (1.f / fftParams.cascadeLengths[2]) : 0.f};
+                        cParams.indirectAndFlags  = {static_cast<float>(gridBinding.indexCount), bodyUsesFft ? 1.f : 0.f, useHiz ? 1.f : 0.f,
+                                                     static_cast<float>(whirlpoolHoleCount)};
                         for (uint32_t hi = 0u; hi < WaterStateLimits::MAX_OCEAN_WHIRLPOOLS; ++hi)
                             cParams.whirlpoolHoles[hi] = whirlpoolHoles[hi];
                         for (uint32_t bh = 0u; bh < WaterStateLimits::MAX_OCEAN_BREAKING_WAVES; ++bh) {
@@ -2558,8 +2471,8 @@ namespace sky::water {
                         }
                         cParams.anomalyHoleCounts = {static_cast<float>(whirlpoolHoleCount), static_cast<float>(breakingHoleCount), 0.f, 0.f};
 
-                        auto cullUni = context.WriteUniform(1u, 0u, std::as_bytes(std::span{&cParams, 1}),
-                                                            aurora::ShaderResourceType::UNIFORM_BUFFER);
+                        auto cullUni =
+                            context.WriteUniform(1u, 0u, std::as_bytes(std::span{&cParams, 1}), aurora::ShaderResourceType::UNIFORM_BUFFER);
                         if (const auto *error = std::get_if<aurora::FrameError>(&cullUni))
                             return *error;
                         const auto cullUniRange = std::get<aurora::RasterUniformBinding>(cullUni).range;
@@ -2571,8 +2484,7 @@ namespace sky::water {
                         aurora::ComputeBindingDraft iDraft;
                         iDraft.buffers.push_back({1u, 0u, cullUniRange, 0u, aurora::FrameAccessMode::READ});
                         iDraft.buffers.push_back({1u, 8u, {indirectBuf, 0u, kIndBytes}, 0u, aurora::FrameAccessMode::WRITE});
-                        if (auto bound = aurora::SetComputeBindings(initPass, std::move(iDraft));
-                            std::holds_alternative<aurora::FrameError>(bound))
+                        if (auto bound = aurora::SetComputeBindings(initPass, std::move(iDraft)); std::holds_alternative<aurora::FrameError>(bound))
                             return bound;
                         if (auto dispatched = context.Compute(std::move(initPass)); std::holds_alternative<aurora::FrameError>(dispatched))
                             return dispatched;
@@ -2591,8 +2503,7 @@ namespace sky::water {
                         cDraft.samplers.push_back({1u, 6u, flowSampler});
                         cDraft.buffers.push_back({1u, 7u, {*outMeshletBuf, 0u, outMeshletBytes}, 0u, aurora::FrameAccessMode::WRITE});
                         cDraft.buffers.push_back({1u, 8u, {indirectBuf, 0u, kIndBytes}, 0u, aurora::FrameAccessMode::READ_WRITE});
-                        if (auto bound = aurora::SetComputeBindings(cullPass, std::move(cDraft));
-                            std::holds_alternative<aurora::FrameError>(bound))
+                        if (auto bound = aurora::SetComputeBindings(cullPass, std::move(cDraft)); std::holds_alternative<aurora::FrameError>(bound))
                             return bound;
                         if (auto dispatched = context.Compute(std::move(cullPass)); std::holds_alternative<aurora::FrameError>(dispatched))
                             return dispatched;
@@ -2642,11 +2553,10 @@ namespace sky::water {
                         draw.depth.write   = true;
                         draw.depth.compare = reverseDepth ? aurora::CompareOp::GREATER_OR_EQUAL : aurora::CompareOp::LESS_OR_EQUAL;
                         draw.vertices.push_back({gridBinding.vbRange, sizeof(WaterMeshVertex), aurora::VertexInputRate::PER_VERTEX});
-                        draw.vertices.push_back({{*outMeshletBuf, 0u, outMeshletBytes},
-                                                 sizeof(WaterPatchInstance), aurora::VertexInputRate::PER_INSTANCE});
+                        draw.vertices.push_back(
+                            {{*outMeshletBuf, 0u, outMeshletBytes}, sizeof(WaterPatchInstance), aurora::VertexInputRate::PER_INSTANCE});
                         draw.attributes.assign(activeDepthAttrs.begin(), activeDepthAttrs.end());
-                        draw.indexed  = aurora::RasterIndexedDraw{gridBinding.ibRange, gridBinding.indexType,
-                                                                  aurora::CmdDrawIndexed{}};
+                        draw.indexed  = aurora::RasterIndexedDraw{gridBinding.ibRange, gridBinding.indexType, aurora::CmdDrawIndexed{}};
                         draw.indirect = aurora::RasterIndirectDraw{{indirectBuf, 0u, sizeof(aurora::CmdDrawIndexed)}, 1u, 0u};
                         pendingDepthDraws.push_back({std::move(draw), depthBindings});
                         if (const auto err = enqueueOceanAnomalies())
@@ -2669,8 +2579,7 @@ namespace sky::water {
                             const float mMinX = baseX + static_cast<float>(cx) * mSize;
                             const float mMinZ = baseZ + static_cast<float>(cz) * mSize;
                             if (IsMeshletInsideAnyWhirlpoolHole(mMinX, mMinZ, mMinX + mSize, mMinZ + mSize, xzPad, activeHoles) ||
-                                IsMeshletInsideAnyBreakingHole(mMinX, mMinZ, mMinX + mSize, mMinZ + mSize, xzPad, activeBwPosDir,
-                                                               activeBwExtents))
+                                IsMeshletInsideAnyBreakingHole(mMinX, mMinZ, mMinX + mSize, mMinZ + mSize, xzPad, activeBwPosDir, activeBwExtents))
                                 continue;
                             uint32_t childMask = 0u;
                             childMask |= (cx == 0u) ? (parentMask & 0x11u) : (parentMask & 0x22u);
@@ -2713,12 +2622,11 @@ namespace sky::water {
                     meshBinding = std::get<ResolvedMeshBinding>(resolved);
                 } else {
                     const auto grid = BuildWaterUnitGrid(bucket.nx, bucket.nz);
-                    auto vbUploaded =
+                    auto       vbUploaded =
                         context.Upload(std::as_bytes(std::span<const WaterMeshVertex>(grid.vertices)), aurora::BufferUsageFlagBit::VERTEX);
                     if (const auto *error = std::get_if<aurora::FrameError>(&vbUploaded))
                         return *error;
-                    auto ibUploaded =
-                        context.Upload(std::as_bytes(std::span<const uint16_t>(grid.indices)), aurora::BufferUsageFlagBit::INDEX);
+                    auto ibUploaded = context.Upload(std::as_bytes(std::span<const uint16_t>(grid.indices)), aurora::BufferUsageFlagBit::INDEX);
                     if (const auto *error = std::get_if<aurora::FrameError>(&ibUploaded))
                         return *error;
                     meshBinding.vbRange    = std::get<aurora::RasterBufferRange>(vbUploaded);
@@ -2736,12 +2644,12 @@ namespace sky::water {
                     if (const auto it = staticInstanceCache.find(instKey); it != staticInstanceCache.end()) {
                         instUploaded = resolvePersistentInstance(it->second, bucket.instances[0], "water.instance.static");
                     } else {
-                        instUploaded = context.Upload(std::as_bytes(std::span<const WaterPatchInstance>(bucket.instances)),
-                                                      aurora::BufferUsageFlagBit::VERTEX);
+                        instUploaded =
+                            context.Upload(std::as_bytes(std::span<const WaterPatchInstance>(bucket.instances)), aurora::BufferUsageFlagBit::VERTEX);
                     }
                 } else {
-                    instUploaded = context.Upload(std::as_bytes(std::span<const WaterPatchInstance>(bucket.instances)),
-                                                  aurora::BufferUsageFlagBit::VERTEX);
+                    instUploaded =
+                        context.Upload(std::as_bytes(std::span<const WaterPatchInstance>(bucket.instances)), aurora::BufferUsageFlagBit::VERTEX);
                 }
                 if (const auto *error = std::get_if<aurora::FrameError>(&instUploaded))
                     return *error;
@@ -2813,15 +2721,14 @@ namespace sky::water {
         // Capped half-resolution RGBA16_SFLOAT scene copy (max 1280x720) for refraction & SSR.
         aurora::GraphImageHandle sceneColorCopy;
         if (hasSceneColor && compositeDebugMode == 0u) {
-            const float            copyScale = std::min(0.5f, std::min(1280.f / static_cast<float>(stage.extent.width),
-                                                                       720.f / static_cast<float>(stage.extent.height)));
-            const aurora::Extent2D halfExtent{
-                std::max(1u, static_cast<uint32_t>(std::lround(static_cast<float>(stage.extent.width) * copyScale))),
-                std::max(1u, static_cast<uint32_t>(std::lround(static_cast<float>(stage.extent.height) * copyScale)))};
+            const float copyScale =
+                std::min(0.5f, std::min(1280.f / static_cast<float>(stage.extent.width), 720.f / static_cast<float>(stage.extent.height)));
+            const aurora::Extent2D    halfExtent{std::max(1u, static_cast<uint32_t>(std::lround(static_cast<float>(stage.extent.width) * copyScale))),
+                                              std::max(1u, static_cast<uint32_t>(std::lround(static_cast<float>(stage.extent.height) * copyScale)))};
             aurora::Image::Descriptor copyDesc;
-            copyDesc.format = aurora::PixelFormat::RGBA16_SFLOAT;
-            copyDesc.extent = {halfExtent.width, halfExtent.height, 1u};
-            copyDesc.usage  = aurora::ImageUsageFlagBit::RENDER_TARGET | aurora::ImageUsageFlagBit::SAMPLED;
+            copyDesc.format        = aurora::PixelFormat::RGBA16_SFLOAT;
+            copyDesc.extent        = {halfExtent.width, halfExtent.height, 1u};
+            copyDesc.usage         = aurora::ImageUsageFlagBit::RENDER_TARGET | aurora::ImageUsageFlagBit::SAMPLED;
             const auto createdCopy = context.CreateImage(copyDesc);
             if (const auto *error = std::get_if<aurora::FrameError>(&createdCopy))
                 return *error;
@@ -2829,7 +2736,7 @@ namespace sky::water {
 
             aurora::FrameRasterPass copyPass;
             copyPass.color        = sceneColorCopy;
-            copyPass.load         = aurora::LoadOp::CLEAR;
+            copyPass.load         = aurora::LoadOp::DONT_CARE;
             copyPass.store        = aurora::StoreOp::STORE;
             copyPass.profileLabel = "water.scene.copy";
 
@@ -2858,8 +2765,7 @@ namespace sky::water {
                 std::holds_alternative<aurora::FrameError>(result))
                 return result;
             const aurora::PassResourceBindings *copyGroups[] = {&copyBindings};
-            if (auto result = aurora::PassResourceBindings::Apply(context, copyDraw, copyGroups);
-                std::holds_alternative<aurora::FrameError>(result))
+            if (auto result = aurora::PassResourceBindings::Apply(context, copyDraw, copyGroups); std::holds_alternative<aurora::FrameError>(result))
                 return result;
             copyPass.draws.push_back(std::move(copyDraw));
             if (auto result = context.Fullscreen(std::move(copyPass)); std::holds_alternative<aurora::FrameError>(result))
@@ -2873,9 +2779,9 @@ namespace sky::water {
 
         // Transient G-buffer attachments: StoreOp::DONT_CARE under TBDR lowers them to on-chip memoryless storage.
         aurora::Image::Descriptor depthDesc;
-        depthDesc.format = aurora::PixelFormat::D32;
-        depthDesc.extent = {stage.extent.width, stage.extent.height, 1u};
-        depthDesc.usage  = aurora::ImageUsageFlagBit::DEPTH_STENCIL;
+        depthDesc.format        = aurora::PixelFormat::D32;
+        depthDesc.extent        = {stage.extent.width, stage.extent.height, 1u};
+        depthDesc.usage         = aurora::ImageUsageFlagBit::DEPTH_STENCIL;
         const auto createdDepth = context.CreateImage(depthDesc);
         if (const auto *error = std::get_if<aurora::FrameError>(&createdDepth))
             return *error;
@@ -2884,8 +2790,7 @@ namespace sky::water {
         aurora::Image::Descriptor dataDesc;
         dataDesc.format = aurora::PixelFormat::RGBA16_SFLOAT;
         dataDesc.extent = {stage.extent.width, stage.extent.height, 1u};
-        dataDesc.usage  = aurora::ImageUsageFlagBit::RENDER_TARGET | aurora::ImageUsageFlagBit::INPUT_ATTACHMENT |
-                          aurora::ImageUsageFlagBit::SAMPLED;
+        dataDesc.usage  = aurora::ImageUsageFlagBit::RENDER_TARGET | aurora::ImageUsageFlagBit::INPUT_ATTACHMENT | aurora::ImageUsageFlagBit::SAMPLED;
         const auto createdData = context.CreateImage(dataDesc);
         if (const auto *error = std::get_if<aurora::FrameError>(&createdData))
             return *error;
@@ -2894,8 +2799,7 @@ namespace sky::water {
         aurora::Image::Descriptor auxDesc;
         auxDesc.format = aurora::PixelFormat::RGBA8_UNORM;
         auxDesc.extent = {stage.extent.width, stage.extent.height, 1u};
-        auxDesc.usage  = aurora::ImageUsageFlagBit::RENDER_TARGET | aurora::ImageUsageFlagBit::INPUT_ATTACHMENT |
-                         aurora::ImageUsageFlagBit::SAMPLED;
+        auxDesc.usage  = aurora::ImageUsageFlagBit::RENDER_TARGET | aurora::ImageUsageFlagBit::INPUT_ATTACHMENT | aurora::ImageUsageFlagBit::SAMPLED;
         const auto createdAux = context.CreateImage(auxDesc);
         if (const auto *error = std::get_if<aurora::FrameError>(&createdAux))
             return *error;
@@ -2904,8 +2808,8 @@ namespace sky::water {
         aurora::Image::Descriptor clipDepthDesc;
         clipDepthDesc.format = aurora::PixelFormat::R32_SFLOAT;
         clipDepthDesc.extent = {stage.extent.width, stage.extent.height, 1u};
-        clipDepthDesc.usage  = aurora::ImageUsageFlagBit::RENDER_TARGET | aurora::ImageUsageFlagBit::INPUT_ATTACHMENT |
-                               aurora::ImageUsageFlagBit::SAMPLED;
+        clipDepthDesc.usage =
+            aurora::ImageUsageFlagBit::RENDER_TARGET | aurora::ImageUsageFlagBit::INPUT_ATTACHMENT | aurora::ImageUsageFlagBit::SAMPLED;
         const auto createdClipDepth = context.CreateImage(clipDepthDesc);
         if (const auto *error = std::get_if<aurora::FrameError>(&createdClipDepth))
             return *error;
@@ -2913,15 +2817,17 @@ namespace sky::water {
 
         // Logical StoreOp::STORE satisfies FrameGraphAnalysis across subpasses; RenderPassPlanner elides dead stores
         // to DONT_CARE and lowers confined transient attachments to MTLStorageModeMemoryless on Apple TBDR.
-        const float               clearDepth = reverseDepth ? 0.f : 1.f;
-        aurora::FrameSubpassChain chain(context);
+        const float                 clearDepth = reverseDepth ? 0.f : 1.f;
+        aurora::BackendCapabilities chainCaps  = caps;
+        chainCaps.supportsTileLocalRead        = useTileLocalRead;
+        chainCaps.supportsDepthTileLocalRead   = caps.supportsDepthTileLocalRead && useTileLocalRead;
+        aurora::FrameSubpassChain chain(context, chainCaps);
 
         // Subpass 0: water.depth renders water geometry into 3 tile G-buffer slots + transient D32 depth.
         chain.Label("water.depth")
-            .Append(waterSurfaceDataImage, aurora::LoadOp::CLEAR, aurora::StoreOp::STORE, aurora::ClearValue{0.f, 0.f, 0.f, 0.f}, {},
-                    std::nullopt, 0u)
-            .Append(waterBodyAuxImage, aurora::LoadOp::CLEAR, aurora::StoreOp::STORE, aurora::ClearValue{0.f, 0.f, 0.f, 0.f}, {}, std::nullopt,
-                    1u)
+            .Append(waterSurfaceDataImage, aurora::LoadOp::CLEAR, aurora::StoreOp::STORE, aurora::ClearValue{0.f, 0.f, 0.f, 0.f}, {}, std::nullopt,
+                    0u)
+            .Append(waterBodyAuxImage, aurora::LoadOp::CLEAR, aurora::StoreOp::STORE, aurora::ClearValue{0.f, 0.f, 0.f, 0.f}, {}, std::nullopt, 1u)
             .Append(waterClipDepthImage, aurora::LoadOp::CLEAR, aurora::StoreOp::STORE, aurora::ClearValue{clearDepth, 0.f, 0.f, 0.f}, {},
                     std::nullopt, 2u)
             .Depth(waterDepthImage, aurora::LoadOp::CLEAR, aurora::StoreOp::DONT_CARE, clearDepth, false);
@@ -2939,40 +2845,36 @@ namespace sky::water {
         surfaceParams.camera                = cameraVec;
         surfaceParams.display               = displayVec;
         surfaceParams.depthPolicy           = depthPolicy;
-        surfaceParams.scattering            = {shading.scattering.deepColor.x, shading.scattering.deepColor.y,
-                                               shading.scattering.deepColor.z, shading.scattering.subsurfaceIntensity};
-        surfaceParams.absorption            = {shading.scattering.absorptionScale, shading.scattering.shallowColor.x,
-                                               shading.scattering.shallowColor.y, shading.refraction.clarityDistance};
-        surfaceParams.reflectionRefraction  = {shading.reflection.fresnelPower,
-                                               shading.reflection.enabled ? shading.reflection.minReflectivity : 0.f,
-                                               shading.reflection.enabled ? shading.reflection.ssrIntensity : 0.f,
-                                               shading.refraction.enabled ? shading.refraction.distortionScale : 0.f};
-        surfaceParams.foamParams            = {shading.foam.enabled ? shading.foam.crestFoamScale : 0.f,
-                                               shading.foam.enabled ? shading.foam.wakeFoamScale : 0.f,
-                                               shading.scattering.shallowColor.z, shading.foam.shorelineFoamWidth};
-        surfaceParams.debugAndMisc          = {static_cast<float>(shading.debugView), wire.wind.x, wire.wind.z,
-                                               static_cast<float>(wire.wavePhaseSeconds)};
+        surfaceParams.scattering            = {shading.scattering.deepColor.x, shading.scattering.deepColor.y, shading.scattering.deepColor.z,
+                                               shading.scattering.subsurfaceIntensity};
+        surfaceParams.absorption = {shading.scattering.absorptionScale, shading.scattering.shallowColor.x, shading.scattering.shallowColor.y,
+                                    shading.refraction.clarityDistance};
+        surfaceParams.reflectionRefraction = {shading.reflection.fresnelPower, shading.reflection.enabled ? shading.reflection.minReflectivity : 0.f,
+                                              shading.reflection.enabled ? shading.reflection.ssrIntensity : 0.f,
+                                              shading.refraction.enabled ? shading.refraction.distortionScale : 0.f};
+        surfaceParams.foamParams = {shading.foam.enabled ? shading.foam.crestFoamScale : 0.f, shading.foam.enabled ? shading.foam.wakeFoamScale : 0.f,
+                                    shading.scattering.shallowColor.z, shading.foam.shorelineFoamWidth};
+        surfaceParams.debugAndMisc = {static_cast<float>(shading.debugView), wire.wind.x, wire.wind.z, static_cast<float>(wire.wavePhaseSeconds)};
 
         ResolveLighting(stage, cameraPos, surfaceParams.sunDirectionAndIntensity, surfaceParams.sunColorAndHasSceneColor,
                         surfaceParams.skyZenithAndAmbient, surfaceParams.skyHorizonAndTime, hasSceneColor, wire.wavePhaseSeconds);
 
         for (uint32_t i = 0; i < WaterStateLimits::MAX_RENDER_WATER_BODIES; ++i) {
-            const auto &bs = (i < activeDraws) ? wire.draws[i].shading : shading;
-            surfaceParams.bodyScattering[i]          = {bs.scattering.deepColor.x, bs.scattering.deepColor.y,
-                                                        bs.scattering.deepColor.z, bs.scattering.subsurfaceIntensity};
-            surfaceParams.bodyShallowAndAbsorb[i]    = {bs.scattering.shallowColor.x, bs.scattering.shallowColor.y,
-                                                        bs.scattering.shallowColor.z, bs.scattering.absorptionScale};
+            const auto &bs                            = (i < activeDraws) ? wire.draws[i].shading : shading;
+            surfaceParams.bodyScattering[i]           = {bs.scattering.deepColor.x, bs.scattering.deepColor.y, bs.scattering.deepColor.z,
+                                                         bs.scattering.subsurfaceIntensity};
+            surfaceParams.bodyShallowAndAbsorb[i]     = {bs.scattering.shallowColor.x, bs.scattering.shallowColor.y, bs.scattering.shallowColor.z,
+                                                         bs.scattering.absorptionScale};
             surfaceParams.bodySubsurfaceAndClarity[i] = {bs.scattering.subsurfaceColor.x, bs.scattering.subsurfaceColor.y,
                                                          bs.scattering.subsurfaceColor.z, bs.refraction.clarityDistance};
-            surfaceParams.bodyReflectionRefraction[i] = {bs.reflection.fresnelPower,
-                                                         bs.reflection.enabled ? bs.reflection.minReflectivity : 0.f,
+            surfaceParams.bodyReflectionRefraction[i] = {bs.reflection.fresnelPower, bs.reflection.enabled ? bs.reflection.minReflectivity : 0.f,
                                                          bs.reflection.enabled ? bs.reflection.ssrIntensity : 0.f,
                                                          bs.refraction.enabled ? bs.refraction.distortionScale : 0.f};
             surfaceParams.bodyFoamAndRoughness[i]     = {bs.foam.tint.x, bs.foam.tint.y, bs.foam.tint.z, bs.reflection.roughness};
         }
 
-        const auto         &surfaceShader = surfaceShaders[surfaceVarIdx];
-        aurora::RasterDraw  surfaceDraw;
+        const auto        &surfaceShader = surfaceShaders[surfaceVarIdx];
+        aurora::RasterDraw surfaceDraw;
         surfaceDraw.shader  = surfaceShader;
         surfaceDraw.command = {3, 1, 0, 0};
         surfaceDraw.scissor = {{0, 0}, stage.extent};
@@ -3006,14 +2908,11 @@ namespace sky::water {
         if (auto result = surfaceBindings.Image(shared::WaterSurfacePassBindings::gSceneDepth, stage.depth);
             std::holds_alternative<aurora::FrameError>(result))
             return result;
-        if (auto result = surfaceBindings.Fetch(Name("gWaterClipDepth"), waterClipDepthImage);
-            std::holds_alternative<aurora::FrameError>(result))
+        if (auto result = surfaceBindings.Fetch(Name("gWaterClipDepth"), waterClipDepthImage); std::holds_alternative<aurora::FrameError>(result))
             return result;
-        if (auto result = surfaceBindings.Fetch(Name("gWaterSurfaceData"), waterSurfaceDataImage);
-            std::holds_alternative<aurora::FrameError>(result))
+        if (auto result = surfaceBindings.Fetch(Name("gWaterSurfaceData"), waterSurfaceDataImage); std::holds_alternative<aurora::FrameError>(result))
             return result;
-        if (auto result = surfaceBindings.Fetch(Name("gWaterBodyAux"), waterBodyAuxImage);
-            std::holds_alternative<aurora::FrameError>(result))
+        if (auto result = surfaceBindings.Fetch(Name("gWaterBodyAux"), waterBodyAuxImage); std::holds_alternative<aurora::FrameError>(result))
             return result;
         if (auto result = surfaceBindings.Image(shared::WaterSurfacePassBindings::gSceneColor, sceneColorCopy);
             std::holds_alternative<aurora::FrameError>(result))
@@ -3037,17 +2936,16 @@ namespace sky::water {
             .Fetch(waterSurfaceDataImage)
             .Fetch(waterBodyAuxImage)
             .Fetch(waterClipDepthImage)
-            .Append(stage.color, aurora::LoadOp::LOAD, aurora::StoreOp::STORE, aurora::ClearValue{0.f, 0.f, 0.f, 1.f}, {}, std::nullopt,
-                    3u)
+            .Append(stage.color, aurora::LoadOp::LOAD, aurora::StoreOp::STORE, aurora::ClearValue{0.f, 0.f, 0.f, 1.f}, {}, std::nullopt, 3u)
             .Fullscreen(std::move(surfaceDraw), surfaceGroups);
 
         // Subpass 2: water.tsaa.reactive reuses tile gWaterSurfaceData when TSAA is active.
         if (stage.temporalResponse.graph) {
             const auto        &reactiveShader = reactiveShaders[reactiveVarIdx];
             aurora::RasterDraw reactiveDraw;
-            reactiveDraw.shader  = reactiveShader;
-            reactiveDraw.command = {3, 1, 0, 0};
-            reactiveDraw.scissor = {{0, 0}, stage.extent};
+            reactiveDraw.shader         = reactiveShader;
+            reactiveDraw.command        = {3, 1, 0, 0};
+            reactiveDraw.scissor        = {{0, 0}, stage.extent};
             reactiveDraw.blend.blendEn  = true;
             reactiveDraw.blend.srcColor = reactiveDraw.blend.dstColor = reactiveDraw.blend.srcAlpha = reactiveDraw.blend.dstAlpha =
                 aurora::BlendFactor::ONE;
@@ -3102,21 +3000,21 @@ namespace sky::water {
 
     void WaterRenderFeature::OnRetired()
     {
-        shaders                    = {};
-        depthShaders               = {};
-        depthAttributesByVariant   = {};
-        surfaceShaders             = {};
-        reactiveShaders            = {};
-        flowSampler                = {};
-        sceneColorSampler          = {};
-        depthSampler               = {};
+        shaders                  = {};
+        depthShaders             = {};
+        depthAttributesByVariant = {};
+        surfaceShaders           = {};
+        reactiveShaders          = {};
+        flowSampler              = {};
+        sceneColorSampler        = {};
+        depthSampler             = {};
         retiredBuffers.clear();
-        detailImage                = {};
-        detailImageSupported       = true;
-        detailImageUploadedGraph   = 0;
-        fftH0Image                 = {};
-        fftH0Supported             = true;
-        fftH0Key                   = {};
+        detailImage              = {};
+        detailImageSupported     = true;
+        detailImageUploadedGraph = 0;
+        fftH0Image               = {};
+        fftH0Supported           = true;
+        fftH0Key                 = {};
         flowFallback.Reset();
         fftFallback.Reset();
         sceneFallback.Reset();

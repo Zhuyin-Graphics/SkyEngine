@@ -57,7 +57,7 @@ namespace sky::aurora {
 
     Extent2D SceneVctPackedAtlasExtent(uint32_t resolution)
     {
-        const Extent2D base  = SceneVctAtlasExtent(resolution);
+        const Extent2D base   = SceneVctAtlasExtent(resolution);
         uint32_t       stripW = 0u;
         uint32_t       stripH = 0u;
         for (uint32_t i = 1u; i < SceneVctRenderer::LEVEL_COUNT; ++i) {
@@ -188,9 +188,9 @@ namespace sky::aurora {
 
         if (allocatedResolution != n) {
             Image::Descriptor surfaceDesc;
-            surfaceDesc.format = PixelFormat::RGBA32_SFLOAT;
-            surfaceDesc.extent = {baseExtent.width, baseExtent.height, 1};
-            surfaceDesc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
+            surfaceDesc.format  = PixelFormat::RGBA32_SFLOAT;
+            surfaceDesc.extent  = {baseExtent.width, baseExtent.height, 1};
+            surfaceDesc.usage   = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
             auto createdSurface = context.CreatePersistentImage(surfaceDesc);
             if (const auto *error = std::get_if<FrameError>(&createdSurface))
                 return *error;
@@ -221,8 +221,9 @@ namespace sky::aurora {
         if (NeedsUpdate(settings, geometry, params) || !initialized) {
             const bool compatible = initialized && committed.geometry && SameVolume(settings, committed.settings);
             const auto regions    = BuildSceneVctRegions(settings, compatible ? committed.geometry.get() : nullptr, *geometry);
-            const auto raster     = [&](ShaderHandle program, std::optional<GraphImageHandle> source, GraphImageHandle target,
-                                    uint32_t resolution, std::span<const Rect2D> rectangles, LoadOp load, const char *label) -> FrameOperationResult {
+            const auto raster     = [&](ShaderHandle program, std::optional<GraphImageHandle> source, GraphImageHandle target, uint32_t resolution,
+                                    std::span<const Rect2D> rectangles, LoadOp load, const char *label,
+                                    bool fullscreen = false) -> FrameOperationResult {
                 PassResourceBindings giSet0(shared::GetSceneGiPassReflection());
                 params.vct.z = float(resolution);
                 if (const auto result = giSet0.UniformData(GiSlots::gSceneGi, params); std::holds_alternative<FrameError>(result))
@@ -247,7 +248,7 @@ namespace sky::aurora {
                     draw.scissor = rectangle;
                     pass.draws.push_back(draw);
                 }
-                return context.Raster(std::move(pass));
+                return fullscreen ? context.Fullscreen(std::move(pass)) : context.Raster(std::move(pass));
             };
 
             if (!regions.rectangles.empty()) {
@@ -271,7 +272,8 @@ namespace sky::aurora {
             }
 
             const Rect2D baseRect{{}, baseExtent};
-            if (const auto result = raster(programs.relight, voxel.image, transientLevels[0], n, {&baseRect, 1}, LoadOp::CLEAR, "scene.vct.relight");
+            if (const auto result =
+                    raster(programs.relight, voxel.image, transientLevels[0], n, {&baseRect, 1}, LoadOp::DONT_CARE, "scene.vct.relight", true);
                 std::holds_alternative<FrameError>(result))
                 return result;
 
@@ -279,8 +281,8 @@ namespace sky::aurora {
                 const uint32_t resolution = std::max(1u, n >> i);
                 const Rect2D   mipRect{{}, SceneVctAtlasExtent(resolution)};
                 params.vct.w = float(std::max(1u, n >> (i - 1)));
-                if (const auto result =
-                        raster(programs.filter, transientLevels[i - 1], transientLevels[i], resolution, {&mipRect, 1}, LoadOp::CLEAR, "scene.vct.filter");
+                if (const auto result = raster(programs.filter, transientLevels[i - 1], transientLevels[i], resolution, {&mipRect, 1},
+                                               LoadOp::DONT_CARE, "scene.vct.filter", true);
                     std::holds_alternative<FrameError>(result))
                     return result;
             }
@@ -293,10 +295,10 @@ namespace sky::aurora {
             packPass.profileLabel = "scene.vct.pack";
             packPass.draws.reserve(LEVEL_COUNT);
             for (uint32_t i = 0; i < static_cast<uint32_t>(LEVEL_COUNT); ++i) {
-                const Offset2D origin  = SceneVctLevelOffset(n, i);
-                const Extent2D ext     = SceneVctAtlasExtent(std::max(1u, n >> i));
-                params.vctAtlas.z      = static_cast<float>(origin.x);
-                params.vctAtlas.w      = static_cast<float>(origin.y);
+                const Offset2D origin = SceneVctLevelOffset(n, i);
+                const Extent2D ext    = SceneVctAtlasExtent(std::max(1u, n >> i));
+                params.vctAtlas.z     = static_cast<float>(origin.x);
+                params.vctAtlas.w     = static_cast<float>(origin.y);
                 PassResourceBindings giSet0(shared::GetSceneGiPassReflection());
                 if (const auto result = giSet0.UniformData(GiSlots::gSceneGi, params); std::holds_alternative<FrameError>(result))
                     return result;

@@ -113,6 +113,8 @@ namespace sky::aurora {
         PFN_vkDestroySampler vkDestroySampler = nullptr;
 
         // pipeline
+        PFN_vkCreatePipelineCache     vkCreatePipelineCache     = nullptr;
+        PFN_vkDestroyPipelineCache    vkDestroyPipelineCache    = nullptr;
         PFN_vkCreatePipelineLayout    vkCreatePipelineLayout    = nullptr;
         PFN_vkDestroyPipelineLayout   vkDestroyPipelineLayout   = nullptr;
         PFN_vkCreateGraphicsPipelines vkCreateGraphicsPipelines = nullptr;
@@ -120,11 +122,11 @@ namespace sky::aurora {
         PFN_vkDestroyPipeline         vkDestroyPipeline         = nullptr;
 
         // descriptor sets
-        PFN_vkCreateDescriptorSetLayout       vkCreateDescriptorSetLayout       = nullptr;
-        PFN_vkDestroyDescriptorSetLayout      vkDestroyDescriptorSetLayout      = nullptr;
-        PFN_vkCreateDescriptorPool            vkCreateDescriptorPool            = nullptr;
-        PFN_vkDestroyDescriptorPool           vkDestroyDescriptorPool           = nullptr;
-        PFN_vkResetDescriptorPool             vkResetDescriptorPool             = nullptr;
+        PFN_vkCreateDescriptorSetLayout  vkCreateDescriptorSetLayout  = nullptr;
+        PFN_vkDestroyDescriptorSetLayout vkDestroyDescriptorSetLayout = nullptr;
+        PFN_vkCreateDescriptorPool       vkCreateDescriptorPool       = nullptr;
+        PFN_vkDestroyDescriptorPool      vkDestroyDescriptorPool      = nullptr;
+        PFN_vkResetDescriptorPool        vkResetDescriptorPool        = nullptr;
         PFN_vkAllocateDescriptorSets     vkAllocateDescriptorSets     = nullptr;
         PFN_vkFreeDescriptorSets         vkFreeDescriptorSets         = nullptr;
         PFN_vkUpdateDescriptorSets       vkUpdateDescriptorSets       = nullptr;
@@ -133,14 +135,14 @@ namespace sky::aurora {
         PFN_vkCmdPushConstants vkCmdPushConstants = nullptr;
 
         // image & buffer (for non-VMA / aliasing paths, e.g. swapchain or placed transient cleanup)
-        PFN_vkCreateImage                  vkCreateImage                  = nullptr;
-        PFN_vkCreateImageView              vkCreateImageView              = nullptr;
-        PFN_vkDestroyImageView             vkDestroyImageView             = nullptr;
-        PFN_vkDestroyImage                 vkDestroyImage                 = nullptr;
-        PFN_vkGetImageMemoryRequirements   vkGetImageMemoryRequirements   = nullptr;
-        PFN_vkCreateBuffer                 vkCreateBuffer                 = nullptr;
-        PFN_vkDestroyBuffer                vkDestroyBuffer                = nullptr;
-        PFN_vkGetBufferMemoryRequirements  vkGetBufferMemoryRequirements  = nullptr;
+        PFN_vkCreateImage                 vkCreateImage                 = nullptr;
+        PFN_vkCreateImageView             vkCreateImageView             = nullptr;
+        PFN_vkDestroyImageView            vkDestroyImageView            = nullptr;
+        PFN_vkDestroyImage                vkDestroyImage                = nullptr;
+        PFN_vkGetImageMemoryRequirements  vkGetImageMemoryRequirements  = nullptr;
+        PFN_vkCreateBuffer                vkCreateBuffer                = nullptr;
+        PFN_vkDestroyBuffer               vkDestroyBuffer               = nullptr;
+        PFN_vkGetBufferMemoryRequirements vkGetBufferMemoryRequirements = nullptr;
 
         // queue
         PFN_vkQueueSubmit     vkQueueSubmit     = nullptr;
@@ -157,8 +159,8 @@ namespace sky::aurora {
         PFN_vkReleaseSwapchainImagesEXT vkReleaseSwapchainImagesEXT = nullptr;
 
         // dynamic rendering (Vulkan 1.3+)
-        PFN_vkCmdBeginRendering   vkCmdBeginRendering   = nullptr;
-        PFN_vkCmdEndRendering     vkCmdEndRendering     = nullptr;
+        PFN_vkCmdBeginRendering vkCmdBeginRendering = nullptr;
+        PFN_vkCmdEndRendering   vkCmdEndRendering   = nullptr;
 #ifdef VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME
         PFN_vkCmdSetRenderingAttachmentLocationsKHR    vkCmdSetRenderingAttachmentLocations    = nullptr;
         PFN_vkCmdSetRenderingInputAttachmentIndicesKHR vkCmdSetRenderingInputAttachmentIndices = nullptr;

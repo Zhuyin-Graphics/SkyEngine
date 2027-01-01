@@ -78,20 +78,18 @@ namespace sky::aurora {
         case ShaderResourceType::SAMPLER: return resource.sampler == ShaderSamplerType::REGULAR;
         case ShaderResourceType::SAMPLED_IMAGE:
             return resource.texture.dimension == ShaderTextureDimension::D2 && !resource.texture.multisampled &&
-                   resource.texture.scalarType == ShaderScalarType::FLOAT &&
-                   (resource.texture.components == 4 || resource.texture.components == 2 || resource.texture.components == 1);
+                   resource.texture.scalarType == ShaderScalarType::FLOAT && (resource.texture.components >= 1 && resource.texture.components <= 4);
         case ShaderResourceType::INPUT_ATTACHMENT:
             return resource.access == ShaderResourceAccess::READ_ONLY && resource.texture.dimension == ShaderTextureDimension::D2 &&
                    !resource.texture.arrayed && resource.texture.scalarType == ShaderScalarType::FLOAT &&
-                   (resource.texture.components == 4 || resource.texture.components == 2 || resource.texture.components == 1) &&
-                   resource.inputAttachmentIndex < MAX_COLOR_ATTACHMENTS && resource.stages == ShaderStageFlags(ShaderStageFlagBit::FS);
+                   (resource.texture.components >= 1 && resource.texture.components <= 4) && resource.inputAttachmentIndex < MAX_COLOR_ATTACHMENTS &&
+                   resource.stages == ShaderStageFlags(ShaderStageFlagBit::FS);
         default: return false;
         }
     }
 
-    std::optional<FrameError> ValidatePushConstants(const FramePushConstants &pc,
-                                                    const ShaderReflection   &reflection,
-                                                    ShaderStageFlags          allowedStages) noexcept
+    std::optional<FrameError>
+    ValidatePushConstants(const FramePushConstants &pc, const ShaderReflection &reflection, ShaderStageFlags allowedStages) noexcept
     {
         if (pc.size > MAX_PUSH_CONSTANT_BYTES)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Push constant payload exceeds 128 bytes"};
@@ -221,8 +219,7 @@ namespace sky::aurora {
                 }
                 case ShaderResourceType::STORAGE_IMAGE: {
                     const auto *found = images.Find(resource.set, resource.binding);
-                    if (!found ||
-                        (resource.access != ShaderResourceAccess::READ_ONLY && resource.access != ShaderResourceAccess::READ_WRITE) ||
+                    if (!found || (resource.access != ShaderResourceAccess::READ_ONLY && resource.access != ShaderResourceAccess::READ_WRITE) ||
                         (resource.access == ShaderResourceAccess::READ_ONLY && found->access != FrameAccessMode::READ) ||
                         resource.texture.dimension != ShaderTextureDimension::D2 || resource.texture.multisampled ||
                         (found->kind != FrameImageBindingKind::REFLECTED && found->kind != FrameImageBindingKind::STORAGE) ||
@@ -286,9 +283,8 @@ namespace sky::aurora {
             }
             if (auto error = ValidatePushConstants(draw.pushConstants, reflection, ShaderStageFlagBit::VS | ShaderStageFlagBit::FS))
                 return error;
-            if (reflection.resources.size() !=
-                bindings.uniforms.size() + bindings.storage.size() + bindings.images.size() + bindings.inputAttachments.size() +
-                    bindings.samplers.size())
+            if (reflection.resources.size() != bindings.uniforms.size() + bindings.storage.size() + bindings.images.size() +
+                                                   bindings.inputAttachments.size() + bindings.samplers.size())
                 return MakeCompileError("Raster bindings do not match shader reflection");
             const FrameBindingLookup<RasterUniformBinding> uniforms(bindings.uniforms);
             const FrameBindingLookup<RasterUniformBinding> storage(bindings.storage);

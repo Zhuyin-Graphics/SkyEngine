@@ -294,8 +294,8 @@ namespace sky::aurora {
             ci.pNext      = pNext;
         }
 
-        const VkResult result =
-            device.GetDeviceFn().vkCreateGraphicsPipelines(device.GetNativeHandle(), VK_NULL_HANDLE, 1, &ci, GetVulkanAllocationCallbacks(), &pipeline);
+        const VkResult result = device.GetDeviceFn().vkCreateGraphicsPipelines(device.GetNativeHandle(), device.GetVkPipelineCache(), 1, &ci,
+                                                                               GetVulkanAllocationCallbacks(), &pipeline);
         createResult          = result;
         if (result != VK_SUCCESS) {
             LOG_E(TAG, "failed to create graphics pipeline, VkResult=%d", static_cast<int>(result));
@@ -358,8 +358,8 @@ namespace sky::aurora {
         const bool         hasSpec   = BuildSpecializationInfo(vkShader->GetSpecialization(), ShaderStageFlagBit::CS, specData);
         ci.stage.pSpecializationInfo = hasSpec ? &specData.info : nullptr;
 
-        const VkResult result = createResult =
-            device.GetDeviceFn().vkCreateComputePipelines(device.GetNativeHandle(), VK_NULL_HANDLE, 1, &ci, GetVulkanAllocationCallbacks(), &pipeline);
+        const VkResult result = createResult = device.GetDeviceFn().vkCreateComputePipelines(device.GetNativeHandle(), device.GetVkPipelineCache(), 1,
+                                                                                             &ci, GetVulkanAllocationCallbacks(), &pipeline);
         if (result != VK_SUCCESS) {
             LOG_E(TAG, "failed to create compute pipeline, VkResult=%d", static_cast<int>(result));
             return false;

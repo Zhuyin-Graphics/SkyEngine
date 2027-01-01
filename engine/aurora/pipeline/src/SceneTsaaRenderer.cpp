@@ -39,8 +39,8 @@ namespace sky::aurora {
         const auto next = context.GetRendererInfo();
         if (prepared && info.backend != next.backend)
             Reset();
-        info     = next;
-        prepared = true;
+        info                                                     = next;
+        prepared                                                 = true;
         const std::pair<ShaderHandle *, const char *> programs[] = {
             {&resolve, "FSResolve"}, {&sharpen, "FSSharpen"}, {&debug, "FSDebug"}, {&statistics, "FSStatistics"}};
         for (const auto &[destination, entry] : programs) {
@@ -82,13 +82,13 @@ namespace sky::aurora {
         auto depth            = context.CreatePersistentImage(ImageDesc(extent, PixelFormat::R32_SFLOAT));
         if (const auto *error = std::get_if<FrameError>(&depth))
             return *error;
-        auto slot   = std::make_shared<Storage>();
-        slot->color = std::move(std::get<FramePersistentImage>(color));
-        slot->depth = std::move(std::get<FramePersistentImage>(depth));
-        slot->owner = owner;
+        auto slot    = std::make_shared<Storage>();
+        slot->color  = std::move(std::get<FramePersistentImage>(color));
+        slot->depth  = std::move(std::get<FramePersistentImage>(depth));
+        slot->owner  = owner;
         slot->extent = extent;
-        slot->format      = format;
-        slot->bytes       = bytes;
+        slot->format = format;
+        slot->bytes  = bytes;
         pool.push_back(slot);
         poolBytes += bytes;
         historyBytesHighWater = std::max(historyBytesHighWater, poolBytes);
@@ -113,11 +113,11 @@ namespace sky::aurora {
             const auto &slot = *it;
             if (slot.use_count() == 1 && !slot->Borrowed()) {
                 const auto found = accepted.find(slot->owner);
-                const bool hasPending = std::ranges::any_of(
-                    pending, [&](const auto &entry) { return entry.first.second == slot->owner && entry.second != nullptr; });
-                const bool matchesAccepted =
-                    found != accepted.end() && found->second->storage->extent.width == slot->extent.width &&
-                    found->second->storage->extent.height == slot->extent.height && found->second->storage->format == slot->format;
+                const bool hasPending =
+                    std::ranges::any_of(pending, [&](const auto &entry) { return entry.first.second == slot->owner && entry.second != nullptr; });
+                const bool matchesAccepted = found != accepted.end() && found->second->storage->extent.width == slot->extent.width &&
+                                             found->second->storage->extent.height == slot->extent.height &&
+                                             found->second->storage->format == slot->format;
                 if (!hasPending && !matchesAccepted) {
                     poolBytes -= slot->bytes;
                     it = pool.erase(it);
@@ -229,7 +229,7 @@ namespace sky::aurora {
         const bool validInverse       = std::ranges::all_of(inverseView.v, [](float value) { return std::isfinite(value); });
         session.params.cameraPosition = validInverse ? Vector4{inverseView.v[12], inverseView.v[13], inverseView.v[14], 1}
                                                      : Vector4{view.view.cameraPosition.x, view.view.cameraPosition.y, view.view.cameraPosition.z, 1};
-        const auto recordObject = [&](const PreparedDrawPacket &packet) -> std::optional<FrameError> {
+        const auto recordObject       = [&](const PreparedDrawPacket &packet) -> std::optional<FrameError> {
             Object   object{packet};
             uint64_t objectBytes = sizeof(Object) + sizeof(ObjectKey) + 4 * sizeof(void *);
             if (packet.skinning != UINT32_MAX) {
@@ -252,7 +252,7 @@ namespace sky::aurora {
             if (!version->objects
                      .emplace(ObjectKey{packet.entity.scene.index, packet.entity.scene.generation, packet.entity.entity.index,
                                         packet.entity.entity.generation, packet.subMesh},
-                              std::move(object))
+                                    std::move(object))
                      .second)
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Duplicate TSAA object identity"};
             snapshotBytes += objectBytes;
@@ -307,10 +307,9 @@ namespace sky::aurora {
         const Object &object = nowIt->second;
         const Object &old    = prevIt->second;
         bool          valid  = old.draw.meshHandle == object.draw.meshHandle && old.draw.materialHandle == object.draw.materialHandle &&
-                     old.draw.mesh.resource == object.draw.mesh.resource &&
-                     old.draw.material.resource == object.draw.material.resource && old.draw.lod == object.draw.lod &&
-                     old.draw.subMesh == object.draw.subMesh && old.draw.temporalReset == object.draw.temporalReset &&
-                     bool(old.skin) == bool(skin) && bool(old.instances) == bool(instances);
+                     old.draw.mesh.resource == object.draw.mesh.resource && old.draw.material.resource == object.draw.material.resource &&
+                     old.draw.lod == object.draw.lod && old.draw.subMesh == object.draw.subMesh &&
+                     old.draw.temporalReset == object.draw.temporalReset && bool(old.skin) == bool(skin) && bool(old.instances) == bool(instances);
         if (valid && skin) {
             valid = old.skin->binding == skin->binding && old.skin->worldEpoch == skin->worldEpoch &&
                     old.skin->instanceGeneration == skin->instanceGeneration && old.skin->matrices.size() == skin->matrices.size();
@@ -335,12 +334,12 @@ namespace sky::aurora {
                                                    DrawBindingContext                &drawBindings)
     {
         if (!drawBindings.HasViewBatch()) {
-            auto prep = drawBindings.PrepareViewBatch(
-                context, view,
-                [this, &session](const PreparedObjectData &obj, const std::shared_ptr<const RenderSkinningData> &skin,
-                                 const std::shared_ptr<const RenderInstanceData> &instances) {
-                    return LookupObjectMotion(session, obj, skin, instances);
-                });
+            auto prep =
+                drawBindings.PrepareViewBatch(context, view,
+                                              [this, &session](const PreparedObjectData &obj, const std::shared_ptr<const RenderSkinningData> &skin,
+                                                               const std::shared_ptr<const RenderInstanceData> &instances) {
+                                                  return LookupObjectMotion(session, obj, skin, instances);
+                                              });
             if (const auto *error = std::get_if<FrameError>(&prep))
                 return *error;
         }
@@ -348,7 +347,8 @@ namespace sky::aurora {
         if (const auto *error = std::get_if<FrameError>(&image))
             return *error;
         session.motion = std::get<GraphImageHandle>(image);
-        auto resolved  = drawBindings.ResolveDraws(context, view, PreparedDrawList::VISIBLE, Name("motion"), {{0, 0}, session.current->storage->extent});
+        auto resolved =
+            drawBindings.ResolveDraws(context, view, PreparedDrawList::VISIBLE, Name("motion"), {{0, 0}, session.current->storage->extent});
         if (const auto *error = std::get_if<FrameError>(&resolved))
             return *error;
         auto      &draws    = std::get<std::vector<PipelineSceneDraw>>(resolved);
@@ -366,21 +366,21 @@ namespace sky::aurora {
         pass.profileLabel = "scene.tsaa.motion";
         pass.depth        = RasterDepthAttachment{.image = depth, .load = LoadOp::LOAD, .readOnly = true};
 
-        PassResourceBindings        params(shared::GetMotionPassReflection()), global(shared::GetGlobalBlockReflection());
-        const shared::MotionParams  values{session.rasterViewProjection, session.current->viewProjection, session.params.previousViewProjection,
-                                           session.params.previousView};
-        const auto                 &frame = *context.GetInputs().prepared;
+        PassResourceBindings       params(shared::GetMotionPassReflection()), global(shared::GetGlobalBlockReflection());
+        const shared::MotionParams values{session.rasterViewProjection, session.current->viewProjection, session.params.previousViewProjection,
+                                          session.params.previousView};
+        const auto                &frame = *context.GetInputs().prepared;
         if (auto error = Failure({params.UniformData(shared::MotionPassBindings::gMotionPass, values),
                                   global.UniformData(shared::GlobalBlockBindings::gGlobal,
                                                      shared::GlobalParams{{float(frame.timeSeconds), frame.deltaSeconds, 0, 0}})}))
             return *error;
-        const bool motionUsesPointSampler = DrawBindingContext::AnyDrawUsesSlot(
-            context, draws, shared::GlobalBlockBindings::gPointClampSampler.set, shared::GlobalBlockBindings::gPointClampSampler.binding);
+        const bool motionUsesPointSampler = DrawBindingContext::AnyDrawUsesSlot(context, draws, shared::GlobalBlockBindings::gPointClampSampler.set,
+                                                                                shared::GlobalBlockBindings::gPointClampSampler.binding);
         if (motionUsesPointSampler) {
             if (!pointClampSampler.IsValid()) {
                 Sampler::Descriptor desc;
-                desc.minFilter    = desc.magFilter = Filter::NEAREST;
-                desc.mipmapMode   = MipFilter::NEAREST;
+                desc.minFilter = desc.magFilter = Filter::NEAREST;
+                desc.mipmapMode                 = MipFilter::NEAREST;
                 desc.addressModeU = desc.addressModeV = desc.addressModeW = WrapMode::CLAMP_TO_EDGE;
                 const auto created                                        = context.CreateSampler(desc);
                 if (const auto *error = std::get_if<FrameError>(&created))
@@ -498,9 +498,10 @@ namespace sky::aurora {
                                        const char *label) -> FrameOperationResult {
             using B = shared::TsaaPassBindings;
             PassResourceBindings bindings(shared::GetTsaaPassReflection());
-            if (auto error = Failure({bindings.UniformData(B::gTsaa, session.params), bindings.Image(B::gCurrent, current),
-                                      bindings.Image(B::gDepth, depth), bindings.Image(B::gMotion, session.motion), bindings.Image(B::gHistory, history),
-                                      bindings.Image(B::gHistoryDepth, historyDepth), bindings.Image(B::gReactive, reactive)}))
+            if (auto error =
+                    Failure({bindings.UniformData(B::gTsaa, session.params), bindings.Image(B::gCurrent, current), bindings.Image(B::gDepth, depth),
+                             bindings.Image(B::gMotion, session.motion), bindings.Image(B::gHistory, history),
+                             bindings.Image(B::gHistoryDepth, historyDepth), bindings.Image(B::gReactive, reactive)}))
                 return *error;
             RasterDraw draw;
             draw.shader              = shader;
@@ -524,11 +525,11 @@ namespace sky::aurora {
             return context.Fullscreen(std::move(pass));
         };
         const auto fullscreen = [&](ShaderHandle shader, GraphImageHandle target, GraphImageHandle current, const char *label) {
-            return fullscreenMrt(shader, {RasterColorAttachment{.image = target}}, current, label);
+            return fullscreenMrt(shader, {RasterColorAttachment{.image = target, .load = LoadOp::DONT_CARE}}, current, label);
         };
         auto result = fullscreenMrt(resolve,
-                                    {RasterColorAttachment{.image = std::get<GraphImageHandle>(output)},
-                                     RasterColorAttachment{.image = std::get<GraphImageHandle>(depthOutput), .clear = {-1.f, 0.f, 0.f, 0.f}}},
+                                    {RasterColorAttachment{.image = std::get<GraphImageHandle>(output), .load = LoadOp::DONT_CARE},
+                                     RasterColorAttachment{.image = std::get<GraphImageHandle>(depthOutput), .load = LoadOp::DONT_CARE}},
                                     color, "scene.tsaa.resolve");
         if (const auto *error = std::get_if<FrameError>(&result))
             return *error;
@@ -576,7 +577,7 @@ namespace sky::aurora {
             if (const auto *error = std::get_if<FrameError>(&image))
                 return *error;
             const bool diagnostic = session.current->settings.debug != SceneTsaaDebug::COMPOSITE;
-            result = fullscreen(diagnostic ? debug : sharpen, std::get<GraphImageHandle>(image), diagnostic ? color : displayed,
+            result                = fullscreen(diagnostic ? debug : sharpen, std::get<GraphImageHandle>(image), diagnostic ? color : displayed,
                                 diagnostic ? "scene.tsaa.debug" : "scene.tsaa.sharpen");
             if (const auto *error = std::get_if<FrameError>(&result))
                 return *error;

@@ -4,7 +4,12 @@
 
 namespace sky::aurora {
 
-    FrameSubpassChain::FrameSubpassChain(FrameGraphBuildContext &ctx) noexcept : context(ctx), caps(ctx.GetBackendCapabilities())
+    FrameSubpassChain::FrameSubpassChain(FrameGraphBuildContext &ctx) noexcept : FrameSubpassChain(ctx, ctx.GetBackendCapabilities())
+    {
+    }
+
+    FrameSubpassChain::FrameSubpassChain(FrameGraphBuildContext &ctx, BackendCapabilities capabilitiesOverride) noexcept
+        : context(ctx), caps(capabilitiesOverride)
     {
     }
 
@@ -186,9 +191,7 @@ namespace sky::aurora {
         return *this;
     }
 
-    FrameSubpassChain &FrameSubpassChain::AddDrawImpl(RasterDraw                                   draw,
-                                                      std::span<const PassResourceBindings *const> bindings,
-                                                      bool                                         fullscreen)
+    FrameSubpassChain &FrameSubpassChain::AddDrawImpl(RasterDraw draw, std::span<const PassResourceBindings *const> bindings, bool fullscreen)
     {
         if (failure || ended)
             return *this;
@@ -253,6 +256,7 @@ namespace sky::aurora {
         pass.sideEffect   = current.sideEffect;
         pass.profileLabel = std::move(current.profileLabel);
         pass.draws        = std::move(current.draws);
+        pass.fullCoverage = current.allFullscreen && !pass.draws.empty();
 
         auto isFetched = [&](GraphImageHandle logicalImage, RasterAttachmentView view) noexcept {
             for (const auto &f : current.fetches)
@@ -262,15 +266,15 @@ namespace sky::aurora {
         };
 
         std::vector<std::pair<GraphImageHandle, GraphImageHandle>> pendingRedirects;
-        const bool useTileColorRead = caps.supportsTileLocalRead;
-        const bool useTileDepthRead = caps.supportsDepthTileLocalRead;
+        const bool                                                 useTileColorRead = caps.supportsTileLocalRead;
+        const bool                                                 useTileDepthRead = caps.supportsDepthTileLocalRead;
 
         // Build color outputs (Append). On non-TBDR, Fetch+Append lowers via transient Ping-Pong.
         for (size_t i = 0; i < current.appends.size(); ++i) {
-            const auto         &app        = current.appends[i];
-            const AttachmentKey key{app.logicalImage, app.view};
-            const bool          readWrite  = isFetched(app.logicalImage, app.view);
-            const GraphImageHandle prevImg = Resolve(app.logicalImage);
+            const auto            &app = current.appends[i];
+            const AttachmentKey    key{app.logicalImage, app.view};
+            const bool             readWrite = isFetched(app.logicalImage, app.view);
+            const GraphImageHandle prevImg   = Resolve(app.logicalImage);
 
             LoadOp resolvedLoad = LoadOp::CLEAR;
             if (app.load.has_value()) {
@@ -303,16 +307,14 @@ namespace sky::aurora {
                 // Non-TBDR lowering uses dense output slots matching AURORA_TILE_COLOR_OUTPUT fallback.
                 out.slot = static_cast<uint32_t>(i);
                 if (readWrite) {
-                    const auto desc = context.GetImageDescriptor(prevImg);
-                    const bool fullCover =
-                        !pass.draws.empty() && current.allFullscreen &&
-                        std::ranges::all_of(pass.draws, [&](const RasterDraw &d) {
-                            if (!d.scissor.extent.width && !d.scissor.extent.height)
-                                return true;
-                            return desc.has_value() && d.scissor.offset.x == 0 && d.scissor.offset.y == 0 &&
-                                   d.scissor.extent.width == std::max(1u, desc->extent.width >> app.view.mip) &&
-                                   d.scissor.extent.height == std::max(1u, desc->extent.height >> app.view.mip);
-                        });
+                    const auto desc      = context.GetImageDescriptor(prevImg);
+                    const bool fullCover = !pass.draws.empty() && current.allFullscreen && std::ranges::all_of(pass.draws, [&](const RasterDraw &d) {
+                        if (!d.scissor.extent.width && !d.scissor.extent.height)
+                            return true;
+                        return desc.has_value() && d.scissor.offset.x == 0 && d.scissor.offset.y == 0 &&
+                               d.scissor.extent.width == std::max(1u, desc->extent.width >> app.view.mip) &&
+                               d.scissor.extent.height == std::max(1u, desc->extent.height >> app.view.mip);
+                    });
                     if (!desc || !context.IsTransientImage(prevImg) || !fullCover) {
                         Fail(FrameError{FrameErrorCode::UNSUPPORTED,
                                         "Non-TBDR Fetch+Append fallback requires a fullscreen pass on a transient color attachment"});
@@ -325,9 +327,22 @@ namespace sky::aurora {
                         Fail(*error);
                         return false;
                     }
-                    const auto nextImg = std::get<GraphImageHandle>(created);
-                    out.image          = nextImg;
-                    out.load           = LoadOp::CLEAR;
+                    const auto nextImg          = std::get<GraphImageHandle>(created);
+                    out.image                   = nextImg;
+                    const uint32_t components   = std::min<uint32_t>(GetImageFormatInfo(desc->format).components, 4u);
+                    const uint8_t  requiredMask = components > 0u ? static_cast<uint8_t>((1u << components) - 1u) : static_cast<uint8_t>(0xFu);
+                    const bool     canDontCare  = components > 0u && std::ranges::any_of(pass.draws, [&](const RasterDraw &d) {
+                                                 if (d.indirect.has_value())
+                                                     return false;
+                                                 const bool hasTriangle =
+                                                     d.indexed ? (d.indexed->command.indexCount >= 3u && d.indexed->command.instanceCount >= 1u)
+                                                                    : (d.command.vertexCount >= 3u && d.command.instanceCount >= 1u);
+                                                 if (!hasTriangle || d.scissor.offset.x != 0 || d.scissor.offset.y != 0)
+                                                     return false;
+                                                 const auto &blend = ResolveDrawBlendState(d, static_cast<uint32_t>(i));
+                                                 return !blend.blendEn && (blend.writeMask & requiredMask) == requiredMask && !d.depth.test;
+                                             });
+                    out.load                    = canDontCare ? LoadOp::DONT_CARE : LoadOp::CLEAR;
                     pendingRedirects.emplace_back(app.logicalImage, nextImg);
                 } else {
                     out.image = prevImg;

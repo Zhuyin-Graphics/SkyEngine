@@ -54,10 +54,8 @@ namespace sky::aurora {
         sceneCopyError.reset();
     }
 
-    std::variant<FrameError, GraphImageHandle> SceneTransparentRenderer::CopySceneColor(FrameGraphBuildContext &context,
-                                                                                        GraphImageHandle        source,
-                                                                                        Extent2D                extent,
-                                                                                        PixelFormat             sourceFormat)
+    std::variant<FrameError, GraphImageHandle>
+    SceneTransparentRenderer::CopySceneColor(FrameGraphBuildContext &context, GraphImageHandle source, Extent2D extent, PixelFormat sourceFormat)
     {
         if (!extent.width || !extent.height)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "SceneCopy requires a non-zero render target extent"};
@@ -94,6 +92,7 @@ namespace sky::aurora {
 
         FrameRasterPass pass;
         pass.color        = destination;
+        pass.load         = LoadOp::DONT_CARE;
         pass.profileLabel = "scene.color.copy";
         pass.draws.push_back(std::move(draw));
         if (const auto result = context.Fullscreen(std::move(pass)); std::holds_alternative<FrameError>(result))
@@ -105,12 +104,12 @@ namespace sky::aurora {
     {
         if (!colorSampler.IsValid()) {
             Sampler::Descriptor desc;
-            desc.minFilter    = Filter::LINEAR;
-            desc.magFilter    = Filter::LINEAR;
-            desc.mipmapMode   = MipFilter::NEAREST;
-            desc.addressModeU = WrapMode::CLAMP_TO_EDGE;
-            desc.addressModeV = WrapMode::CLAMP_TO_EDGE;
-            desc.addressModeW = WrapMode::CLAMP_TO_EDGE;
+            desc.minFilter     = Filter::LINEAR;
+            desc.magFilter     = Filter::LINEAR;
+            desc.mipmapMode    = MipFilter::NEAREST;
+            desc.addressModeU  = WrapMode::CLAMP_TO_EDGE;
+            desc.addressModeV  = WrapMode::CLAMP_TO_EDGE;
+            desc.addressModeW  = WrapMode::CLAMP_TO_EDGE;
             const auto created = context.CreateSampler(desc);
             if (const auto *error = std::get_if<FrameError>(&created))
                 return *error;
@@ -143,20 +142,17 @@ namespace sky::aurora {
             draws[i] = std::move(sorted[i]);
     }
 
-    FrameOperationResult SceneTransparentRenderer::BuildPassParams(const FrameRenderTarget       &target,
-                                                                   const PreparedViewData        &view,
-                                                                   API                            /*backend*/,
-                                                                   bool                           reverseDepth,
-                                                                   shared::TransparentPassParams &out)
+    FrameOperationResult SceneTransparentRenderer::BuildPassParams(
+        const FrameRenderTarget &target, const PreparedViewData &view, API /*backend*/, bool reverseDepth, shared::TransparentPassParams &out)
     {
         if (!target.output.extent.width || !target.output.extent.height)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Transparent pass requires a non-zero render target extent"};
 
-        auto flip               = RenderIdentityMatrix();
-        flip.v[5]               = -1.f;
-        const auto vp           = target.logicalToClip * flip * view.view.projection * view.view.view;
-        const auto normalizedVp = vp;
-        const float det         = normalizedVp.Determinant();
+        auto flip                = RenderIdentityMatrix();
+        flip.v[5]                = -1.f;
+        const auto  vp           = target.logicalToClip * flip * view.view.projection * view.view.view;
+        const auto  normalizedVp = vp;
+        const float det          = normalizedVp.Determinant();
         if (!std::isfinite(det) || std::abs(det) < 1e-12f)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Transparent pass requires an invertible finite camera"};
         const auto invVp = normalizedVp.Inverse();

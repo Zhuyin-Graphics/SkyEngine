@@ -56,6 +56,7 @@ namespace sky::aurora {
         case PixelFormat::R16_SFLOAT: return MTLPixelFormatR16Float;
         case PixelFormat::RG16_SFLOAT: return MTLPixelFormatRG16Float;
         case PixelFormat::RGBA16_SFLOAT: return MTLPixelFormatRGBA16Float;
+        case PixelFormat::R11G11B10_UFLOAT: return MTLPixelFormatRG11B10Float;
         case PixelFormat::R32_SFLOAT: return MTLPixelFormatR32Float;
         case PixelFormat::RG32_SFLOAT: return MTLPixelFormatRG32Float;
         case PixelFormat::RGBA32_SFLOAT: return MTLPixelFormatRGBA32Float;

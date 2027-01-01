@@ -279,8 +279,8 @@ namespace sky::aurora {
         }
         if (active) {
             FrameRasterPass pass;
-            pass.color = image;
-            pass.clear = {0.f, cloud ? -1.f : 0.f, 0.f, cloud ? -1.f : 0.f};
+            pass.color         = image;
+            pass.load          = LoadOp::DONT_CARE;
             const auto &shader = skyProbeShaders[static_cast<uint32_t>(program)];
             if (!shader.IsValid())
                 return FrameError{FrameErrorCode::INVALID_STATE, std::string(label) + " program was not prepared"};
@@ -475,6 +475,7 @@ namespace sky::aurora {
                 return result;
             FrameRasterPass pass;
             pass.color         = output;
+            pass.load          = LoadOp::DONT_CARE;
             pass.colorView.mip = mip;
             pass.profileLabel  = label;
             pass.draws.push_back(std::move(draw));

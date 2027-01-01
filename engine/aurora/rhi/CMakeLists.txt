@@ -13,6 +13,7 @@ set(RHI_CPU_TEST_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/test/FrameGraphAnalysisTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/MockRenderBackendTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/RenderPassPlannerTest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/RhiTbdrFormatsBlindTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/ShaderEnvironmentTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/ShaderParameterTransactionTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/SimplifyRhiContractTest.cpp
@@ -78,7 +79,7 @@ if (SKY_BUILD_TEST)
     # backends are dlopen'd at runtime; only need them built, not linked
     if (TARGET Aurora.Vulkan)
         target_include_directories(Aurora.RHITest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vulkan/src)
-        target_link_libraries(Aurora.RHITest 3rdParty::vulkan_headers)
+        target_link_libraries(Aurora.RHITest 3rdParty::vulkan_headers 3rdParty::vma)
         add_dependencies(Aurora.RHITest Aurora.Vulkan)
     endif()
     if (TARGET Aurora.DX12)
