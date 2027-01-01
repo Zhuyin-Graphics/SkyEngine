@@ -13,7 +13,7 @@ namespace sky::aurora::rdg_detail {
         return format == PixelFormat::R8_UNORM || format == PixelFormat::R16_SFLOAT || format == PixelFormat::RG16_SFLOAT ||
                format == PixelFormat::RG32_SFLOAT || format == PixelFormat::RGBA8_UNORM || format == PixelFormat::RGBA8_SRGB ||
                format == PixelFormat::BGRA8_UNORM || format == PixelFormat::BGRA8_SRGB || format == PixelFormat::RGBA16_SFLOAT ||
-               format == PixelFormat::RGBA32_SFLOAT || format == PixelFormat::R32_SFLOAT;
+               format == PixelFormat::RGBA32_SFLOAT || format == PixelFormat::R32_SFLOAT || format == PixelFormat::R11G11B10_UFLOAT;
     }
 
     inline bool IsCompressedSampledFormat(PixelFormat format) noexcept

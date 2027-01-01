@@ -197,9 +197,9 @@ namespace sky::aurora {
         uint64_t                                           textureVersionHash = 0;
         bool                                               usesBindless       = false;
         GraphBufferHandle                                  paramBuffer;
-        uint32_t                                           paramOffset        = 0;
-        uint32_t                                           paramSize          = 0;
-        uint32_t                                           uniformBinding     = 0;
+        uint32_t                                           paramOffset    = 0;
+        uint32_t                                           paramSize      = 0;
+        uint32_t                                           uniformBinding = 0;
         std::vector<std::pair<uint32_t, GraphImageHandle>> textures;
         std::vector<std::pair<uint32_t, SamplerHandle>>    samplers;
         SceneSurfaceFacts                                  surfaceFacts;
@@ -228,12 +228,13 @@ namespace sky::aurora {
         {
             if (auto error = ValidateFullscreenPass(pass))
                 return std::move(*error);
+            pass.fullCoverage = true;
             return Raster(std::move(pass));
         }
         virtual FrameOperationResult Compute(FrameComputePass)  = 0;
         virtual FrameOperationResult ClearImage(ClearImagePass) = 0;
-        virtual FrameOperationResult Export(GraphBufferExport) = 0;
-        virtual FrameOperationResult Export(GraphImageHandle)  = 0;
+        virtual FrameOperationResult Export(GraphBufferExport)  = 0;
+        virtual FrameOperationResult Export(GraphImageHandle)   = 0;
         // Imports a caller-owned persistent buffer handle; the graph validates it against backend metadata.
         virtual std::variant<FrameError, GraphBufferHandle>
         ImportBuffer(BufferHandle buffer, CopyBufferState initial, CopyBufferState final, bool initialized)
@@ -254,29 +255,29 @@ namespace sky::aurora {
     // Resource resolution borrows the current prepared snapshot; it never exposes submission.
     class FrameGraphServices {
     public:
-        virtual ~FrameGraphServices()                                                                            = default;
-        virtual const FrameBuildInputs                     &GetInputs() const                                    = 0;
-        virtual BackendCapabilities                         GetBackendCapabilities() const noexcept
+        virtual ~FrameGraphServices()                     = default;
+        virtual const FrameBuildInputs &GetInputs() const = 0;
+        virtual BackendCapabilities     GetBackendCapabilities() const noexcept
         {
             return {};
         }
-        virtual std::optional<Image::Descriptor>            GetImageDescriptor(GraphImageHandle) const noexcept
+        virtual std::optional<Image::Descriptor> GetImageDescriptor(GraphImageHandle) const noexcept
         {
             return {};
         }
-        virtual bool                                        IsTransientImage(GraphImageHandle) const noexcept
+        virtual bool IsTransientImage(GraphImageHandle) const noexcept
         {
             return false;
         }
-        virtual std::optional<FrameRenderTarget>            GetOutput(ViewportId) const                          = 0;
-        virtual std::optional<GraphImageHandle>             ResolveViewOutput(ViewOutputRef) const               = 0;
-        virtual std::optional<GraphImageHandle>             ResolveImage(const RenderResourceKey &) const        = 0;
-        virtual std::variant<FrameError, ShaderHandle>      CreateShader(const RenderTechniqueData &)            = 0;
-        virtual FrameOperationResult                        DestroyShader(ShaderHandle)
+        virtual std::optional<FrameRenderTarget>       GetOutput(ViewportId) const                   = 0;
+        virtual std::optional<GraphImageHandle>        ResolveViewOutput(ViewOutputRef) const        = 0;
+        virtual std::optional<GraphImageHandle>        ResolveImage(const RenderResourceKey &) const = 0;
+        virtual std::variant<FrameError, ShaderHandle> CreateShader(const RenderTechniqueData &)     = 0;
+        virtual FrameOperationResult                   DestroyShader(ShaderHandle)
         {
             return FrameOperationComplete{};
         }
-        virtual std::shared_ptr<const ShaderReflection>     GetShaderReflection(ShaderHandle) const noexcept
+        virtual std::shared_ptr<const ShaderReflection> GetShaderReflection(ShaderHandle) const noexcept
         {
             return {};
         }
@@ -284,8 +285,8 @@ namespace sky::aurora {
         {
             return {};
         }
-        virtual std::variant<FrameError, SamplerHandle>     CreateSampler(const Sampler::Descriptor &)           = 0;
-        virtual std::optional<BackendSamplerDesc>           GetSamplerDesc(SamplerHandle) const noexcept
+        virtual std::variant<FrameError, SamplerHandle> CreateSampler(const Sampler::Descriptor &) = 0;
+        virtual std::optional<BackendSamplerDesc>       GetSamplerDesc(SamplerHandle) const noexcept
         {
             return {};
         }
@@ -296,9 +297,8 @@ namespace sky::aurora {
         virtual std::variant<FrameError, FrameBindingGroupUse>
         MaterializeParameters(ShaderHandle, uint32_t set, const ShaderParameterTransactionState &, RasterBindingDraft resources);
         // Builds and interns one raster binding group whose uniform bytes are already uploaded.
-        virtual std::variant<FrameError, FrameBindingGroupUse>
-        InternBindingGroup(ShaderHandle, uint32_t set, RasterBindingDraft resources);
-        virtual uint64_t GetGraphId() const noexcept
+        virtual std::variant<FrameError, FrameBindingGroupUse> InternBindingGroup(ShaderHandle, uint32_t set, RasterBindingDraft resources);
+        virtual uint64_t                                       GetGraphId() const noexcept
         {
             return 0u;
         }
@@ -307,11 +307,8 @@ namespace sky::aurora {
             (void)instanced;
             return {};
         }
-        virtual std::variant<FrameError, ResolvedMaterialBinding> ResolveMaterialBinding(MaterialInstanceResHandle,
-                                                                                         Name                 tag,
-                                                                                         uint16_t             vertexMask,
-                                                                                         bool                 skinned,
-                                                                                         const ShaderVariant *pipelineValues = nullptr)
+        virtual std::variant<FrameError, ResolvedMaterialBinding>
+        ResolveMaterialBinding(MaterialInstanceResHandle, Name tag, uint16_t vertexMask, bool skinned, const ShaderVariant *pipelineValues = nullptr)
         {
             (void)tag;
             (void)vertexMask;
@@ -354,8 +351,8 @@ namespace sky::aurora {
         }
         // Import anew in each graph; initialized reports whole-image readiness, while partial contents remain range-checked.
         // Contents follow accepted submission; imported ownership survives until the graph retires.
-        virtual std::variant<FrameError, FrameImportedImage>
-        ImportPersistentImage(const FramePersistentImage &, ImageLayout finalLayout = ImageLayout::SHADER_READ_ONLY)
+        virtual std::variant<FrameError, FrameImportedImage> ImportPersistentImage(const FramePersistentImage &,
+                                                                                   ImageLayout finalLayout = ImageLayout::SHADER_READ_ONLY)
         {
             (void)finalLayout;
             return FrameError{FrameErrorCode::UNSUPPORTED, "Persistent feature image import is unavailable"};
@@ -364,8 +361,8 @@ namespace sky::aurora {
         {
             return FrameError{FrameErrorCode::UNSUPPORTED, "Persistent feature buffers are unavailable"};
         }
-        virtual std::variant<FrameError, FrameImportedBuffer>
-        ImportPersistentBuffer(const FramePersistentBuffer &, CopyBufferState finalState = CopyBufferState::SHADER_READ)
+        virtual std::variant<FrameError, FrameImportedBuffer> ImportPersistentBuffer(const FramePersistentBuffer &,
+                                                                                     CopyBufferState finalState = CopyBufferState::SHADER_READ)
         {
             (void)finalState;
             return FrameError{FrameErrorCode::UNSUPPORTED, "Persistent feature buffer import is unavailable"};
@@ -434,8 +431,10 @@ namespace sky::aurora {
         {
             return target.Upload(bytes, usage, alignment);
         }
-        std::variant<FrameError, RasterUniformBinding>
-        WriteUniform(uint32_t set, uint32_t binding, std::span<const std::byte> bytes, ShaderResourceType type = ShaderResourceType::UNIFORM_BUFFER) override
+        std::variant<FrameError, RasterUniformBinding> WriteUniform(uint32_t                   set,
+                                                                    uint32_t                   binding,
+                                                                    std::span<const std::byte> bytes,
+                                                                    ShaderResourceType         type = ShaderResourceType::UNIFORM_BUFFER) override
         {
             return target.WriteUniform(set, binding, bytes, type);
         }
@@ -444,8 +443,7 @@ namespace sky::aurora {
         {
             return target.MaterializeParameters(shader, set, state, std::move(resources));
         }
-        std::variant<FrameError, FrameBindingGroupUse>
-        InternBindingGroup(ShaderHandle shader, uint32_t set, RasterBindingDraft resources) override
+        std::variant<FrameError, FrameBindingGroupUse> InternBindingGroup(ShaderHandle shader, uint32_t set, RasterBindingDraft resources) override
         {
             return target.InternBindingGroup(shader, set, std::move(resources));
         }
@@ -457,19 +455,13 @@ namespace sky::aurora {
         {
             return target.ResolveMeshVertexMask(mesh, instanced);
         }
-        std::variant<FrameError, ResolvedMaterialBinding> ResolveMaterialBinding(MaterialInstanceResHandle instance,
-                                                                                 Name                      tag,
-                                                                                 uint16_t                  vertexMask,
-                                                                                 bool                      skinned,
-                                                                                 const ShaderVariant      *pipelineValues = nullptr) override
+        std::variant<FrameError, ResolvedMaterialBinding> ResolveMaterialBinding(
+            MaterialInstanceResHandle instance, Name tag, uint16_t vertexMask, bool skinned, const ShaderVariant *pipelineValues = nullptr) override
         {
             return target.ResolveMaterialBinding(instance, tag, vertexMask, skinned, pipelineValues);
         }
-        std::variant<FrameError, ResolvedMeshDraw> ResolveMeshDraw(MeshResHandle mesh,
-                                                                   uint32_t      lodIndex,
-                                                                   uint32_t      subMeshIndex,
-                                                                   ShaderHandle  shader,
-                                                                   uint32_t      instanceCount = 1u) override
+        std::variant<FrameError, ResolvedMeshDraw>
+        ResolveMeshDraw(MeshResHandle mesh, uint32_t lodIndex, uint32_t subMeshIndex, ShaderHandle shader, uint32_t instanceCount = 1u) override
         {
             return target.ResolveMeshDraw(mesh, lodIndex, subMeshIndex, shader, instanceCount);
         }
@@ -485,8 +477,8 @@ namespace sky::aurora {
         {
             return target.CreatePersistentImage(desc);
         }
-        std::variant<FrameError, FrameImportedImage>
-        ImportPersistentImage(const FramePersistentImage &image, ImageLayout finalLayout = ImageLayout::SHADER_READ_ONLY) override
+        std::variant<FrameError, FrameImportedImage> ImportPersistentImage(const FramePersistentImage &image,
+                                                                           ImageLayout finalLayout = ImageLayout::SHADER_READ_ONLY) override
         {
             return target.ImportPersistentImage(image, finalLayout);
         }
@@ -494,8 +486,8 @@ namespace sky::aurora {
         {
             return target.CreatePersistentBuffer(desc);
         }
-        std::variant<FrameError, FrameImportedBuffer>
-        ImportPersistentBuffer(const FramePersistentBuffer &buffer, CopyBufferState finalState = CopyBufferState::SHADER_READ) override
+        std::variant<FrameError, FrameImportedBuffer> ImportPersistentBuffer(const FramePersistentBuffer &buffer,
+                                                                             CopyBufferState finalState = CopyBufferState::SHADER_READ) override
         {
             return target.ImportPersistentBuffer(buffer, finalState);
         }

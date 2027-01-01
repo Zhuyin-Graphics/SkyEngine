@@ -43,11 +43,11 @@ namespace sky::aurora {
 
     void VulkanFramebufferKey::FinalizeHash() noexcept
     {
-        uint64_t h = 0xcbf29ce484222325ull;
-        h          = detail::MixHash64(h, renderPassIdentity);
-        h          = detail::MixHash64(h, static_cast<uint64_t>(std::hash<VkRenderPass>{}(renderPassHandle)));
-        h          = detail::MixHash64(h, (uint64_t(width) << 32) | height);
-        h          = detail::MixHash64(h, (uint64_t(layers) << 32) | attachmentCount);
+        uint64_t h             = 0xcbf29ce484222325ull;
+        h                      = detail::MixHash64(h, renderPassIdentity);
+        h                      = detail::MixHash64(h, static_cast<uint64_t>(std::hash<VkRenderPass>{}(renderPassHandle)));
+        h                      = detail::MixHash64(h, (uint64_t(width) << 32) | height);
+        h                      = detail::MixHash64(h, (uint64_t(layers) << 32) | attachmentCount);
         const uint32_t clamped = std::min<uint32_t>(attachmentCount, MAX_VULKAN_RENDER_PASS_ATTACHMENTS);
         for (uint32_t i = 0; i < clamped; ++i) {
             const auto &att = attachments[i];
@@ -75,16 +75,15 @@ namespace sky::aurora {
     }
 
     VulkanDevice::VulkanDevice(VulkanInstance &inst)
-        : bindlessTable(std::make_unique<VulkanBindlessTable>(*this)),
-          renderPassCache(std::make_unique<VulkanRenderPassCache>(*this)),
-          framebufferCache(1024),
-          instance(inst)
+        : bindlessTable(std::make_unique<VulkanBindlessTable>(*this))
+        , renderPassCache(std::make_unique<VulkanRenderPassCache>(*this))
+        , framebufferCache(1024)
+        , instance(inst)
     {
     }
 
-    std::variant<FrameError, VulkanFramebufferEntry> VulkanDevice::AcquireFramebuffer(VulkanFramebufferKey                    key,
-                                                                                      std::shared_ptr<VulkanCachedRenderPass> renderPass,
-                                                                                      std::span<const VkImageView>            views)
+    std::variant<FrameError, VulkanFramebufferEntry>
+    VulkanDevice::AcquireFramebuffer(VulkanFramebufferKey key, std::shared_ptr<VulkanCachedRenderPass> renderPass, std::span<const VkImageView> views)
     {
         if (!renderPass || !renderPass->handle || key.attachmentCount != views.size() || key.attachmentCount > MAX_VULKAN_RENDER_PASS_ATTACHMENTS) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid Vulkan framebuffer cache parameters"};
@@ -138,6 +137,10 @@ namespace sky::aurora {
             bindlessTable->Shutdown();
         pipelineCache.Clear();
         computePipelineCache.Clear();
+        if (vkPipelineCache != VK_NULL_HANDLE && device != VK_NULL_HANDLE && deviceFn.vkDestroyPipelineCache != nullptr) {
+            deviceFn.vkDestroyPipelineCache(device, vkPipelineCache, GetVulkanAllocationCallbacks());
+            vkPipelineCache = VK_NULL_HANDLE;
+        }
         framebufferCache.Clear();
         transientPool.reset();
         bindlessTable.reset();
@@ -187,12 +190,12 @@ namespace sky::aurora {
             const uint32_t minResLimit = std::min({indexingProps.maxPerStageDescriptorUpdateAfterBindSampledImages,
                                                    indexingProps.maxPerStageDescriptorUpdateAfterBindStorageImages,
                                                    indexingProps.maxPerStageDescriptorUpdateAfterBindStorageBuffers});
-            const uint32_t maxSmp = std::min<uint32_t>(256u, indexingProps.maxPerStageDescriptorUpdateAfterBindSamplers);
+            const uint32_t maxSmp      = std::min<uint32_t>(256u, indexingProps.maxPerStageDescriptorUpdateAfterBindSamplers);
             const uint32_t stageBudget =
                 indexingProps.maxPerStageUpdateAfterBindResources > maxSmp ? (indexingProps.maxPerStageUpdateAfterBindResources - maxSmp) : 0u;
-            const uint32_t maxResNoUbo   = std::min<uint32_t>({4096u, minResLimit, stageBudget / 3u});
-            const uint32_t maxResWithUbo = std::min<uint32_t>(
-                {4096u, minResLimit, stageBudget / 4u, indexingProps.maxPerStageDescriptorUpdateAfterBindUniformBuffers});
+            const uint32_t maxResNoUbo = std::min<uint32_t>({4096u, minResLimit, stageBudget / 3u});
+            const uint32_t maxResWithUbo =
+                std::min<uint32_t>({4096u, minResLimit, stageBudget / 4u, indexingProps.maxPerStageDescriptorUpdateAfterBindUniformBuffers});
             const bool     supportUniforms = descriptorIndexingUniforms && maxResWithUbo >= maxResNoUbo && maxResWithUbo > 0u;
             const uint32_t maxRes          = supportUniforms ? maxResWithUbo : maxResNoUbo;
             if (maxRes > 0u && maxSmp > 0u) {
@@ -222,8 +225,8 @@ namespace sky::aurora {
 
     void VulkanDevice::UpdateDeviceCaps()
     {
-        capability.maxThreads       = std::max(std::thread::hardware_concurrency(), 1U);
-        capability.anisotropyEnable = gpuFeatures.samplerAnisotropy == VK_TRUE;
+        capability.maxThreads         = std::max(std::thread::hardware_concurrency(), 1U);
+        capability.anisotropyEnable   = gpuFeatures.samplerAnisotropy == VK_TRUE;
         feature.multiDrawIndirect     = gpuFeatures.multiDrawIndirect == VK_TRUE;
         feature.firstInstanceIndirect = gpuFeatures.drawIndirectFirstInstance == VK_TRUE;
 
@@ -231,7 +234,7 @@ namespace sky::aurora {
         capability.minStorageBufferOffsetAlignment = gpuProperties.properties.limits.minStorageBufferOffsetAlignment;
 
         // Vulkan 1.1 negative viewport unifies FrameGraph clip space to +Y up across all backends.
-        capability.clipSpaceYDown              = false;
+        capability.clipSpaceYDown                = false;
         capability.supportsTransientHeapAliasing = allocator != VK_NULL_HANDLE && deviceFn.vkCreateImage != nullptr &&
                                                    deviceFn.vkGetImageMemoryRequirements != nullptr && deviceFn.vkCreateBuffer != nullptr &&
                                                    deviceFn.vkDestroyBuffer != nullptr && deviceFn.vkGetBufferMemoryRequirements != nullptr;
@@ -260,8 +263,8 @@ namespace sky::aurora {
         capability.maxBindlessSamplers  = bindlessTable ? bindlessTable->MaxSamplers() : 0u;
 
         LOG_I(TAG, "sampler anisotropy: %s", capability.anisotropyEnable ? "enabled" : "disabled");
-        LOG_I(TAG, "isUMA: %s, bindless: %u (res=%u smp=%u)", capability.isUMA ? "yes" : "no",
-              static_cast<unsigned>(capability.bindlessCapability), capability.maxBindlessResources, capability.maxBindlessSamplers);
+        LOG_I(TAG, "isUMA: %s, bindless: %u (res=%u smp=%u)", capability.isUMA ? "yes" : "no", static_cast<unsigned>(capability.bindlessCapability),
+              capability.maxBindlessResources, capability.maxBindlessSamplers);
     }
 
     std::string VulkanDevice::GetDeviceInfo() const
@@ -291,10 +294,17 @@ namespace sky::aurora {
         for (const auto &extension : supportedExtensions) {
             LOG_I(TAG, "device extension: %s (spec %u)", extension.extensionName, extension.specVersion);
         }
+        bool hasMemorylessAttachment = false;
+        for (uint32_t i = 0; i < memoryProperties.memoryTypeCount; ++i) {
+            if ((memoryProperties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0) {
+                hasMemorylessAttachment = true;
+                break;
+            }
+        }
         const VulkanConfig     &effectiveConfig = instance.GetConfig();
         VulkanDeviceNegotiation negotiated;
         if (const auto *error = NegotiateVulkanDevice(instFn.vkGetPhysicalDeviceFeatures2, gpu, gpuProperties.properties.apiVersion,
-                                                      supportedExtensions, negotiated, effectiveConfig)) {
+                                                      supportedExtensions, negotiated, effectiveConfig, hasMemorylessAttachment)) {
             LOG_E(TAG, "%s", error);
             return false;
         }
@@ -317,8 +327,7 @@ namespace sky::aurora {
             VkPhysicalDeviceDescriptorIndexingFeatures probe{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES};
             VkPhysicalDeviceFeatures2                  probe2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &probe};
             instFn.vkGetPhysicalDeviceFeatures2(gpu, &probe2);
-            if (probe.descriptorBindingUniformBufferUpdateAfterBind == VK_TRUE &&
-                probe.shaderUniformBufferArrayNonUniformIndexing == VK_TRUE) {
+            if (probe.descriptorBindingUniformBufferUpdateAfterBind == VK_TRUE && probe.shaderUniformBufferArrayNonUniformIndexing == VK_TRUE) {
                 descriptorIndexingFeature.descriptorBindingUniformBufferUpdateAfterBind = VK_TRUE;
                 descriptorIndexingFeature.shaderUniformBufferArrayNonUniformIndexing    = VK_TRUE;
                 descriptorIndexingUniforms                                              = true;
@@ -455,8 +464,7 @@ namespace sky::aurora {
             dynamicRenderingLocalRead = false;
         }
 #ifdef VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME
-        if (dynamicRenderingLocalRead &&
-            (!deviceFn.vkCmdSetRenderingAttachmentLocations || !deviceFn.vkCmdSetRenderingInputAttachmentIndices)) {
+        if (dynamicRenderingLocalRead && (!deviceFn.vkCmdSetRenderingAttachmentLocations || !deviceFn.vkCmdSetRenderingInputAttachmentIndices)) {
             LOG_W(TAG, "dynamic rendering local read entry points are unavailable; disabling local read");
             dynamicRenderingLocalRead = false;
         }
@@ -464,6 +472,16 @@ namespace sky::aurora {
         LOG_I(TAG, "Vulkan 1.2 tiers: sync2=%s dynamic=%s localRead=%s depthResolve=%s dedicatedTransfer=%s",
               synchronization2Enabled ? "yes" : "sync1", dynamicRenderingEnabled ? "yes" : "no", dynamicRenderingLocalRead ? "yes" : "no",
               depthStencilResolveEnabled ? "yes" : "no", dedicatedTransferQueue ? "yes" : "no");
+
+        vkPipelineCache = VK_NULL_HANDLE;
+        if (deviceFn.vkCreatePipelineCache != nullptr) {
+            VkPipelineCacheCreateInfo cacheCI = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+            const VkResult cacheResult        = deviceFn.vkCreatePipelineCache(device, &cacheCI, GetVulkanAllocationCallbacks(), &vkPipelineCache);
+            if (cacheResult != VK_SUCCESS) {
+                LOG_W(TAG, "failed to create VkPipelineCache, VkResult=%d; continuing without pipeline cache", static_cast<int>(cacheResult));
+                vkPipelineCache = VK_NULL_HANDLE;
+            }
+        }
 
         // retrieve queues
         VkQueue graphicsQueue = VK_NULL_HANDLE;
@@ -590,12 +608,7 @@ namespace sky::aurora {
     namespace {
         class VulkanTransientHeap final : public TransientMemoryHeap {
         public:
-            VulkanTransientHeap(VulkanDevice      &dev,
-                                TransientHeapClass cls,
-                                VmaAllocation      alloc,
-                                uint64_t           sz,
-                                uint64_t           align,
-                                uint32_t           memTypeBit)
+            VulkanTransientHeap(VulkanDevice &dev, TransientHeapClass cls, VmaAllocation alloc, uint64_t sz, uint64_t align, uint32_t memTypeBit)
                 : device(dev), heapClass(cls), allocation(alloc), size(sz), alignment(align), memoryTypeBit(memTypeBit)
             {
             }
@@ -664,8 +677,7 @@ namespace sky::aurora {
 
     TransientMemoryRequirements VulkanDevice::GetTransientImageMemoryRequirements(const Image::Descriptor &desc) const
     {
-        if (!capability.supportsTransientHeapAliasing || desc.memory != MemoryType::GPU_ONLY ||
-            desc.usage.TestBit(ImageUsageFlagBit::TRANSIENT))
+        if (!capability.supportsTransientHeapAliasing || desc.memory != MemoryType::GPU_ONLY || desc.usage.TestBit(ImageUsageFlagBit::TRANSIENT))
             return {};
         const VkFormat vkFormat = FromPixelFormat(desc.format);
         if (vkFormat == VK_FORMAT_UNDEFINED)
@@ -685,17 +697,16 @@ namespace sky::aurora {
         return {req.size, std::max<uint64_t>(1, req.alignment), bits, req.size != 0 && bits != 0};
     }
 
-    TransientMemoryHeap *
-    VulkanDevice::CreateTransientHeap(TransientHeapClass heapClass, uint64_t size, uint64_t alignment, uint32_t memoryTypeBits)
+    TransientMemoryHeap *VulkanDevice::CreateTransientHeap(TransientHeapClass heapClass, uint64_t size, uint64_t alignment, uint32_t memoryTypeBits)
     {
         if (!capability.supportsTransientHeapAliasing || !size || !memoryTypeBits)
             return nullptr;
-        const uint64_t       align = std::max<uint64_t>(alignment, 64 * 1024);
-        VkMemoryRequirements req{size, align, memoryTypeBits};
+        const uint64_t          align = std::max<uint64_t>(alignment, 64 * 1024);
+        VkMemoryRequirements    req{size, align, memoryTypeBits};
         VmaAllocationCreateInfo allocCI{};
-        allocCI.flags          = VMA_ALLOCATION_CREATE_CAN_ALIAS_BIT;
-        allocCI.usage          = VMA_MEMORY_USAGE_GPU_ONLY;
-        allocCI.memoryTypeBits = memoryTypeBits;
+        allocCI.flags           = VMA_ALLOCATION_CREATE_CAN_ALIAS_BIT;
+        allocCI.usage           = VMA_MEMORY_USAGE_GPU_ONLY;
+        allocCI.memoryTypeBits  = memoryTypeBits;
         VmaAllocation     alloc = VK_NULL_HANDLE;
         VmaAllocationInfo info{};
         const VkResult    res = vmaAllocateMemory(allocator, &req, &allocCI, &alloc, &info);

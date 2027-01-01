@@ -15,6 +15,7 @@ namespace sky::aurora {
     class FrameSubpassChain {
     public:
         explicit FrameSubpassChain(FrameGraphBuildContext &context) noexcept;
+        FrameSubpassChain(FrameGraphBuildContext &context, BackendCapabilities capabilitiesOverride) noexcept;
 
         // Write a color attachment in the current subpass. Default LoadOp chooses LOAD if this
         // attachment was already fetched in this subpass or written earlier in the chain, else CLEAR.
@@ -36,9 +37,7 @@ namespace sky::aurora {
 
         // Pixel-local attachment read; starts a new subpass when following draws or a cleared write.
         // Combine with Append on the same (image, view) in one subpass for in-place Read-Write.
-        FrameSubpassChain &Fetch(GraphImageHandle     image,
-                                 RasterAttachmentView view         = {},
-                                 uint32_t             explicitSlot = UINT32_MAX);
+        FrameSubpassChain &Fetch(GraphImageHandle image, RasterAttachmentView view = {}, uint32_t explicitSlot = UINT32_MAX);
 
         FrameSubpassChain &NextSubpass();
 
@@ -110,19 +109,17 @@ namespace sky::aurora {
         uint32_t                AssignColorSlot(const AttachmentKey &key, uint32_t explicitSlot);
         void                    SetActiveHandle(GraphImageHandle logicalImage, GraphImageHandle physicalImage);
         bool                    FlushCurrentSubpass();
-        FrameSubpassChain      &AddDrawImpl(RasterDraw                                   draw,
-                                            std::span<const PassResourceBindings *const> bindings,
-                                            bool                                         fullscreen);
+        FrameSubpassChain      &AddDrawImpl(RasterDraw draw, std::span<const PassResourceBindings *const> bindings, bool fullscreen);
 
-        FrameGraphBuildContext                          &context;
-        BackendCapabilities                              caps;
-        std::optional<FrameError>                        failure;
-        SubpassDraft                                     current;
-        std::vector<std::pair<AttachmentKey, uint32_t>>  colorSlots;
-        std::vector<AttachmentKey>                       writtenAttachments;
+        FrameGraphBuildContext                                    &context;
+        BackendCapabilities                                        caps;
+        std::optional<FrameError>                                  failure;
+        SubpassDraft                                               current;
+        std::vector<std::pair<AttachmentKey, uint32_t>>            colorSlots;
+        std::vector<AttachmentKey>                                 writtenAttachments;
         std::vector<std::pair<GraphImageHandle, GraphImageHandle>> activeHandles;
-        uint32_t                                         emittedSubpasses = 0;
-        bool                                             ended            = false;
+        uint32_t                                                   emittedSubpasses = 0;
+        bool                                                       ended            = false;
     };
 
 } // namespace sky::aurora

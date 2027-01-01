@@ -75,6 +75,7 @@ namespace sky::aurora {
         ASTC_12x12_SRGB_BLOCK,
         ASTC_6x6_UNORM_BLOCK,
         ASTC_6x6_SRGB_BLOCK,
+        R11G11B10_UFLOAT,
         MAX
     };
 
@@ -441,11 +442,11 @@ namespace sky::aurora {
 
     struct PushConstantRange {
         ShaderStageFlags stageFlags;
-        uint32_t         offset         = 0;
-        uint32_t         size           = 0;
+        uint32_t         offset = 0;
+        uint32_t         size   = 0;
         // Native CBV register (DXIL) or [[buffer(N)]] slot (MSL); UINT32_MAX for SPIR-V / unspecified.
-        uint32_t         nativeRegister = UINT32_MAX;
-        uint32_t         nativeSpace    = 0;
+        uint32_t nativeRegister = UINT32_MAX;
+        uint32_t nativeSpace    = 0;
     };
 
     struct ImageFormatInfo {
@@ -613,8 +614,8 @@ namespace sky::aurora {
     static constexpr uint32_t MAX_COLOR_ATTACHMENTS = 8;
     static constexpr uint32_t MAX_VERTEX_BINDINGS   = 16;
     // Global/Pass/Batch/Material. Vulkan guarantees at least four bound sets.
-    static constexpr uint32_t MAX_SHADER_SETS       = 4;
-    static constexpr uint32_t MAX_VIEWPORTS         = 16;
+    static constexpr uint32_t MAX_SHADER_SETS = 4;
+    static constexpr uint32_t MAX_VIEWPORTS   = 16;
 
     struct BufferView {
         Buffer  *buffer = nullptr;

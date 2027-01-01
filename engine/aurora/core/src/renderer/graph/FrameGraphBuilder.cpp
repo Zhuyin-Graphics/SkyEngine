@@ -200,12 +200,8 @@ namespace sky::aurora {
         return handle;
     }
 
-    std::variant<FrameError, GraphBufferHandle> FrameGraphBuilder::Import(BufferHandle     buffer,
-                                                                          uint64_t         size,
-                                                                          BufferUsageFlags usage,
-                                                                          CopyBufferState  initial,
-                                                                          CopyBufferState  final,
-                                                                          bool             initialized) noexcept
+    std::variant<FrameError, GraphBufferHandle> FrameGraphBuilder::Import(
+        BufferHandle buffer, uint64_t size, BufferUsageFlags usage, CopyBufferState initial, CopyBufferState final, bool initialized) noexcept
     {
         FrameGraphBuffer entry;
         entry.buffer      = buffer;
@@ -282,11 +278,9 @@ namespace sky::aurora {
 
         auto checkMatch = [&](uint32_t i) -> std::variant<FrameError, GraphImageHandle> {
             const auto &existing = data.images[i];
-            if (existing.image != image.image || existing.surface != image.surface ||
-                existing.surfaceAcquireSerial != image.surfaceAcquireSerial || !IsSameImageStorage(existing.descriptor, image.descriptor) ||
-                existing.initial != image.initial || existing.final != image.final ||
-                std::get<ResolvedImageContents>(ResolveInitializedImageContents(existing)).ranges !=
-                    std::get<ResolvedImageContents>(contents).ranges)
+            if (existing.image != image.image || existing.surface != image.surface || existing.surfaceAcquireSerial != image.surfaceAcquireSerial ||
+                !IsSameImageStorage(existing.descriptor, image.descriptor) || existing.initial != image.initial || existing.final != image.final ||
+                std::get<ResolvedImageContents>(ResolveInitializedImageContents(existing)).ranges != std::get<ResolvedImageContents>(contents).ranges)
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT};
             return GraphImageHandle{id, i};
         };
@@ -296,8 +290,7 @@ namespace sky::aurora {
                 return checkMatch(found->second);
         }
         if (image.surface.IsValid()) {
-            if (const auto found = importedSurfaceIndices.find({image.surface, image.surfaceAcquireSerial});
-                found != importedSurfaceIndices.end())
+            if (const auto found = importedSurfaceIndices.find({image.surface, image.surfaceAcquireSerial}); found != importedSurfaceIndices.end())
                 return checkMatch(found->second);
         }
 
@@ -370,11 +363,8 @@ namespace sky::aurora {
                copy->sourceOffset + copy->size == sourceEnd && copy->destinationOffset + copy->size == destinationEnd;
     }
 
-    bool FrameGraphBuilder::TryExtendTailBufferCopy(GraphBufferHandle source,
-                                                    GraphBufferHandle destination,
-                                                    uint64_t          sourceEnd,
-                                                    uint64_t          destinationEnd,
-                                                    uint64_t          deltaSize) noexcept
+    bool FrameGraphBuilder::TryExtendTailBufferCopy(
+        GraphBufferHandle source, GraphBufferHandle destination, uint64_t sourceEnd, uint64_t destinationEnd, uint64_t deltaSize) noexcept
     {
         if (!deltaSize || !CanExtendTailBufferCopy(source, destination, sourceEnd, destinationEnd))
             return false;
@@ -397,6 +387,7 @@ namespace sky::aurora {
     {
         if (auto error = ValidateFullscreenPass(pass))
             return std::move(*error);
+        pass.fullCoverage = true;
         return Raster(std::move(pass));
     }
 
@@ -504,8 +495,7 @@ namespace sky::aurora {
 #endif
         if (!retained.empty())
             data.payload = std::make_shared<const std::vector<std::shared_ptr<const void>>>(std::move(retained));
-        auto graph = pool != nullptr ? pool->Construct(id, std::move(data))
-                                     : std::make_shared<const FrozenFrameGraph>(id, std::move(data));
+        auto graph = pool != nullptr ? pool->Construct(id, std::move(data)) : std::make_shared<const FrozenFrameGraph>(id, std::move(data));
         retired    = graph;
         sealed     = true;
         return graph;

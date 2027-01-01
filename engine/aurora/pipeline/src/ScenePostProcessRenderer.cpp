@@ -156,11 +156,12 @@ namespace sky::aurora {
         if (std::abs(depth - skyDepth) < 1e-6f) {
             return 1.f;
         }
-        const float   invW      = 1.f / static_cast<float>(extent.width);
-        const float   invH      = 1.f / static_cast<float>(extent.height);
-        const Vector3 centerPos = UnprojectCpu(inverseProjection, (static_cast<float>(px) + 0.5f) * invW, (static_cast<float>(py) + 0.5f) * invH, depth);
-        Vector3       viewDir   = -centerPos;
-        const float   vLen      = std::sqrt(viewDir.x * viewDir.x + viewDir.y * viewDir.y + viewDir.z * viewDir.z);
+        const float   invW = 1.f / static_cast<float>(extent.width);
+        const float   invH = 1.f / static_cast<float>(extent.height);
+        const Vector3 centerPos =
+            UnprojectCpu(inverseProjection, (static_cast<float>(px) + 0.5f) * invW, (static_cast<float>(py) + 0.5f) * invH, depth);
+        Vector3     viewDir = -centerPos;
+        const float vLen    = std::sqrt(viewDir.x * viewDir.x + viewDir.y * viewDir.y + viewDir.z * viewDir.z);
         if (vLen <= 1e-5f) {
             return 1.f;
         }
@@ -173,14 +174,22 @@ namespace sky::aurora {
         const float   dU  = loadDepth(ipx, ipy - 1);
         const float   dD  = loadDepth(ipx, ipy + 1);
         const Vector3 dX  = std::abs(dR - depth) < std::abs(depth - dL)
-                                ? (UnprojectCpu(inverseProjection, (static_cast<float>(std::min<int32_t>(ipx + 1, static_cast<int32_t>(extent.width) - 1)) + 0.5f) * invW, (static_cast<float>(py) + 0.5f) * invH, dR) - centerPos)
-                                : (centerPos - UnprojectCpu(inverseProjection, (static_cast<float>(std::max<int32_t>(ipx - 1, 0)) + 0.5f) * invW, (static_cast<float>(py) + 0.5f) * invH, dL));
-        const Vector3 dY  = std::abs(dD - depth) < std::abs(depth - dU)
-                                ? (UnprojectCpu(inverseProjection, (static_cast<float>(px) + 0.5f) * invW, (static_cast<float>(std::min<int32_t>(ipy + 1, static_cast<int32_t>(extent.height) - 1)) + 0.5f) * invH, dD) - centerPos)
-                                : (centerPos - UnprojectCpu(inverseProjection, (static_cast<float>(px) + 0.5f) * invW, (static_cast<float>(std::max<int32_t>(ipy - 1, 0)) + 0.5f) * invH, dU));
-        Vector3       viewNormal = dX.Cross(dY);
-        const float   nLen       = std::sqrt(viewNormal.x * viewNormal.x + viewNormal.y * viewNormal.y + viewNormal.z * viewNormal.z);
-        viewNormal               = (nLen > 1e-6f) ? (viewNormal * (1.f / nLen)) : viewDir;
+                                ? (UnprojectCpu(inverseProjection,
+                                                (static_cast<float>(std::min<int32_t>(ipx + 1, static_cast<int32_t>(extent.width) - 1)) + 0.5f) * invW,
+                                                (static_cast<float>(py) + 0.5f) * invH, dR) -
+                                  centerPos)
+                                : (centerPos - UnprojectCpu(inverseProjection, (static_cast<float>(std::max<int32_t>(ipx - 1, 0)) + 0.5f) * invW,
+                                                            (static_cast<float>(py) + 0.5f) * invH, dL));
+        const Vector3 dY =
+            std::abs(dD - depth) < std::abs(depth - dU)
+                ? (UnprojectCpu(inverseProjection, (static_cast<float>(px) + 0.5f) * invW,
+                                (static_cast<float>(std::min<int32_t>(ipy + 1, static_cast<int32_t>(extent.height) - 1)) + 0.5f) * invH, dD) -
+                   centerPos)
+                : (centerPos - UnprojectCpu(inverseProjection, (static_cast<float>(px) + 0.5f) * invW,
+                                            (static_cast<float>(std::max<int32_t>(ipy - 1, 0)) + 0.5f) * invH, dU));
+        Vector3     viewNormal = dX.Cross(dY);
+        const float nLen       = std::sqrt(viewNormal.x * viewNormal.x + viewNormal.y * viewNormal.y + viewNormal.z * viewNormal.z);
+        viewNormal             = (nLen > 1e-6f) ? (viewNormal * (1.f / nLen)) : viewDir;
         if (viewNormal.Dot(viewDir) < 0.f) {
             viewNormal = -viewNormal;
         }
@@ -196,12 +205,12 @@ namespace sky::aurora {
 
         float visSum = 0.f;
         for (uint32_t d = 0; d < dirs; ++d) {
-            const float   phi      = (static_cast<float>(d) / static_cast<float>(dirs)) * kPi;
-            const float   dx       = std::cos(phi);
-            const float   dy       = std::sin(phi);
-            const Vector3 sliceDir = UnprojectCpu(inverseProjection, (static_cast<float>(px) + dx + 0.5f) * invW,
-                                                  (static_cast<float>(py) + dy + 0.5f) * invH, depth) -
-                                     centerPos;
+            const float   phi = (static_cast<float>(d) / static_cast<float>(dirs)) * kPi;
+            const float   dx  = std::cos(phi);
+            const float   dy  = std::sin(phi);
+            const Vector3 sliceDir =
+                UnprojectCpu(inverseProjection, (static_cast<float>(px) + dx + 0.5f) * invW, (static_cast<float>(py) + dy + 0.5f) * invH, depth) -
+                centerPos;
             const Vector3 ortho    = sliceDir - viewDir * sliceDir.Dot(viewDir);
             const float   orthoLen = std::sqrt(ortho.x * ortho.x + ortho.y * ortho.y + ortho.z * ortho.z);
             const Vector3 T        = orthoLen > 1e-6f ? (ortho * (1.f / orthoLen)) : Vector3{1.f, 0.f, 0.f};
@@ -220,10 +229,10 @@ namespace sky::aurora {
             for (uint32_t s = 1; s <= steps; ++s) {
                 const float stepPx = (static_cast<float>(s) / static_cast<float>(steps)) * screenRadius;
                 for (int side : {-1, 1}) {
-                    const float sx = std::clamp(static_cast<float>(px) + dx * stepPx * static_cast<float>(side), 0.f,
-                                                static_cast<float>(extent.width - 1));
-                    const float sy = std::clamp(static_cast<float>(py) + dy * stepPx * static_cast<float>(side), 0.f,
-                                                static_cast<float>(extent.height - 1));
+                    const float sx =
+                        std::clamp(static_cast<float>(px) + dx * stepPx * static_cast<float>(side), 0.f, static_cast<float>(extent.width - 1));
+                    const float sy =
+                        std::clamp(static_cast<float>(py) + dy * stepPx * static_cast<float>(side), 0.f, static_cast<float>(extent.height - 1));
                     const float sDepth = depthBuffer[static_cast<size_t>(static_cast<uint32_t>(sy)) * extent.width + static_cast<uint32_t>(sx)];
                     if (std::abs(sDepth - skyDepth) < 1e-6f) {
                         continue;
@@ -424,11 +433,10 @@ namespace sky::aurora {
         const bool         reverseZ = depthMode == RenderDepthMode::REVERSE;
         shared::GtaoParams params{};
         params.inverseProjection = invProj;
-        params.viewport          = {static_cast<float>(extent.width), static_cast<float>(extent.height),
-                                    1.f / static_cast<float>(std::max(1u, extent.width)),
-                                    1.f / static_cast<float>(std::max(1u, extent.height))};
-        params.params            = {settings.radius, settings.intensity, settings.falloff, reverseZ ? 1.f : 0.f};
-        params.sampling          = {static_cast<float>(settings.directions), static_cast<float>(settings.steps), settings.maxScreenRadius, 0.f};
+        params.viewport = {static_cast<float>(extent.width), static_cast<float>(extent.height), 1.f / static_cast<float>(std::max(1u, extent.width)),
+                           1.f / static_cast<float>(std::max(1u, extent.height))};
+        params.params   = {settings.radius, settings.intensity, settings.falloff, reverseZ ? 1.f : 0.f};
+        params.sampling = {static_cast<float>(settings.directions), static_cast<float>(settings.steps), settings.maxScreenRadius, 0.f};
 
         {
             PassResourceBindings bindings(shared::GetGtaoPassReflection());
@@ -438,7 +446,7 @@ namespace sky::aurora {
                 return std::get<FrameError>(r);
             FrameRasterPass pass;
             pass.color        = std::get<GraphImageHandle>(aoImg);
-            pass.load         = LoadOp::CLEAR;
+            pass.load         = LoadOp::DONT_CARE;
             pass.profileLabel = "scene.gtao";
             RasterDraw draw;
             draw.shader              = gtaoShader;
@@ -457,12 +465,11 @@ namespace sky::aurora {
                 return std::get<FrameError>(r);
             if (auto r = bindings.Image(shared::GtaoPassBindings::gGtaoColor, colorTarget); std::holds_alternative<FrameError>(r))
                 return std::get<FrameError>(r);
-            if (auto r = bindings.Image(shared::GtaoPassBindings::gGtaoAo, std::get<GraphImageHandle>(aoImg));
-                std::holds_alternative<FrameError>(r))
+            if (auto r = bindings.Image(shared::GtaoPassBindings::gGtaoAo, std::get<GraphImageHandle>(aoImg)); std::holds_alternative<FrameError>(r))
                 return std::get<FrameError>(r);
             FrameRasterPass pass;
             pass.color        = std::get<GraphImageHandle>(outImg);
-            pass.load         = LoadOp::CLEAR;
+            pass.load         = LoadOp::DONT_CARE;
             pass.profileLabel = "scene.gtao.composite";
             RasterDraw draw;
             draw.shader              = gtaoCompositeShader;
@@ -521,8 +528,8 @@ namespace sky::aurora {
         params.viewProjection        = viewProjection;
         params.inverseViewProjection = invVp;
         params.cameraPosition        = {cameraPosition.x, cameraPosition.y, cameraPosition.z, reverseZ ? 1.f : 0.f};
-        params.viewport              = {static_cast<float>(extent.width), static_cast<float>(extent.height),
-                                        static_cast<float>(hiZRes.mipCount), static_cast<float>(settings.maxSteps)};
+        params.viewport              = {static_cast<float>(extent.width), static_cast<float>(extent.height), static_cast<float>(hiZRes.mipCount),
+                                        static_cast<float>(settings.maxSteps)};
         params.tuning                = {settings.maxDistance, settings.thickness, settings.intensity, settings.roughnessCutoff};
 
         PassResourceBindings bindings(shared::GetSsrPassReflection());
@@ -539,7 +546,7 @@ namespace sky::aurora {
 
         FrameRasterPass pass;
         pass.color        = std::get<GraphImageHandle>(outImg);
-        pass.load         = LoadOp::CLEAR;
+        pass.load         = LoadOp::DONT_CARE;
         pass.profileLabel = "scene.ssr";
         RasterDraw draw;
         draw.shader              = ssrShader;

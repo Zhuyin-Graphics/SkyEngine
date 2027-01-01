@@ -187,6 +187,8 @@ namespace sky::aurora {
         LOAD_DEVICE(vkCreateSampler);
         LOAD_DEVICE(vkDestroySampler);
 
+        LOAD_DEVICE(vkCreatePipelineCache);
+        LOAD_DEVICE(vkDestroyPipelineCache);
         LOAD_DEVICE(vkCreatePipelineLayout);
         LOAD_DEVICE(vkDestroyPipelineLayout);
         LOAD_DEVICE(vkCreateGraphicsPipelines);

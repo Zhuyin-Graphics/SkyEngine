@@ -53,8 +53,8 @@ namespace sky::aurora {
             }
             params.lightCount.x = float(order.size());
             for (size_t i = 0; i < order.size(); ++i) {
-                const auto      &source = view.sceneLights[order[i]];
-                const auto      &light  = source.light;
+                const auto &source = view.sceneLights[order[i]];
+                const auto &light  = source.light;
                 if (!IsValidRenderLight(light))
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, "GI light is invalid"};
                 auto direction = light.direction;
@@ -118,9 +118,8 @@ namespace sky::aurora {
 #endif
     }
 
-    FrameOperationResult SceneGiRenderer::PreparePrograms(FrameFeaturePrepareContext &context,
-                                                          const ShaderResources      &shaders,
-                                                          const Requirements         &requirements)
+    FrameOperationResult
+    SceneGiRenderer::PreparePrograms(FrameFeaturePrepareContext &context, const ShaderResources &shaders, const Requirements &requirements)
     {
         struct Request {
             const char   *entry;
@@ -159,11 +158,10 @@ namespace sky::aurora {
                 return result;
         }
         if (requirements.vct || requirements.cachedVct) {
-            if (const auto result =
-                    prepare("aurora/pipeline/SceneVct.slang", {{"FSVoxelize", programs.vct.voxelize},
-                                                               {"FSRelight", programs.vct.relight},
-                                                               {"FSFilter", programs.vct.filter},
-                                                               {"FSPack", programs.vct.pack}});
+            if (const auto result = prepare("aurora/pipeline/SceneVct.slang", {{"FSVoxelize", programs.vct.voxelize},
+                                                                               {"FSRelight", programs.vct.relight},
+                                                                               {"FSFilter", programs.vct.filter},
+                                                                               {"FSPack", programs.vct.pack}});
                 std::holds_alternative<FrameError>(result))
                 return result;
         }
@@ -210,19 +208,16 @@ namespace sky::aurora {
                 LOG_I("SceneGi",
                       "GI_GEOMETRY contributors=%zu triangles=%u nodes=%u build_cpu_ms=%.3f built_meshes=%u "
                       "built_triangles=%u changed_instances=%u resolved_instances=%u mesh_cpu_ms=%.3f instance_cpu_ms=%.3f",
-                      geometry->data->contributors.size(), geometry->data->triangleCount, geometry->data->nodeCount, elapsed,
-                      stats.builtMeshes, stats.builtTriangles, stats.changedInstances, stats.resolvedInstances, stats.meshMilliseconds,
-                      stats.instanceMilliseconds);
+                      geometry->data->contributors.size(), geometry->data->triangleCount, geometry->data->nodeCount, elapsed, stats.builtMeshes,
+                      stats.builtTriangles, stats.changedInstances, stats.resolvedInstances, stats.meshMilliseconds, stats.instanceMilliseconds);
             }
             history.geometry = std::move(geometry);
         }
         return FrameOperationComplete{};
     }
 
-    FrameOperationResult SceneGiRenderer::UploadGeometry(FrameGraphBuildContext &context,
-                                                         History                &history,
-                                                         PassResourceBindings   &resources,
-                                                         bool                    transforms)
+    FrameOperationResult
+    SceneGiRenderer::UploadGeometry(FrameGraphBuildContext &context, History &history, PassResourceBindings &resources, bool transforms)
     {
         const auto    &data = *history.geometry->data;
         const uint64_t usedBytes[4]{
@@ -261,9 +256,9 @@ namespace sky::aurora {
                 const uint64_t     oldCap  = prevGpu ? bufferAt(*prevGpu, i).GetSize() : 0u;
                 const uint64_t     allocSz = GrowCapacity(oldCap, usedBytes[i]);
                 Buffer::Descriptor desc;
-                desc.size   = allocSz;
-                desc.usage  = BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_SRC | BufferUsageFlagBit::TRANSFER_DST;
-                desc.memory = MemoryType::GPU_ONLY;
+                desc.size    = allocSz;
+                desc.usage   = BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_SRC | BufferUsageFlagBit::TRANSFER_DST;
+                desc.memory  = MemoryType::GPU_ONLY;
                 auto created = context.CreatePersistentBuffer(desc);
                 if (const auto *error = std::get_if<FrameError>(&created))
                     return *error;
@@ -299,7 +294,7 @@ namespace sky::aurora {
 
         const Vector4 zero{};
         const auto    patchVector = [&](GraphBufferHandle dst, bool dstInitialized, const std::vector<Vector4> &current,
-                                        const std::vector<Vector4> *before) -> FrameOperationResult {
+                                     const std::vector<Vector4> *before) -> FrameOperationResult {
             if (!dstInitialized || !before || before->size() != current.size()) {
                 const auto span = current.empty() ? std::span<const Vector4>{&zero, 1} : std::span<const Vector4>{current};
                 return uploadSpan(span, dst, 0);
@@ -491,6 +486,7 @@ namespace sky::aurora {
                 return result;
             FrameRasterPass pass;
             pass.color        = target;
+            pass.load         = LoadOp::DONT_CARE;
             pass.profileLabel = label;
             pass.draws.push_back(std::move(draw));
             return context.Fullscreen(std::move(pass));
@@ -524,7 +520,8 @@ namespace sky::aurora {
             if (const auto result = PassResourceBindings::Apply(context, draw, groups); std::holds_alternative<FrameError>(result))
                 return result;
             FrameRasterPass pass;
-            pass.colors       = {RasterColorAttachment{.image = images.irradiance}, RasterColorAttachment{.image = images.distance}};
+            pass.colors       = {RasterColorAttachment{.image = images.irradiance, .load = LoadOp::DONT_CARE},
+                                 RasterColorAttachment{.image = images.distance, .load = LoadOp::DONT_CARE}};
             pass.profileLabel = "scene.gi.integrate";
             pass.draws.push_back(std::move(draw));
             if (const auto result = context.Fullscreen(std::move(pass)); std::holds_alternative<FrameError>(result))
@@ -566,7 +563,7 @@ namespace sky::aurora {
         }
         SceneGiSettings effectiveSettings = settings;
         if (effectiveSettings.enabled && effectiveSettings.followCamera != 0u) {
-            const auto invView = view.view.view.Inverse();
+            const auto    invView = view.view.view.Inverse();
             const Vector3 camPos{invView.v[12], invView.v[13], invView.v[14]};
             if (std::isfinite(camPos.x) && std::isfinite(camPos.y) && std::isfinite(camPos.z)) {
                 effectiveSettings.origin = ComputeClipmapGiOrigin(camPos, effectiveSettings);
@@ -576,9 +573,9 @@ namespace sky::aurora {
         params.originSpacing  = {effectiveSettings.origin.x, effectiveSettings.origin.y, effectiveSettings.origin.z, effectiveSettings.spacing};
         params.countsDistance = {float(effectiveSettings.countX), float(effectiveSettings.countY), float(effectiveSettings.countZ),
                                  effectiveSettings.maxDistance};
-        params.controls       = {effectiveSettings.enabled ? effectiveSettings.strength : 0, effectiveSettings.normalBias,
-                                 effectiveSettings.historyWeight, effectiveSettings.enabled ? float(effectiveSettings.debug) : 0};
-        params.vctAtlas       = {1.f, 1.f, 0.f, 0.f};
+        params.controls = {effectiveSettings.enabled ? effectiveSettings.strength : 0, effectiveSettings.normalBias, effectiveSettings.historyWeight,
+                           effectiveSettings.enabled ? float(effectiveSettings.debug) : 0};
+        params.vctAtlas = {1.f, 1.f, 0.f, 0.f};
         ProbeImages      probeImages{fallback, fallback};
         GraphImageHandle vctImage = fallback;
         if (effectiveSettings.enabled) {
@@ -608,11 +605,10 @@ namespace sky::aurora {
                 return result;
             PassResourceBindings traceResources(shared::GetSceneGiTracePassReflection());
             if (usesProbes || history.vct.NeedsUpdate(effectiveSettings, history.geometry->data, params)) {
-                if (const auto result = UploadGeometry(context, history, traceResources, usesVct);
-                    std::holds_alternative<FrameError>(result))
+                if (const auto result = UploadGeometry(context, history, traceResources, usesVct); std::holds_alternative<FrameError>(result))
                     return result;
             }
-            bool             cacheChanged = false;
+            bool             cacheChanged  = false;
             GraphImageHandle probeVctImage = fallback;
             if (usesVct) {
                 params.vct         = {cachedVct ? 0.f : 1.f, float(effectiveSettings.vctResolution), 0, 0};

@@ -123,6 +123,8 @@ namespace sky::aurora {
         {4, 16, 6, 6, true, false, false},
         // ASTC_6x6_SRGB_BLOCK
         {4, 16, 6, 6, true, false, false},
+        // R11G11B10_UFLOAT
+        {3, 4, 1, 1, false, false, false},
     };
 
     static_assert(sizeof(FORMAT_INFO_TABLE) / sizeof(FORMAT_INFO_TABLE[0]) == static_cast<uint32_t>(PixelFormat::MAX),

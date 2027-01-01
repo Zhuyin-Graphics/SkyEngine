@@ -47,9 +47,8 @@ namespace sky::aurora {
             return FrameOperationComplete{};
         }
         // Account for surface orientation/logicalToClip so ReconstructViewPos matches sceneDepth exactly.
-        const Matrix4 clipProjection =
-            blackboard.target.logicalToClip * blackboard.sceneToLogical *
-            (blackboard.tsaaActive ? blackboard.jitteredProjection : blackboard.stableProjection);
+        const Matrix4 clipProjection = blackboard.target.logicalToClip * blackboard.sceneToLogical *
+                                       (blackboard.tsaaActive ? blackboard.jitteredProjection : blackboard.stableProjection);
         const auto out = postProcessRenderer.RenderGtao(context, blackboard.color, blackboard.sceneDepth, blackboard.extent, blackboard.hdrFormat,
                                                         clipProjection, view.view.depthMode, blackboard.postSettings.gtao);
         if (const auto *error = std::get_if<FrameError>(&out)) {
@@ -96,8 +95,8 @@ namespace sky::aurora {
         }
         if (!toneMapSampler.IsValid()) {
             Sampler::Descriptor desc;
-            desc.minFilter    = desc.magFilter = Filter::NEAREST;
-            desc.mipmapMode   = MipFilter::NEAREST;
+            desc.minFilter = desc.magFilter = Filter::NEAREST;
+            desc.mipmapMode                 = MipFilter::NEAREST;
             desc.addressModeU = desc.addressModeV = desc.addressModeW = WrapMode::CLAMP_TO_EDGE;
             const auto created                                        = context.CreateSampler(desc);
             if (const auto *error = std::get_if<FrameError>(&created)) {
@@ -108,17 +107,18 @@ namespace sky::aurora {
         const auto                  format = blackboard.target.output.format;
         const bool                  srgb   = format == PixelFormat::RGBA8_SRGB || format == PixelFormat::BGRA8_SRGB;
         const shared::ToneMapParams params{static_cast<uint32_t>(blackboard.viewSettings.toneMap),
-                                           {1.f / static_cast<float>(blackboard.extent.width),
-                                            1.f / static_cast<float>(blackboard.extent.height), SceneExposureLog2(blackboard.viewSettings),
-                                            srgb ? 0.f : 1.f}};
+                                           {1.f / static_cast<float>(blackboard.extent.width), 1.f / static_cast<float>(blackboard.extent.height),
+                                            SceneExposureLog2(blackboard.viewSettings), srgb ? 0.f : 1.f}};
         PassResourceBindings        bindings(shared::GetToneMapPassReflection());
         if (const auto result = bindings.UniformData(shared::ToneMapPassBindings::gToneMap, params); std::holds_alternative<FrameError>(result)) {
             return result;
         }
-        if (const auto result = bindings.Image(shared::ToneMapPassBindings::gHdrColor, blackboard.color); std::holds_alternative<FrameError>(result)) {
+        if (const auto result = bindings.Image(shared::ToneMapPassBindings::gHdrColor, blackboard.color);
+            std::holds_alternative<FrameError>(result)) {
             return result;
         }
-        if (const auto result = bindings.Sampler(shared::ToneMapPassBindings::gHdrSampler, toneMapSampler); std::holds_alternative<FrameError>(result)) {
+        if (const auto result = bindings.Sampler(shared::ToneMapPassBindings::gHdrSampler, toneMapSampler);
+            std::holds_alternative<FrameError>(result)) {
             return result;
         }
         RasterDraw draw;
@@ -131,6 +131,7 @@ namespace sky::aurora {
         }
         FrameRasterPass pass;
         pass.color        = blackboard.target.color;
+        pass.load         = LoadOp::DONT_CARE;
         pass.profileLabel = "scene.tonemap";
         pass.draws.push_back(std::move(draw));
         const auto res = context.Fullscreen(std::move(pass));

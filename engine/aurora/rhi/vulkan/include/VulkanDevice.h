@@ -93,19 +93,19 @@ namespace sky::aurora {
 
         PixelFormatFeatureFlags GetFormatFeatureFlags(PixelFormat format) const override;
 
-        std::variant<FrameError, std::unique_ptr<IRenderBackend>>
-        CreateRenderBackend(const RenderBackendInit &init = {}) override;
+        std::variant<FrameError, std::unique_ptr<IRenderBackend>> CreateRenderBackend(const RenderBackendInit &init = {}) override;
 
         TransientMemoryRequirements GetTransientBufferMemoryRequirements(const Buffer::Descriptor &desc) const override;
         TransientMemoryRequirements GetTransientImageMemoryRequirements(const Image::Descriptor &desc) const override;
-        TransientMemoryHeap        *CreateTransientHeap(TransientHeapClass heapClass, uint64_t size, uint64_t alignment, uint32_t memoryTypeBits) override;
-        Buffer                     *CreateAliasingBuffer(TransientMemoryHeap &heap, uint64_t offset, const Buffer::Descriptor &desc) override;
-        Image                      *CreateAliasingImage(TransientMemoryHeap &heap, uint64_t offset, const Image::Descriptor &desc) override;
-        bool                        SetTransientAliasingMode(TransientAliasingMode mode) override;
-        TransientAliasingMode       GetTransientAliasingMode() const override;
+        TransientMemoryHeap  *CreateTransientHeap(TransientHeapClass heapClass, uint64_t size, uint64_t alignment, uint32_t memoryTypeBits) override;
+        Buffer               *CreateAliasingBuffer(TransientMemoryHeap &heap, uint64_t offset, const Buffer::Descriptor &desc) override;
+        Image                *CreateAliasingImage(TransientMemoryHeap &heap, uint64_t offset, const Image::Descriptor &desc) override;
+        bool                  SetTransientAliasingMode(TransientAliasingMode mode) override;
+        TransientAliasingMode GetTransientAliasingMode() const override;
 
         std::variant<FrameError, BindlessHandle> RegisterBindlessImage(Image *image, BindlessResourceKind kind) override;
-        std::variant<FrameError, BindlessHandle> RegisterBindlessBuffer(Buffer *buffer, BindlessResourceKind kind, uint64_t offset = 0, uint64_t range = 0) override;
+        std::variant<FrameError, BindlessHandle>
+        RegisterBindlessBuffer(Buffer *buffer, BindlessResourceKind kind, uint64_t offset = 0, uint64_t range = 0) override;
         std::variant<FrameError, BindlessHandle> RegisterBindlessSampler(Sampler *sampler) override;
         FrameOperationResult                     UnregisterBindless(BindlessHandle handle) override;
 
@@ -155,6 +155,10 @@ namespace sky::aurora {
         {
             return computePipelineCache;
         }
+        VkPipelineCache GetVkPipelineCache() const noexcept
+        {
+            return vkPipelineCache;
+        }
         VulkanRenderPassCache &GetRenderPassCache() noexcept
         {
             return *renderPassCache;
@@ -167,9 +171,8 @@ namespace sky::aurora {
         {
             return framebufferCache;
         }
-        std::variant<FrameError, VulkanFramebufferEntry> AcquireFramebuffer(VulkanFramebufferKey                    key,
-                                                                            std::shared_ptr<VulkanCachedRenderPass> renderPass,
-                                                                            std::span<const VkImageView>            views);
+        std::variant<FrameError, VulkanFramebufferEntry>
+             AcquireFramebuffer(VulkanFramebufferKey key, std::shared_ptr<VulkanCachedRenderPass> renderPass, std::span<const VkImageView> views);
         void InvalidateImageFramebuffers(uint64_t imageId) noexcept;
         bool HasIndependentBlend() const noexcept
         {
@@ -234,19 +237,19 @@ namespace sky::aurora {
         VkResult           GetImageFormatProperties2D(VkFormat format, VkImageUsageFlags usage, VkImageFormatProperties &out) const;
 
     private:
-        bool                                    dynamicRenderingRequested  = false;
-        bool                                    dynamicRenderingSupported  = false;
-        bool                                    dynamicRenderingEnabled    = false;
-        bool                                    dynamicRenderingLocalRead  = false;
-        bool                                    synchronization2Enabled    = false;
-        bool                                    depthStencilResolveEnabled = false;
-        bool                                    dedicatedTransferQueue     = false;
-        bool                                    descriptorIndexingEnabled  = false;
-        bool                                    descriptorIndexingUniforms = false;
-        bool                                    swapchainMaintenance       = false;
-        bool                                    storeOpNone                = false;
-        std::unique_ptr<VulkanBindlessTable>    bindlessTable;
-        std::unique_ptr<FrameTransientPool>     transientPool;
+        bool                                   dynamicRenderingRequested  = false;
+        bool                                   dynamicRenderingSupported  = false;
+        bool                                   dynamicRenderingEnabled    = false;
+        bool                                   dynamicRenderingLocalRead  = false;
+        bool                                   synchronization2Enabled    = false;
+        bool                                   depthStencilResolveEnabled = false;
+        bool                                   dedicatedTransferQueue     = false;
+        bool                                   descriptorIndexingEnabled  = false;
+        bool                                   descriptorIndexingUniforms = false;
+        bool                                   swapchainMaintenance       = false;
+        bool                                   storeOpNone                = false;
+        std::unique_ptr<VulkanBindlessTable>   bindlessTable;
+        std::unique_ptr<FrameTransientPool>    transientPool;
         FramePipelineCache                     pipelineCache;
         FrameComputePipelineCache              computePipelineCache;
         std::unique_ptr<VulkanRenderPassCache> renderPassCache;
@@ -265,10 +268,11 @@ namespace sky::aurora {
 
         VulkanInstance &instance;
 
-        VkPhysicalDevice      gpu       = VK_NULL_HANDLE;
-        VkDevice              device    = VK_NULL_HANDLE;
-        VmaAllocator          allocator = VK_NULL_HANDLE;
-        VulkanDeviceFunctions deviceFn  = {};
+        VkPhysicalDevice      gpu             = VK_NULL_HANDLE;
+        VkDevice              device          = VK_NULL_HANDLE;
+        VkPipelineCache       vkPipelineCache = VK_NULL_HANDLE;
+        VmaAllocator          allocator       = VK_NULL_HANDLE;
+        VulkanDeviceFunctions deviceFn        = {};
 
         std::array<std::unique_ptr<VulkanQueue>, 3> queues; // by QueueType
 

@@ -65,12 +65,12 @@ namespace sky::aurora {
     };
 
     struct FrameGraphImage {
-        ImageHandle                     image;
-        SurfaceHandle                   surface;
-        uint64_t                        surfaceAcquireSerial = 0;
-        Image::Descriptor               descriptor;
-        ImageBoundaryState              initial = ImageLayout::UNDEFINED;
-        ImageBoundaryState              final   = ImageLayout::TRANSFER_SRC;
+        ImageHandle        image;
+        SurfaceHandle      surface;
+        uint64_t           surfaceAcquireSerial = 0;
+        Image::Descriptor  descriptor;
+        ImageBoundaryState initial = ImageLayout::UNDEFINED;
+        ImageBoundaryState final   = ImageLayout::TRANSFER_SRC;
         // Whole initialization excludes partial declarations; contents do not change the boundary layout.
         bool                            initialized = false;
         bool                            transient   = false;
@@ -293,7 +293,7 @@ namespace sky::aurora {
         RasterAttachmentView              view;
         std::optional<RasterColorResolve> resolve;
         // Explicit shader SV_Target / Metal [[color(slot)]] index; UINT32_MAX uses dense array order.
-        uint32_t                          slot = UINT32_MAX;
+        uint32_t slot = UINT32_MAX;
     };
     struct RasterInputAttachment {
         // Matches shader [[vk::input_attachment_index(slot)]] and Metal [[color(slot)]].
@@ -303,12 +303,12 @@ namespace sky::aurora {
     };
     struct FrameRasterPass {
         // Default color + empty colors declares a depth-only pass; colors and legacy color are mutually exclusive.
-        GraphImageHandle                   color;
-        LoadOp                             load  = LoadOp::CLEAR;
-        StoreOp                            store = StoreOp::STORE;
-        ClearValue                         clear{0.f, 0.f, 0.f, 1.f};
-        std::vector<RasterDraw>            draws;
-        bool                               sideEffect = false;
+        GraphImageHandle                     color;
+        LoadOp                               load  = LoadOp::CLEAR;
+        StoreOp                              store = StoreOp::STORE;
+        ClearValue                           clear{0.f, 0.f, 0.f, 1.f};
+        std::vector<RasterDraw>              draws;
+        bool                                 sideEffect = false;
         std::optional<RasterDepthAttachment> depth;
         RasterAttachmentView                 colorView;
         // Resolve preserves its result even when the multisampled color is discarded.
@@ -317,6 +317,7 @@ namespace sky::aurora {
         std::vector<RasterColorAttachment> colors;
         // Pixel-local attachment reads; aliasing a writable color attachment expresses Fetch+Append (in-place RMW).
         std::vector<RasterInputAttachment> inputAttachments;
+        bool                               fullCoverage = false;
     };
     struct ResolvedRasterColors {
         std::array<RasterColorAttachment, MAX_COLOR_ATTACHMENTS> attachments{};
@@ -523,11 +524,9 @@ namespace sky::aurora {
                                                                                        const Image::Descriptor &) noexcept;
     std::variant<FrameError, RasterImageView>              ResolveRasterImageView(const RasterImageView &, const Image::Descriptor &) noexcept;
     bool                                                   IsRasterResourceSupported(const ShaderResource &) noexcept;
-    std::optional<FrameError>                              ValidatePushConstants(const FramePushConstants &,
-                                                                                 const ShaderReflection &,
-                                                                                 ShaderStageFlags allowedStages) noexcept;
-    std::optional<FrameError>                              ValidateRasterBindings(const RasterDraw &, const ShaderReflection &) noexcept;
-    bool                                                   RasterPipelineLess(const RasterDraw &, const RasterDraw &) noexcept;
-    PipelineState                                          RasterPipelineState(const RasterDraw &, uint32_t colorAttachmentCount = 1);
+    std::optional<FrameError> ValidatePushConstants(const FramePushConstants &, const ShaderReflection &, ShaderStageFlags allowedStages) noexcept;
+    std::optional<FrameError> ValidateRasterBindings(const RasterDraw &, const ShaderReflection &) noexcept;
+    bool                      RasterPipelineLess(const RasterDraw &, const RasterDraw &) noexcept;
+    PipelineState             RasterPipelineState(const RasterDraw &, uint32_t colorAttachmentCount = 1);
 
 } // namespace sky::aurora

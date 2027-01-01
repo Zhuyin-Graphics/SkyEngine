@@ -65,7 +65,11 @@ namespace sky::aurora {
         VK_FORMAT_ASTC_12x12_SRGB_BLOCK,     // ASTC_12x12_SRGB_BLOCK
         VK_FORMAT_ASTC_6x6_UNORM_BLOCK,      // ASTC_6x6_UNORM_BLOCK
         VK_FORMAT_ASTC_6x6_SRGB_BLOCK,       // ASTC_6x6_SRGB_BLOCK
+        VK_FORMAT_B10G11R11_UFLOAT_PACK32,   // R11G11B10_UFLOAT
     };
+
+    static_assert(sizeof(PIXEL_FORMAT_TABLE) / sizeof(PIXEL_FORMAT_TABLE[0]) == static_cast<uint32_t>(PixelFormat::MAX),
+                  "PIXEL_FORMAT_TABLE must cover every PixelFormat entry");
 
     VkFormat FromPixelFormat(PixelFormat format)
     {
@@ -454,8 +458,7 @@ namespace sky::aurora {
         case VK_FORMAT_D32_SFLOAT: return VK_IMAGE_ASPECT_DEPTH_BIT;
         case VK_FORMAT_S8_UINT: return VK_IMAGE_ASPECT_STENCIL_BIT;
         case VK_FORMAT_D24_UNORM_S8_UINT:
-        case VK_FORMAT_D32_SFLOAT_S8_UINT:
-            return depthOnly ? VK_IMAGE_ASPECT_DEPTH_BIT : (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+        case VK_FORMAT_D32_SFLOAT_S8_UINT: return depthOnly ? VK_IMAGE_ASPECT_DEPTH_BIT : (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
         default: return VK_IMAGE_ASPECT_COLOR_BIT;
         }
     }

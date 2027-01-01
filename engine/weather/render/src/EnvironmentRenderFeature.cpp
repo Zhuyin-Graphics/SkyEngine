@@ -90,7 +90,7 @@ namespace sky::weather {
             return aurora::FrameOperationComplete{};
         if (files.mode == aurora::ShaderResourceMode::DEVELOPMENT && !files.sources)
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Environment shader sources are unavailable"};
-        const auto info = context.GetRendererInfo();
+        const auto           info = context.GetRendererInfo();
         constexpr std::array entries{"FSMain", "FSIntegrate", "FSResolve", "FSReactive"};
         static_assert(entries.size() == static_cast<uint32_t>(Program::END));
         auto                              prepared = shaders;
@@ -174,8 +174,7 @@ namespace sky::weather {
                 return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, "Environment requires invertible camera matrices"};
         params.depthPolicy = {stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE ? 1.f : 0.f, 0, 0, 0};
         params.camera      = {camera.v[12], camera.v[13], camera.v[14], stage.view.view.projection.v[15] != 0.f ? 1.f : 0.f};
-        params.display     = {1.f / stage.extent.width, 1.f / stage.extent.height, -1.f,
-                              static_cast<float>(wire.skyEnabled)};
+        params.display     = {1.f / stage.extent.width, 1.f / stage.extent.height, -1.f, static_cast<float>(wire.skyEnabled)};
         params.horizon     = {v.sky.horizon.x, v.sky.horizon.y, v.sky.horizon.z, 0.f};
         params.zenith      = {v.sky.zenith.x, v.sky.zenith.y, v.sky.zenith.z, 0.f};
         params.ground      = {v.sky.ground.x, v.sky.ground.y, v.sky.ground.z, 0.f};
@@ -218,7 +217,7 @@ namespace sky::weather {
                                 bool blend) -> aurora::FrameOperationResult {
             aurora::FrameRasterPass pass;
             pass.color        = color;
-            pass.load         = blend ? aurora::LoadOp::LOAD : aurora::LoadOp::CLEAR;
+            pass.load         = blend ? aurora::LoadOp::LOAD : (physical ? aurora::LoadOp::CLEAR : aurora::LoadOp::DONT_CARE);
             pass.store        = aurora::StoreOp::STORE;
             pass.profileLabel = label;
             params.ground.w   = static_cast<float>(composite);
@@ -278,10 +277,10 @@ namespace sky::weather {
         if (reduced) {
             aurora::FrameRasterPass pass;
             pass.colors       = {aurora::RasterColorAttachment{.image = volumes[static_cast<uint32_t>(Composite::TRANSMITTANCE)],
-                                                               .load  = aurora::LoadOp::CLEAR,
+                                                               .load  = aurora::LoadOp::DONT_CARE,
                                                                .store = aurora::StoreOp::STORE},
                                  aurora::RasterColorAttachment{.image = volumes[static_cast<uint32_t>(Composite::SCATTERING)],
-                                                               .load  = aurora::LoadOp::CLEAR,
+                                                               .load  = aurora::LoadOp::DONT_CARE,
                                                                .store = aurora::StoreOp::STORE}};
             pass.profileLabel = "weather.volume.integrate";
             params.ground.w   = 0.f;
@@ -312,7 +311,7 @@ namespace sky::weather {
             if (auto result = aurora::PassResourceBindings::Apply(context, draw, groups); std::holds_alternative<aurora::FrameError>(result))
                 return result;
             pass.draws.push_back(std::move(draw));
-            if (auto result = context.Raster(std::move(pass)); std::holds_alternative<aurora::FrameError>(result))
+            if (auto result = context.Fullscreen(std::move(pass)); std::holds_alternative<aurora::FrameError>(result))
                 return result;
         }
         for (uint32_t i = 0; i < (physical ? static_cast<uint32_t>(Composite::END) : 1u); ++i) {

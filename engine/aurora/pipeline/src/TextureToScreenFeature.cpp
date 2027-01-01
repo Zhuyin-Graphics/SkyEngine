@@ -75,6 +75,7 @@ namespace sky::aurora {
                     return result;
                 FrameRasterPass pass;
                 pass.color = output->color;
+                pass.load  = LoadOp::DONT_CARE;
                 pass.draws.push_back(std::move(draw));
                 const auto rendered = context.Fullscreen(std::move(pass));
                 if (std::holds_alternative<FrameError>(rendered))
@@ -97,11 +98,11 @@ namespace sky::aurora {
         FrameExtensionPayload MakePayload(Name feature, ViewportId output, Vector4 tint, uint64_t revision)
         {
             FrameExtensionPayload payload;
-            payload.feature = feature;
-            payload.outputs = {output};
-            auto snap       = std::make_shared<TextureToScreenSnapshot>();
-            snap->tint      = tint;
-            snap->revision  = revision;
+            payload.feature  = feature;
+            payload.outputs  = {output};
+            auto snap        = std::make_shared<TextureToScreenSnapshot>();
+            snap->tint       = tint;
+            snap->revision   = revision;
             payload.snapshot = std::move(snap);
             return payload;
         }

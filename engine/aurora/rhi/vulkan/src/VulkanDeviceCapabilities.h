@@ -38,12 +38,12 @@ namespace sky::aurora {
         return true;
     }
 
-    inline bool NegotiateVulkanDescriptorIndexing(PFN_vkGetPhysicalDeviceFeatures2           query,
-                                                  VkPhysicalDevice                           gpu,
-                                                  uint32_t                                   apiVersion,
-                                                  std::span<const VkExtensionProperties>     extensions,
+    inline bool NegotiateVulkanDescriptorIndexing(PFN_vkGetPhysicalDeviceFeatures2            query,
+                                                  VkPhysicalDevice                            gpu,
+                                                  uint32_t                                    apiVersion,
+                                                  std::span<const VkExtensionProperties>      extensions,
                                                   VkPhysicalDeviceDescriptorIndexingFeatures &feature,
-                                                  std::vector<const char *>                 &enabled)
+                                                  std::vector<const char *>                  &enabled)
     {
         feature = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES};
         if (!query || apiVersion < VK_API_VERSION_1_1)
@@ -56,31 +56,28 @@ namespace sky::aurora {
         VkPhysicalDeviceFeatures2 queried{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
         queried.pNext = &feature;
         query(gpu, &queried);
-        const bool supported = feature.shaderSampledImageArrayNonUniformIndexing == VK_TRUE &&
-                               feature.shaderStorageImageArrayNonUniformIndexing == VK_TRUE &&
-                               feature.shaderStorageBufferArrayNonUniformIndexing == VK_TRUE &&
-                               feature.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE &&
-                               feature.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE &&
-                               feature.descriptorBindingStorageBufferUpdateAfterBind == VK_TRUE &&
-                               feature.descriptorBindingUpdateUnusedWhilePending == VK_TRUE &&
-                               feature.descriptorBindingPartiallyBound == VK_TRUE &&
-                               feature.runtimeDescriptorArray == VK_TRUE;
+        const bool supported =
+            feature.shaderSampledImageArrayNonUniformIndexing == VK_TRUE && feature.shaderStorageImageArrayNonUniformIndexing == VK_TRUE &&
+            feature.shaderStorageBufferArrayNonUniformIndexing == VK_TRUE && feature.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE &&
+            feature.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE && feature.descriptorBindingStorageBufferUpdateAfterBind == VK_TRUE &&
+            feature.descriptorBindingUpdateUnusedWhilePending == VK_TRUE && feature.descriptorBindingPartiallyBound == VK_TRUE &&
+            feature.runtimeDescriptorArray == VK_TRUE;
         if (!supported) {
             feature = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES};
             return false;
         }
         // Keep only the required descriptor indexing bits enabled.
         VkPhysicalDeviceDescriptorIndexingFeatures minimal{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES};
-        minimal.shaderSampledImageArrayNonUniformIndexing    = VK_TRUE;
-        minimal.shaderStorageImageArrayNonUniformIndexing    = VK_TRUE;
-        minimal.shaderStorageBufferArrayNonUniformIndexing   = VK_TRUE;
-        minimal.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
-        minimal.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
+        minimal.shaderSampledImageArrayNonUniformIndexing     = VK_TRUE;
+        minimal.shaderStorageImageArrayNonUniformIndexing     = VK_TRUE;
+        minimal.shaderStorageBufferArrayNonUniformIndexing    = VK_TRUE;
+        minimal.descriptorBindingSampledImageUpdateAfterBind  = VK_TRUE;
+        minimal.descriptorBindingStorageImageUpdateAfterBind  = VK_TRUE;
         minimal.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
-        minimal.descriptorBindingUpdateUnusedWhilePending    = VK_TRUE;
-        minimal.descriptorBindingPartiallyBound              = VK_TRUE;
-        minimal.runtimeDescriptorArray                       = VK_TRUE;
-        feature                                              = minimal;
+        minimal.descriptorBindingUpdateUnusedWhilePending     = VK_TRUE;
+        minimal.descriptorBindingPartiallyBound               = VK_TRUE;
+        minimal.runtimeDescriptorArray                        = VK_TRUE;
+        feature                                               = minimal;
         if (!core12) {
             enabled.push_back(VK_KHR_MAINTENANCE_3_EXTENSION_NAME);
             enabled.push_back(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
@@ -96,8 +93,7 @@ namespace sky::aurora {
         VkPhysicalDeviceSynchronization2Features     synchronization{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES};
         VkPhysicalDeviceDynamicRenderingFeatures     rendering{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES};
 #ifdef VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME
-        VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR localRead{
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
+        VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR localRead{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
 #endif
         std::vector<const char *> extensions;
         bool                      synchronization2          = false;
@@ -117,7 +113,8 @@ namespace sky::aurora {
                                              uint32_t                               apiVersion,
                                              std::span<const VkExtensionProperties> extensions,
                                              VulkanDeviceNegotiation               &result,
-                                             const VulkanConfig                    &config = {})
+                                             const VulkanConfig                    &config                  = {},
+                                             bool                                   hasMemorylessAttachment = false)
     {
         if (apiVersion < VK_API_VERSION_1_1 || !query)
             return "AuroraVulkan requires Vulkan 1.2 feature queries";
@@ -176,12 +173,19 @@ namespace sky::aurora {
         result.synchronization2                      = querySync2 && result.synchronization.synchronization2 == VK_TRUE;
         result.synchronization.synchronization2      = result.synchronization2 ? VK_TRUE : VK_FALSE;
         result.dynamicRenderingSupported             = queryRendering && result.rendering.dynamicRendering == VK_TRUE;
-        result.dynamicRendering                      = config.dynamicRendering && result.dynamicRenderingSupported;
-        result.rendering.dynamicRendering            = result.dynamicRendering ? VK_TRUE : VK_FALSE;
 #ifdef VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME
-        result.dynamicRenderingLocalRead =
-            result.dynamicRendering && queryLocalRead && result.localRead.dynamicRenderingLocalRead == VK_TRUE;
+        const bool localReadSupported = result.dynamicRenderingSupported && queryLocalRead && result.localRead.dynamicRenderingLocalRead == VK_TRUE;
+#else
+        const bool localReadSupported = false;
+#endif
+        const bool preferRenderPass       = config.preferRenderPassOnTbdr && hasMemorylessAttachment && !localReadSupported;
+        result.dynamicRendering           = config.dynamicRendering && result.dynamicRenderingSupported && !preferRenderPass;
+        result.rendering.dynamicRendering = result.dynamicRendering ? VK_TRUE : VK_FALSE;
+#ifdef VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME
+        result.dynamicRenderingLocalRead           = result.dynamicRendering && localReadSupported;
         result.localRead.dynamicRenderingLocalRead = result.dynamicRenderingLocalRead ? VK_TRUE : VK_FALSE;
+#else
+        result.dynamicRenderingLocalRead = false;
 #endif
         result.depthStencilResolve = config.allowDepthStencilResolve && hwDepthResolve;
 
@@ -284,11 +288,11 @@ namespace sky::aurora {
         }
 #ifdef VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME
         if (dynamicRendering && dynamicRenderingLocalRead) {
-#ifdef VK_API_VERSION_1_4
+    #ifdef VK_API_VERSION_1_4
             const bool core14 = apiVersion >= VK_API_VERSION_1_4;
-#else
+    #else
             const bool core14 = false;
-#endif
+    #endif
             fn.vkCmdSetRenderingAttachmentLocations = reinterpret_cast<PFN_vkCmdSetRenderingAttachmentLocationsKHR>(
                 query(device, core14 ? "vkCmdSetRenderingAttachmentLocations" : "vkCmdSetRenderingAttachmentLocationsKHR"));
             fn.vkCmdSetRenderingInputAttachmentIndices = reinterpret_cast<PFN_vkCmdSetRenderingInputAttachmentIndicesKHR>(

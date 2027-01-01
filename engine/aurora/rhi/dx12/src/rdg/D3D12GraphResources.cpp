@@ -21,8 +21,8 @@ namespace sky::aurora::d3d12_rdg {
         };
 
         struct ResolvedDescWrite {
-            ResolvedDescKind      kind     = ResolvedDescKind::END;
-            D3D12Image           *image    = nullptr;
+            ResolvedDescKind      kind  = ResolvedDescKind::END;
+            D3D12Image           *image = nullptr;
             RasterImageView       imageView{};
             D3D12Buffer          *buffer   = nullptr;
             uint64_t              offset   = 0;
@@ -30,17 +30,14 @@ namespace sky::aurora::d3d12_rdg {
             const ShaderResource *resource = nullptr;
         };
 
-        void WriteD3D12DescriptorTable(D3D12Device                       &device,
-                                       std::span<const ResolvedDescWrite> writes,
-                                       D3D12_CPU_DESCRIPTOR_HANDLE        dst) noexcept
+        void WriteD3D12DescriptorTable(D3D12Device &device, std::span<const ResolvedDescWrite> writes, D3D12_CPU_DESCRIPTOR_HANDLE dst) noexcept
         {
             auto      *native = device.GetNativeHandle();
             const UINT inc    = native->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             for (const auto &w : writes) {
                 if (w.kind == ResolvedDescKind::SRV_IMAGE) {
                     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-                    srv.Format =
-                        w.image->GetPixelFormat() == PixelFormat::D32 ? DXGI_FORMAT_R32_FLOAT : FromPixelFormat(w.image->GetPixelFormat());
+                    srv.Format = w.image->GetPixelFormat() == PixelFormat::D32 ? DXGI_FORMAT_R32_FLOAT : FromPixelFormat(w.image->GetPixelFormat());
                     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                     if (w.imageView.type == ImageViewType::VIEW_2D_ARRAY) {
                         srv.ViewDimension                  = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
@@ -68,8 +65,8 @@ namespace sky::aurora::d3d12_rdg {
                     }
                     native->CreateUnorderedAccessView(w.image->GetNativeHandle(), nullptr, &uav, dst);
                 } else if (w.kind == ResolvedDescKind::CBV_BUFFER) {
-                    const D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{
-                        w.buffer->GetNativeHandle()->GetGPUVirtualAddress() + w.offset, static_cast<UINT>(w.range)};
+                    const D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{w.buffer->GetNativeHandle()->GetGPUVirtualAddress() + w.offset,
+                                                              static_cast<UINT>(w.range)};
                     native->CreateConstantBufferView(&cbv, dst);
                 } else if (w.kind == ResolvedDescKind::STORAGE_BUFFER) {
                     (void)w.buffer->CreateStorageView(dst, *w.resource, w.offset, w.range);
@@ -114,7 +111,7 @@ namespace sky::aurora::d3d12_rdg {
             if (!groups[set].group)
                 continue;
             const auto [cached, materialize] = cache.try_emplace(groups[set].group.get());
-            auto      &snapshot              = cached->second;
+            auto &snapshot                   = cached->second;
 
             SmallVector<ResolvedDescWrite, 16> descWrites;
             BindingGroupCacheKey               bgKey{};
@@ -144,9 +141,9 @@ namespace sky::aurora::d3d12_rdg {
                     const auto *binding = imagesLookup.Find(set, resource.binding);
                     if (!binding)
                         return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Missing compute image binding"};
-                    auto      *image    = images[binding->image.index];
-                    const bool storage  = resource.type == ShaderResourceType::STORAGE_IMAGE;
-                    const auto viewRes  = ResolveFrameImageView(*binding, image->GetDescriptor(), storage);
+                    auto      *image   = images[binding->image.index];
+                    const bool storage = resource.type == ShaderResourceType::STORAGE_IMAGE;
+                    const auto viewRes = ResolveFrameImageView(*binding, image->GetDescriptor(), storage);
                     if (const auto *error = std::get_if<FrameError>(&viewRes))
                         return *error;
                     const auto &view = std::get<RasterImageView>(viewRes);
@@ -188,8 +185,8 @@ namespace sky::aurora::d3d12_rdg {
                     const auto offset = std::get<RasterBufferRange>(rangeRes).offset;
                     const auto padded = (binding->range.size + 255u) & ~uint64_t{255u};
                     if (!buffer->GetDescriptor().usage.TestBit(BufferUsageFlagBit::UNIFORM) ||
-                        buffer->GetDescriptor().memory == MemoryType::GPU_TO_CPU || binding->range.offset % 256u ||
-                        binding->dynamicOffset % 256u || binding->range.size > 65536u || padded > buffer->GetSize() - offset)
+                        buffer->GetDescriptor().memory == MemoryType::GPU_TO_CPU || binding->range.offset % 256u || binding->dynamicOffset % 256u ||
+                        binding->range.size > 65536u || padded > buffer->GetSize() - offset)
                         return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid compute UBO usage/alignment/range/heap"};
                     const auto address = buffer->GetNativeHandle()->GetGPUVirtualAddress() + offset;
                     if (resource.type == ShaderResourceType::UNIFORM_BUFFER_DYNAMIC) {
@@ -279,8 +276,7 @@ namespace sky::aurora::d3d12_rdg {
                                 entry.offset         = range.offset;
                                 entry.range          = range.size;
                                 entry.extraFlags     = (1u << 31u) | (static_cast<uint32_t>(resource.access) << 28u) |
-                                                       (static_cast<uint32_t>(resource.bufferKind) << 24u) |
-                                                       (resource.elementStride & 0x00FFFFFFu);
+                                                   (static_cast<uint32_t>(resource.bufferKind) << 24u) | (resource.elementStride & 0x00FFFFFFu);
                                 bgKey.resources.push_back(entry);
                             }
                         }
@@ -368,7 +364,7 @@ namespace sky::aurora::d3d12_rdg {
             const auto &desc = data.images[index].descriptor;
             if (desc.format == PixelFormat::R8_UNORM || desc.format == PixelFormat::R16_SFLOAT || desc.format == PixelFormat::RG16_SFLOAT ||
                 desc.format == PixelFormat::RG32_SFLOAT || desc.format == PixelFormat::RGBA16_SFLOAT || desc.format == PixelFormat::RGBA32_SFLOAT ||
-                desc.format == PixelFormat::R32_SFLOAT) {
+                desc.format == PixelFormat::R32_SFLOAT || desc.format == PixelFormat::R11G11B10_UFLOAT) {
                 const auto features = device.GetFormatFeatureFlags(desc.format);
                 if ((desc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET) && !features.TestBit(PixelFormatFeatureFlagBit::COLOR)) ||
                     (desc.usage.TestBit(ImageUsageFlagBit::SAMPLED) && !features.TestBit(PixelFormatFeatureFlagBit::SAMPLE)))
@@ -402,14 +398,14 @@ namespace sky::aurora::d3d12_rdg {
         dx12Policy.allowTailResolveMerge           = false;
         dx12Policy.supportsMemoryless              = false;
         dx12Policy.elideDeadTransientStores        = false;
-        auto planned = PlanRenderPasses(data, analysis, dx12Policy);
+        auto planned                               = PlanRenderPasses(data, analysis, dx12Policy);
         if (auto *error = std::get_if<FrameError>(&planned))
             return std::move(*error);
         const auto                &rpPlan = std::get<RenderPassPlan>(planned);
         FrameTransientAcquireHints hints{rpPlan.scheduledBufferLifetimes, rpPlan.scheduledImageLifetimes, rpPlan.memorylessImages,
                                          rpPlan.transientInputAttachmentImages};
-        const auto poolBefore = device.GetTransientPool().GetStats();
-        auto       allocated  = device.GetTransientPool().Acquire(data, analysis, &hints, &resolvedHandles);
+        const auto                 poolBefore = device.GetTransientPool().GetStats();
+        auto                       allocated  = device.GetTransientPool().Acquire(data, analysis, &hints, &resolvedHandles);
         if (auto *error = std::get_if<FrameError>(&allocated))
             return std::move(*error);
         const auto poolAfter = device.GetTransientPool().GetStats();
@@ -501,7 +497,7 @@ namespace sky::aurora::d3d12_rdg {
             if (b.memory != MemoryType::GPU_ONLY || b.usage.TestBit(ImageUsageFlagBit::TRANSIENT))
                 return FrameError{FrameErrorCode::UNSUPPORTED};
             auto validUsage = [&](ImageLayout state) {
-                return state == ImageLayout::SHADER_READ_ONLY  ? b.usage.TestBit(ImageUsageFlagBit::SAMPLED)
+                return state == ImageLayout::SHADER_READ_ONLY   ? b.usage.TestBit(ImageUsageFlagBit::SAMPLED)
                        : state == ImageLayout::COLOR_ATTACHMENT ? b.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET)
                        : (state == ImageLayout::DEPTH_STENCIL_ATTACHMENT || state == ImageLayout::DEPTH_STENCIL_READ_ONLY)
                            ? b.usage.TestBit(ImageUsageFlagBit::DEPTH_STENCIL)
@@ -591,10 +587,10 @@ namespace sky::aurora::d3d12_rdg {
         if (hasPreds) {
             for (const auto &pred : scratch.aliasBufferPreds[physical]) {
                 D3D12_RESOURCE_BARRIER barrier{};
-                barrier.Type                     = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
-                barrier.Aliasing.pResourceBefore = pred.isImage ? scratch.images[pred.physical]->GetNativeHandle()
-                                                                : scratch.buffers[pred.physical]->GetNativeHandle();
-                barrier.Aliasing.pResourceAfter  = after;
+                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+                barrier.Aliasing.pResourceBefore =
+                    pred.isImage ? scratch.images[pred.physical]->GetNativeHandle() : scratch.buffers[pred.physical]->GetNativeHandle();
+                barrier.Aliasing.pResourceAfter = after;
                 out.push_back(barrier);
             }
         } else {
@@ -619,10 +615,10 @@ namespace sky::aurora::d3d12_rdg {
         if (hasPreds) {
             for (const auto &pred : scratch.aliasImagePreds[physical]) {
                 D3D12_RESOURCE_BARRIER barrier{};
-                barrier.Type                     = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
-                barrier.Aliasing.pResourceBefore = pred.isImage ? scratch.images[pred.physical]->GetNativeHandle()
-                                                                : scratch.buffers[pred.physical]->GetNativeHandle();
-                barrier.Aliasing.pResourceAfter  = after;
+                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+                barrier.Aliasing.pResourceBefore =
+                    pred.isImage ? scratch.images[pred.physical]->GetNativeHandle() : scratch.buffers[pred.physical]->GetNativeHandle();
+                barrier.Aliasing.pResourceAfter = after;
                 out.push_back(barrier);
             }
         } else {
@@ -687,16 +683,13 @@ namespace sky::aurora::d3d12_rdg {
         for (uint32_t layer = range.baseLayer; layer < range.baseLayer + range.layers; ++layer)
             for (uint32_t mip = range.baseLevel; mip < range.baseLevel + range.levels; ++mip) {
                 const auto subresource = layer * mips + mip;
-                Access(i, subresource, scratch.images[i]->GetNativeHandle(), scratch.imageStates[physical], scratch.imageOwners[physical], target, out,
-                       subresource, aliasingOut);
+                Access(i, subresource, scratch.images[i]->GetNativeHandle(), scratch.imageStates[physical], scratch.imageOwners[physical], target,
+                       out, subresource, aliasingOut);
             }
     }
 
-    void D3D12CompileState::ImageWriteBarrier(uint32_t              i,
-                                              D3D12_RESOURCE_STATES target,
-                                              D3D12EncodeTask      &task,
-                                              const ImageSubRange  &range,
-                                              bool                  needsInitialization)
+    void D3D12CompileState::ImageWriteBarrier(
+        uint32_t i, D3D12_RESOURCE_STATES target, D3D12EncodeTask &task, const ImageSubRange &range, bool needsInitialization)
     {
         const auto physical        = plan->resources.imageBacking[i];
         const auto mips            = data.images[i].descriptor.mipLevels;
@@ -823,9 +816,9 @@ namespace sky::aurora::d3d12_rdg {
 
     std::optional<FrameError> D3D12CompileState::CompileRasterBindings(const RasterDraw &draw, D3D12Shader *shader, D3D12GraphDraw &native)
     {
-        auto bindings = ResolveD3D12Bindings(device, context, slot, data, plan->resources, resolvedHandles, shader, draw.groups, scratch.buffers,
-                                             scratch.images, *encoder, bindingGroups, scratch.samplerDescs, plan->bindingGroupCacheHits,
-                                             plan->bindingGroupCacheMisses);
+        auto bindings =
+            ResolveD3D12Bindings(device, context, slot, data, plan->resources, resolvedHandles, shader, draw.groups, scratch.buffers, scratch.images,
+                                 *encoder, bindingGroups, scratch.samplerDescs, plan->bindingGroupCacheHits, plan->bindingGroupCacheMisses);
         if (const auto *error = std::get_if<FrameError>(&bindings))
             return *error;
         auto resolved = std::get<D3D12ResolvedBindings>(std::move(bindings));

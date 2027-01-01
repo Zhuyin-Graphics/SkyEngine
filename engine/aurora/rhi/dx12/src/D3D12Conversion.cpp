@@ -65,7 +65,11 @@ namespace sky::aurora {
         DXGI_FORMAT_UNKNOWN,              // ASTC_12x12_SRGB_BLOCK
         DXGI_FORMAT_UNKNOWN,              // ASTC_6x6_UNORM_BLOCK (unsupported)
         DXGI_FORMAT_UNKNOWN,              // ASTC_6x6_SRGB_BLOCK
+        DXGI_FORMAT_R11G11B10_FLOAT,      // R11G11B10_UFLOAT
     };
+
+    static_assert(sizeof(PIXEL_FORMAT_TABLE) / sizeof(PIXEL_FORMAT_TABLE[0]) == static_cast<uint32_t>(PixelFormat::MAX),
+                  "PIXEL_FORMAT_TABLE must cover every PixelFormat entry");
 
     DXGI_FORMAT FromPixelFormat(PixelFormat format)
     {
