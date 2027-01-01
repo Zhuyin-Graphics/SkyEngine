@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <framework/asset/AssetDataBase.h>
 #include <framework/platform/PlatformBase.h>
+#include <framework/project/ProjectLock.h>
 #include <framework/world/SimpleRotateComponent.h>
 #include <framework/world/TransformComponent.h>
 #include <fstream>
@@ -545,9 +546,11 @@ namespace {
             EXPECT_FALSE(SandboxProjectTestAccess::Locked(*module));
             EXPECT_NE(view.GetStatus().find("Failed to scan assets at "), std::string::npos);
             EXPECT_NE(view.GetStatus().find((root / "assets").string()), std::string::npos);
-            std::error_code error;
-            EXPECT_FALSE(fs::exists(root / "cache" / "editor.lock", error));
-            EXPECT_FALSE(error);
+            EXPECT_FALSE(sky::ProjectLock::IsLockedByAnotherProcess(root));
+            {
+                sky::ProjectLock probeLock;
+                EXPECT_TRUE(probeLock.Acquire(root));
+            }
             EXPECT_TRUE(sky::AssetDataBase::Get()->GetSources().empty());
             EXPECT_TRUE(sky::AssetDataBase::Get()->GetMounts().empty());
             EXPECT_TRUE(sky::ProjectRegistry::Get()->Recent().empty());
