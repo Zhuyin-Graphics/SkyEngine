@@ -125,6 +125,11 @@ namespace {
             } while (result.status == ViewportPickStatus::PENDING && milliseconds < 10000);
             return result;
         }
+        ViewportPickResult QueryWarm()
+        {
+            double milliseconds = 0;
+            return MeasureWarmQuery(milliseconds);
+        }
     };
 } // namespace
 
@@ -457,7 +462,7 @@ TEST_F(CpuViewportPickerTest, VersionedSparseUpdatesAndLostDeltaResynchronize)
     picker.Prepare(scene, request.context);
     EXPECT_EQ(picker.Statistics().inverseUpdates, baseline.inverseUpdates);
     EXPECT_EQ(picker.Statistics().indexUpdates, baseline.indexUpdates);
-    EXPECT_EQ(picker.Query(request).status, ViewportPickStatus::HIT);
+    EXPECT_EQ(QueryWarm().status, ViewportPickStatus::HIT);
     EXPECT_LT(picker.Statistics().candidateTests - baseline.candidateTests, 500u);
     scene              = std::make_shared<SceneGeometrySnapshot>(*scene);
     scene->version     = 2;
@@ -846,7 +851,7 @@ TEST_F(CpuViewportPickerTest, RandomTransformedTrianglesMatchWorldSpaceOracle)
                 expected = instance.actor;
             }
         }
-        const auto result = picker.Query(request);
+        const auto result = QueryWarm();
         EXPECT_EQ(result.status, expected ? ViewportPickStatus::HIT : ViewportPickStatus::MISS);
         EXPECT_EQ(result.actor, expected);
     }
