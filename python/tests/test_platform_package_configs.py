@@ -180,6 +180,10 @@ class PlatformPackageConfigTest(unittest.TestCase):
             root = Path(temp)
             engine, project, destination = root / "engine", root / "project", root / "package"
             (engine / "plugins/jolt").mkdir(parents=True)
+            (engine / "plugins/jolt/plugin.json").write_text(
+                json.dumps({"licenses": [{"source": "LICENSE.txt", "target": "Jolt.txt"}]}),
+                encoding="utf-8",
+            )
             (engine / "plugins/jolt/LICENSE.txt").write_text("Jolt MIT notice", encoding="utf-8")
             (engine / "configs").mkdir(parents=True)
             (engine / "configs/modules_game.json").write_text('{"modules": []}', encoding="utf-8")

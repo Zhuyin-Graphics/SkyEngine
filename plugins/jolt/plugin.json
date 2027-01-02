@@ -12,5 +12,11 @@
             "name": "JoltPhysicsRenderModule",
             "dependencies": ["Launcher", "SandboxEditor"]
         }
+    ],
+    "licenses": [
+        {
+            "source": "LICENSE.txt",
+            "target": "Jolt.txt"
+        }
     ]
 }

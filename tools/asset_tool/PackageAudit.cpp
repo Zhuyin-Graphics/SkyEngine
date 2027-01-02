@@ -5,13 +5,14 @@
 #include "PackageAudit.h"
 
 #include "ToolCommon.h"
-#include <aurora/shader/ShaderDistribution.h>
 #include <core/file/FileSystem.h>
 #include <core/logger/Logger.h>
 #include <core/util/String.h>
 #include <framework/application/ModuleManifest.h>
+#include <framework/application/ShippingHygieneGenerated.h>
 #include <framework/asset/AssetCatalog.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/asset/AssetToolExtensions.h>
 #include <framework/platform/BundleFileSystem.h>
 
 #include <rapidjson/document.h>
@@ -28,23 +29,6 @@ static const char *TAG = "PackageAudit";
 namespace sky {
 
     namespace {
-
-        bool IsForbiddenBinaryStem(std::string_view stem)
-        {
-            const std::string_view stripped = stem.starts_with("lib") ? stem.substr(3) : stem;
-            if (stripped.starts_with("slang") || stripped.starts_with("dxcompiler") || stripped.starts_with("dxil") ||
-                stripped.starts_with("shadercooktool") || stripped.starts_with("shaderheadertool") || stripped.starts_with("assettool") ||
-                stripped.starts_with("sandbox") || stripped.starts_with("mcp") || stripped.starts_with("skymcpbridge") ||
-                stripped.starts_with("skyusd")) {
-                return true;
-            }
-            if (stripped.find("aurora.shadercompiler") != std::string_view::npos || stripped.find("aurora.cook") != std::string_view::npos ||
-                stripped.find(".builder.") != std::string_view::npos || stripped.ends_with(".builder") ||
-                stripped.find(".editor.") != std::string_view::npos || stripped.ends_with(".editor")) {
-                return true;
-            }
-            return false;
-        }
 
         bool StripBinaryExtension(std::string_view lowerName, std::string_view &outStem)
         {
@@ -79,20 +63,6 @@ namespace sky {
             }
             outStem = lowerName.substr(0, soPos);
             return true;
-        }
-
-        bool IsForbiddenExtensionlessTool(std::string_view lowerName)
-        {
-            return lowerName == "assettool" || lowerName == "shadercooktool" || lowerName == "shaderheadertool" ||
-                   lowerName == "skymcpbridge" || lowerName == "sandboxeditor" || lowerName == "slangc" || lowerName == "dxc";
-        }
-
-        bool IsForbiddenScopedConfigOrManifest(std::string_view lowerRel)
-        {
-            return asset_tool::IsShippingDevOnlyConfig(lowerRel) || lowerRel == "products/bundles.json" ||
-                   lowerRel == "products/asset-roots.json" || lowerRel == "products/asset-closure.json" ||
-                   lowerRel == "products/shaders/requirements.json" || lowerRel == "bundles.json" ||
-                   lowerRel == "resource.meta" || lowerRel == "shader.meta";
         }
 
         bool IsForbiddenShippingRelativePath(std::string_view relPosix, bool isDirectory, std::string &outReason)
@@ -132,7 +102,7 @@ namespace sky {
                 }
                 if (seg.size() > 10u && seg.ends_with(".framework")) {
                     const std::string_view stem = seg.substr(0, seg.size() - 10u);
-                    if (IsForbiddenBinaryStem(stem)) {
+                    if (shipping::IsForbiddenBinaryStem(stem)) {
                         outReason = "forbidden shipping framework: " + normalized;
                         return true;
                     }
@@ -145,18 +115,18 @@ namespace sky {
             if (isDirectory) {
                 return false;
             }
-            if (IsForbiddenScopedConfigOrManifest(lower)) {
+            if (shipping::IsForbiddenScopedConfigOrManifest(lower)) {
                 outReason = "forbidden shipping config/manifest: " + normalized;
                 return true;
             }
             const std::string_view fileName = parts.back();
             std::string_view       stem;
             if (StripBinaryExtension(fileName, stem)) {
-                if (IsForbiddenBinaryStem(stem)) {
+                if (shipping::IsForbiddenBinaryStem(stem)) {
                     outReason = "forbidden shipping binary/library: " + normalized;
                     return true;
                 }
-            } else if (fileName.find('.') == std::string_view::npos && IsForbiddenExtensionlessTool(fileName)) {
+            } else if (fileName.find('.') == std::string_view::npos && shipping::IsForbiddenExtensionlessTool(fileName)) {
                 outReason = "forbidden shipping tool executable: " + normalized;
                 return true;
             }
@@ -166,8 +136,8 @@ namespace sky {
         bool ScanShippingContamination(const std::filesystem::path &rootDir, std::string &outViolation)
         {
             std::error_code ec;
-            for (std::filesystem::recursive_directory_iterator it(rootDir, ec), end; !ec && it != end; it.increment(ec)) {
-                const auto      rel = it->path().lexically_relative(rootDir).generic_string();
+            for (std::filesystem::recursive_directory_iterator it(ToNativeFsPath(rootDir), ec), end; !ec && it != end; it.increment(ec)) {
+                const auto      rel = it->path().lexically_relative(ToNativeFsPath(rootDir)).generic_string();
                 std::error_code typeEc;
                 const bool      isDir = it->is_directory(typeEc) && !typeEc;
                 if (IsForbiddenShippingRelativePath(rel, isDir, outViolation)) {
@@ -181,7 +151,11 @@ namespace sky {
             return true;
         }
 
-        bool VerifyShaderProducts(const FileSystemPtr &bundleFs, bool requireShaders, bool hasShaderEntries, std::string &error)
+        bool VerifyShaderProducts(const FileSystemPtr &bundleFs,
+                                  bool                 requireShaders,
+                                  bool                 hasShaderEntries,
+                                  bool                 shipping,
+                                  std::string         &error)
         {
             const bool hasDist = bundleFs->FileExist(FilePath("products/shaders/distribution.json"));
             if (!hasDist) {
@@ -196,8 +170,18 @@ namespace sky {
                 error = "failed to open products/shaders sub-filesystem";
                 return false;
             }
-            aurora::ShaderDistributionManifest manifest;
-            return aurora::ValidateShaderDistribution(*shaderFs, manifest, error, true);
+            auto *contributors = PackageContributorRegistry::Get();
+            if (!contributors->HasSubsystemHandler("products/shaders")) {
+                error = "no package contributor registered for subsystem 'products/shaders' (ensure Aurora.Metadata is loaded)";
+                return false;
+            }
+            const PackageSubsystemContext subsystemCtx{"products/shaders", shaderFs, "", true, shipping};
+            const auto                    status = contributors->ValidateSubsystem(subsystemCtx);
+            if (!status) {
+                error = status.message;
+                return false;
+            }
+            return true;
         }
 
     } // namespace
@@ -211,7 +195,7 @@ namespace sky {
             return asset_tool::Invalid("--require-shaders and --allow-no-shaders are mutually exclusive");
         }
         std::error_code ec;
-        if (!std::filesystem::is_directory(options.packageDir, ec)) {
+        if (!std::filesystem::is_directory(ToNativeFsPath(options.packageDir), ec)) {
             return asset_tool::Invalid("package directory does not exist: " + options.packageDir.string());
         }
 
@@ -236,7 +220,7 @@ namespace sky {
         }
 
         ec.clear();
-        bool hasShaderEntries = std::filesystem::exists(options.packageDir / "products" / "shaders", ec);
+        bool hasShaderEntries = std::filesystem::exists(ToNativeFsPath(options.packageDir / "products" / "shaders"), ec);
         for (const auto &rel : bundleFiles) {
             const std::string lowerRel = ToLowerAscii(rel);
             if (lowerRel == "products/shaders" || lowerRel.starts_with("products/shaders/")) {
@@ -269,7 +253,7 @@ namespace sky {
                 }
                 if (options.shipping) {
                     for (const auto &mod : std::get<std::vector<ModuleInfo>>(parsed)) {
-                        if (asset_tool::IsForbiddenShippingModule(mod.name)) {
+                        if (shipping::IsForbiddenShippingModule(mod.name)) {
                             return asset_tool::Invalid("forbidden shipping module declared in configs/modules_game.json: " + mod.name);
                         }
                     }
@@ -304,6 +288,9 @@ namespace sky {
         }
 
         if (!defaultScene.empty()) {
+            if (!PackageContributorRegistry::Get()->HasSourceExtensionHandler(".world")) {
+                return asset_tool::Invalid("no package contributor registered for .world sources (ensure Content.Metadata is loaded)");
+            }
             std::string normScene;
             if (!NormalizeLogicalPath(defaultScene, normScene)) {
                 return asset_tool::Invalid("non-canonical defaultScene in configs/modules_game.json: " + defaultScene);
@@ -332,7 +319,7 @@ namespace sky {
 
         const bool  requireShaders = options.requireShaders || (options.shipping && !options.allowNoShaders);
         std::string shaderErr;
-        if (!VerifyShaderProducts(bundleFs, requireShaders, hasShaderEntries, shaderErr)) {
+        if (!VerifyShaderProducts(bundleFs, requireShaders, hasShaderEntries, options.shipping, shaderErr)) {
             return asset_tool::Invalid(shaderErr);
         }
 

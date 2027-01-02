@@ -1,5 +1,6 @@
 #include <aurora/shader/ShaderCacheService.h>
 
+#include <aurora/shader/ShaderDistribution.h>
 #include <aurora/shader/ShaderFileSystem.h>
 
 #include <filesystem>
@@ -448,6 +449,56 @@ namespace sky::aurora {
             mProductMap.erase(victim.hash);
             mProductLru.pop_back();
         }
+    }
+
+    std::variant<std::string, ShaderResources>
+    LoadShaderResources(IFileSystem &bundle, API backend, ShaderResourceMode mode, std::shared_ptr<ShaderLocalCache> localCache)
+    {
+        if (mode >= ShaderResourceMode::END) {
+            return std::string("Invalid shader resource mode");
+        }
+        ShaderResources result{.mode = mode, .sources = std::make_shared<ShaderFileSystem>()};
+        uint32_t        target = static_cast<uint32_t>(ShaderTarget::END);
+        switch (backend) {
+        case API::VULKAN: target = static_cast<uint32_t>(ShaderTarget::SPIRV); break;
+        case API::METAL: target = static_cast<uint32_t>(ShaderTarget::MSL); break;
+        case API::DX12: target = static_cast<uint32_t>(ShaderTarget::DXIL); break;
+        default: break;
+        }
+        if (mode == ShaderResourceMode::DEVELOPMENT) {
+            auto        root = bundle.CreateSubSystem("assets/shaders", false);
+            std::string error;
+            if (!root || !result.sources->LoadBundles(*root, "", &error)) {
+                return "Shader source registration failed: " + error;
+            }
+            // Optional read-only pre-cooked seed when present and compatible for this backend.
+            if (target < static_cast<uint32_t>(ShaderTarget::END)) {
+                auto                    products = bundle.CreateSubSystem("products/shaders", false);
+                ShaderTargetEnvironment environment;
+                std::string             seedError;
+                if (products && LoadShaderProductEnvironment(*products, static_cast<ShaderTarget>(target), environment, seedError) &&
+                    environment == DefaultShaderEnvironment(static_cast<ShaderTarget>(target)) &&
+                    ValidateShaderTargetIndex(*products, ShaderTargetDirName(target), environment, false, seedError)) {
+                    result.products = std::move(products);
+                }
+            }
+            result.localCache = localCache ? std::move(localCache) : ShaderCacheService::Get().GetDefaultLocalCache();
+            return result;
+        }
+        if (target >= static_cast<uint32_t>(ShaderTarget::END)) {
+            return std::string("Shader products require a resolved backend");
+        }
+        auto                    products = bundle.CreateSubSystem("products/shaders", false);
+        ShaderTargetEnvironment environment;
+        std::string             error;
+        if (!products || !LoadShaderProductEnvironment(*products, static_cast<ShaderTarget>(target), environment, error)) {
+            return error.empty() ? std::string("Shader product distribution is missing") : error;
+        }
+        if (!ValidateShaderTargetIndex(*products, ShaderTargetDirName(target), environment, false, error)) {
+            return error;
+        }
+        result.products = std::move(products);
+        return result;
     }
 
 } // namespace sky::aurora

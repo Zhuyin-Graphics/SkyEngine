@@ -31,6 +31,7 @@ class AndroidRuntimeManifestTest(unittest.TestCase):
                 "project(RuntimeManifest NONE)\n"
                 "set(ANDROID TRUE)\n"
                 "set(CMAKE_ANDROID_ARCH_ABI arm64-v8a)\n"
+                f'include("{ROOT.as_posix()}/cmake/shipping_hygiene_generated.cmake")\n'
                 "add_library(3rdParty::slang SHARED IMPORTED GLOBAL)\n"
                 f"set_target_properties(3rdParty::slang PROPERTIES IMPORTED_LOCATION \"{runtime_root}/libslang-compiler.so\")\n"
                 "add_library(RuntimeCompiler SHARED IMPORTED GLOBAL)\n"

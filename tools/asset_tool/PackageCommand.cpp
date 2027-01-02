@@ -4,19 +4,18 @@
 
 #include "PackageCommand.h"
 
-#include "ProjectQuery.h"
 #include "ToolCommon.h"
-#include <aurora/shader/ShaderDistribution.h>
-#include <content/scene/SceneLayer.h>
-#include <content/scene/SceneWorldCompiler.h>
 #include <core/file/FileIO.h>
 #include <core/file/FileSystem.h>
 #include <core/file/PackageWriter.h>
 #include <core/logger/Logger.h>
+#include <core/util/String.h>
 #include <framework/asset/AssetCatalog.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/asset/AssetToolExtensions.h>
 #include <framework/project/ExportPreset.h>
 #include <framework/project/ProjectDescriptor.h>
+#include <framework/project/ProjectResourceDiscovery.h>
 
 #include <rapidjson/document.h>
 #include <rapidjson/prettywriter.h>
@@ -50,13 +49,229 @@ namespace sky {
             std::filesystem::path cookedDir;
         };
 
-        bool IsWorldAuxFile(const FileSystemPtr &assetsFs, const std::string &canonicalRelPath)
+        std::filesystem::path StripWindowsExtendedPrefix(const std::filesystem::path &path)
         {
-            if (scene::IsAuxiliarySceneLayerPath(canonicalRelPath)) {
-                return true;
+#if defined(_WIN32)
+            const auto &native = path.native();
+            if (native.rfind(L"\\\\?\\UNC\\", 0) == 0) {
+                return std::filesystem::path(L"\\\\" + native.substr(8));
             }
-            const auto kind = scene::PeekWorldFileKind(assetsFs, FilePath(canonicalRelPath));
-            return kind == scene::WorldFileKind::LAYERED_SUBLAYER || kind == scene::WorldFileKind::LAYERED_PREFAB;
+            if (native.rfind(L"\\\\?\\", 0) == 0) {
+                return std::filesystem::path(native.substr(4));
+            }
+#endif
+            return path;
+        }
+
+        bool IsLexicallyStrictlyInsidePath(const std::filesystem::path &candidate, const std::filesystem::path &container)
+        {
+            const auto rel = StripWindowsExtendedPrefix(candidate).lexically_relative(StripWindowsExtendedPrefix(container));
+            if (rel.empty() || rel.is_absolute()) {
+                return false;
+            }
+            const std::string relStr = rel.generic_string();
+            return relStr != "." && relStr != ".." && !relStr.starts_with("../");
+        }
+
+        bool HasSymlinkAlongRelativePath(const std::filesystem::path &root, std::string_view logicalRel, std::string &error)
+        {
+            std::filesystem::path cur   = StripWindowsExtendedPrefix(root);
+            size_t                start = 0;
+            while (start < logicalRel.size()) {
+                const size_t           end     = logicalRel.find('/', start);
+                const std::string_view segment = (end == std::string_view::npos) ? logicalRel.substr(start) : logicalRel.substr(start, end - start);
+                cur /= std::filesystem::path(segment);
+                std::error_code ec;
+                const auto      st = std::filesystem::symlink_status(ToNativeFsPath(cur), ec);
+                if (ec) {
+                    if (ec == std::errc::no_such_file_or_directory) {
+                        return false;
+                    }
+                    error = "failed to inspect plugin license path '" + cur.string() + "': " + ec.message();
+                    return true;
+                }
+                if (st.type() == std::filesystem::file_type::not_found) {
+                    return false;
+                }
+                if (std::filesystem::is_symlink(st)) {
+                    error = "plugin license source must not be or traverse a symlink: " + cur.string();
+                    return true;
+                }
+                if (end == std::string_view::npos) {
+                    break;
+                }
+                start = end + 1u;
+            }
+            return false;
+        }
+
+        bool CollectPluginLicenseEntries(const std::filesystem::path              &engineDir,
+                                         const std::filesystem::path              &projectDir,
+                                         const ProjectDescriptor                  *descriptor,
+                                         std::map<std::string, PackageWriteEntry> &outEntries,
+                                         std::string                              &error)
+        {
+            std::unordered_set<std::string> disabledPlugins;
+            if (descriptor != nullptr) {
+                for (const auto &disabled : descriptor->DisabledPlugins()) {
+                    disabledPlugins.insert(disabled);
+                }
+            }
+
+            std::vector<std::filesystem::path> pluginRoots;
+            const auto                         addPluginRoot = [&](const std::filesystem::path &base) {
+                if (base.empty()) {
+                    return;
+                }
+                const auto      root = base / "plugins";
+                std::error_code ec;
+                if (!std::filesystem::is_directory(ToNativeFsPath(root), ec)) {
+                    return;
+                }
+                const auto canon = std::filesystem::weakly_canonical(root, ec);
+                if (ec) {
+                    return;
+                }
+                if (std::find(pluginRoots.begin(), pluginRoots.end(), canon) == pluginRoots.end()) {
+                    pluginRoots.push_back(canon);
+                }
+            };
+            addPluginRoot(engineDir);
+            addPluginRoot(projectDir);
+
+            struct DiscoveredPluginJson {
+                std::filesystem::path jsonPath;
+                std::filesystem::path pluginsRoot;
+            };
+            std::vector<DiscoveredPluginJson> pluginFiles;
+            std::unordered_set<std::string>   seenPluginJson;
+            for (const auto &pluginsRoot : pluginRoots) {
+                std::error_code ec;
+                for (std::filesystem::recursive_directory_iterator it(ToNativeFsPath(pluginsRoot), ec), end; !ec && it != end; it.increment(ec)) {
+                    std::error_code entryEc;
+                    if (it->is_directory(entryEc)) {
+                        if (it.depth() >= 2) {
+                            it.disable_recursion_pending();
+                        }
+                        continue;
+                    }
+                    if (it.depth() <= 2 && it->is_regular_file(entryEc) && it->path().filename() == "plugin.json") {
+                        const auto canonJson = std::filesystem::weakly_canonical(it->path(), entryEc);
+                        if (entryEc) {
+                            error = "failed to resolve plugin descriptor '" + it->path().string() + "': " + entryEc.message();
+                            return false;
+                        }
+                        const std::string key = StripWindowsExtendedPrefix(canonJson).generic_string();
+                        if (seenPluginJson.insert(key).second) {
+                            pluginFiles.push_back({canonJson, pluginsRoot});
+                        }
+                    }
+                }
+                if (ec) {
+                    error = "failed scanning plugins directory '" + pluginsRoot.string() + "': " + ec.message();
+                    return false;
+                }
+            }
+
+            std::sort(pluginFiles.begin(), pluginFiles.end(), [](const DiscoveredPluginJson &a, const DiscoveredPluginJson &b) {
+                return StripWindowsExtendedPrefix(a.jsonPath).generic_string() < StripWindowsExtendedPrefix(b.jsonPath).generic_string();
+            });
+
+            std::unordered_map<std::string, std::pair<std::string, std::filesystem::path>> stagedByLower;
+            for (const auto &item : pluginFiles) {
+                rapidjson::Document doc;
+                if (!asset_tool::ParseJsonFile(item.jsonPath, doc, error)) {
+                    return false;
+                }
+                if (!doc.IsObject()) {
+                    error = "plugin.json root must be a JSON object: " + item.jsonPath.string();
+                    return false;
+                }
+
+                const auto        pluginDir = item.jsonPath.parent_path();
+                const std::string dirName   = pluginDir.filename().string();
+                const std::string relDir =
+                    StripWindowsExtendedPrefix(pluginDir).lexically_relative(StripWindowsExtendedPrefix(item.pluginsRoot)).generic_string();
+                std::string owner;
+                if (doc.HasMember("resources") && doc["resources"].IsObject() && doc["resources"].HasMember("owner") &&
+                    doc["resources"]["owner"].IsString()) {
+                    owner.assign(doc["resources"]["owner"].GetString(), doc["resources"]["owner"].GetStringLength());
+                }
+                std::string pluginName;
+                if (doc.HasMember("name") && doc["name"].IsString()) {
+                    pluginName.assign(doc["name"].GetString(), doc["name"].GetStringLength());
+                }
+                if (disabledPlugins.contains(dirName) || (!relDir.empty() && disabledPlugins.contains(relDir)) ||
+                    (!owner.empty() && disabledPlugins.contains(owner)) || (!pluginName.empty() && disabledPlugins.contains(pluginName))) {
+                    continue;
+                }
+
+                if (!doc.HasMember("licenses")) {
+                    continue;
+                }
+                if (!doc["licenses"].IsArray()) {
+                    error = "plugin.json 'licenses' must be an array: " + item.jsonPath.string();
+                    return false;
+                }
+
+                std::error_code ec;
+                const auto      canonicalPluginDir = std::filesystem::canonical(ToNativeFsPath(pluginDir), ec);
+                if (ec) {
+                    error = "failed to resolve plugin directory '" + pluginDir.string() + "': " + ec.message();
+                    return false;
+                }
+
+                for (const auto &licVal : doc["licenses"].GetArray()) {
+                    if (!licVal.IsObject() || !licVal.HasMember("source") || !licVal["source"].IsString() || !licVal.HasMember("target") ||
+                        !licVal["target"].IsString()) {
+                        error = "malformed plugin license entry in: " + item.jsonPath.string();
+                        return false;
+                    }
+                    const std::string_view rawSource(licVal["source"].GetString(), licVal["source"].GetStringLength());
+                    const std::string_view rawTarget(licVal["target"].GetString(), licVal["target"].GetStringLength());
+                    if (rawSource.empty() || rawTarget.empty() || rawSource.find('\0') != std::string_view::npos ||
+                        rawTarget.find('\0') != std::string_view::npos) {
+                        error = "empty or invalid plugin license source/target in: " + item.jsonPath.string();
+                        return false;
+                    }
+                    std::string normSource;
+                    std::string normTarget;
+                    if (!NormalizeLogicalPath(rawSource, normSource) || normSource != rawSource || !NormalizeLogicalPath(rawTarget, normTarget) ||
+                        normTarget != rawTarget) {
+                        error = "invalid or escaping plugin license path in: " + item.jsonPath.string();
+                        return false;
+                    }
+                    if (HasSymlinkAlongRelativePath(canonicalPluginDir, normSource, error)) {
+                        return false;
+                    }
+                    const auto sourceFile = StripWindowsExtendedPrefix(canonicalPluginDir) / normSource;
+                    ec.clear();
+                    const auto st = std::filesystem::symlink_status(ToNativeFsPath(sourceFile), ec);
+                    if (ec || std::filesystem::is_symlink(st) || !std::filesystem::is_regular_file(st)) {
+                        error = "missing or symlinked plugin license source '" + normSource + "' in: " + item.jsonPath.string();
+                        return false;
+                    }
+                    const auto canonicalSource = std::filesystem::canonical(ToNativeFsPath(sourceFile), ec);
+                    if (ec || !IsLexicallyStrictlyInsidePath(canonicalSource, canonicalPluginDir)) {
+                        error = "plugin license source escapes plugin directory '" + normSource + "' in: " + item.jsonPath.string();
+                        return false;
+                    }
+
+                    const std::string logicalTarget = "configs/licenses/" + normTarget;
+                    const std::string lowerTarget   = ToLowerAscii(logicalTarget);
+                    const auto        existingIt    = stagedByLower.find(lowerTarget);
+                    if (existingIt != stagedByLower.end()) {
+                        if (StripWindowsExtendedPrefix(existingIt->second.second) != StripWindowsExtendedPrefix(canonicalSource)) {
+                            error = "conflicting duplicate plugin license target '" + logicalTarget + "' declared in: " + item.jsonPath.string();
+                            return false;
+                        }
+                        continue;
+                    }
+                    stagedByLower.emplace(lowerTarget, std::make_pair(logicalTarget, canonicalSource));
+                    outEntries[logicalTarget] = PackageWriteEntry{logicalTarget, StripWindowsExtendedPrefix(canonicalSource), {}};
+                }
+            }
+            return true;
         }
 
         bool SanitizeModulesGameJson(const std::string &inputJson,
@@ -193,6 +408,7 @@ namespace sky {
 
         bool CollectConfigEntries(const std::filesystem::path              &engineDir,
                                   const std::filesystem::path              &projectDir,
+                                  const ProjectDescriptor                  *descriptor,
                                   bool                                      development,
                                   const std::string                        &defaultScene,
                                   std::map<std::string, PackageWriteEntry> &outEntries,
@@ -205,11 +421,9 @@ namespace sky {
                 if (!ScanTreeIntoEntryMap(engineDir / "configs", "configs", false, outEntries, error)) {
                     return false;
                 }
-                std::error_code ec;
-                const auto      joltLicense = engineDir / "plugins" / "jolt" / "LICENSE.txt";
-                if (std::filesystem::is_regular_file(joltLicense, ec)) {
-                    outEntries["configs/licenses/Jolt.txt"] = PackageWriteEntry{"configs/licenses/Jolt.txt", joltLicense, {}};
-                }
+            }
+            if (!CollectPluginLicenseEntries(engineDir, projectDir, descriptor, outEntries, error)) {
+                return false;
             }
             if (!projectDir.empty()) {
                 if (!ScanTreeIntoEntryMap(projectDir / "configs", "configs", false, outEntries, error)) {
@@ -337,13 +551,12 @@ namespace sky {
         ProductStatus ResolvePackageSettings(const PackageCommandOptions &options, ResolvedPackageConfig &out)
         {
             std::string err;
-            if (!asset_tool::LoadProjectAndPreset(options.projectDir, options.presetName, out.projectDesc, out.hasProject, out.preset,
-                                                  out.hasPreset, err)) {
+            if (!LoadProjectAndPreset(options.projectDir, options.presetName, out.projectDesc, out.hasProject, out.preset, out.hasPreset, err)) {
                 return asset_tool::Invalid(err);
             }
-            asset_tool::ResolvedTargetAndShaders resolved;
-            if (!asset_tool::ResolveEffectiveTargetAndShaders(options.engineDir, options.projectDir, options.cookTarget, options.platform,
-                                                              options.presetName, {}, resolved, err, out.hasPreset ? &out.preset : nullptr)) {
+            ResolvedTargetAndShaders resolved;
+            if (!ResolveEffectiveTargetAndShaders(options.engineDir, options.projectDir, options.cookTarget, options.platform, options.presetName,
+                                                  {}, resolved, err, out.hasPreset ? &out.preset : nullptr)) {
                 return asset_tool::Invalid(err);
             }
             out.platform   = !resolved.platform.empty() ? resolved.platform
@@ -383,13 +596,16 @@ namespace sky {
 
         ProductStatus DiscoverSelectedWorlds(const PackageCommandOptions          &options,
                                              const ResolvedPackageConfig          &cfg,
+                                             const PackageContributorRegistry     &contributors,
                                              const AssetCatalog                   &cookedCatalog,
                                              const std::vector<AssetCatalogEntry> &allCatalogEntries,
                                              std::vector<std::string>             &outWorlds,
                                              std::string                          &outCanonicalDefaultScene)
         {
             outWorlds = !options.worlds.empty() ? options.worlds : (cfg.hasPreset ? cfg.preset.worlds : std::vector<std::string>{});
-            std::error_code ec;
+            std::error_code              ec;
+            constexpr std::string_view   sceneExt  = ".world";
+            constexpr std::string_view   sceneType = "World";
 
             const std::string rawDefaultScene =
                 !options.defaultScene.empty() ? options.defaultScene : (cfg.hasProject ? cfg.projectDesc.defaultScene : std::string{});
@@ -411,7 +627,7 @@ namespace sky {
                             AssetCatalogEntryView view;
                             if (id && cookedCatalog.FindUuid(id, view) && !view.path.empty()) {
                                 std::string norm;
-                                if (NormalizeLogicalPath(view.path, norm) && norm.ends_with(".world") && norm != normalizedDefaultScene) {
+                                if (NormalizeLogicalPath(view.path, norm) && norm.ends_with(sceneExt) && norm != normalizedDefaultScene) {
                                     chunkOwnedWorlds.insert(std::move(norm));
                                 }
                             }
@@ -424,7 +640,7 @@ namespace sky {
                         }
                         if (isPrefix) {
                             chunkRootPrefixes.push_back(std::move(norm));
-                        } else if (norm.ends_with(".world") && norm != normalizedDefaultScene) {
+                        } else if (norm.ends_with(sceneExt) && norm != normalizedDefaultScene) {
                             chunkOwnedWorlds.insert(std::move(norm));
                         }
                     }
@@ -471,7 +687,7 @@ namespace sky {
                 std::unordered_set<std::string> seen;
                 for (const auto &raw : outWorlds) {
                     std::string norm;
-                    if (!NormalizeLogicalPath(raw, norm) || !norm.ends_with(".world")) {
+                    if (!NormalizeLogicalPath(raw, norm) || !norm.ends_with(sceneExt)) {
                         return asset_tool::Invalid("invalid world selection path: " + raw);
                     }
                     if (!options.projectDir.empty()) {
@@ -479,10 +695,10 @@ namespace sky {
                         if (!asset_tool::IsPathWithinRoot(worldFile, canonicalAssets, true)) {
                             return asset_tool::Invalid("selected world does not exist or escapes assets root: " + norm);
                         }
-                        if (IsWorldAuxFile(assetsFs, norm)) {
+                        if (contributors.IsAuxiliarySourcePath(assetsFs, norm)) {
                             return asset_tool::Invalid("auxiliary scene layer/prefab/payload cannot be selected as a primary World: " + norm);
                         }
-                    } else if (scene::IsAuxiliarySceneLayerPath(norm)) {
+                    } else if (contributors.IsAuxiliarySourcePath({}, norm)) {
                         return asset_tool::Invalid("auxiliary scene layer/prefab/payload cannot be selected as a primary World: " + norm);
                     }
                     if (seen.insert(norm).second) {
@@ -492,22 +708,23 @@ namespace sky {
                 outWorlds = std::move(normalized);
             } else if (!options.projectDir.empty()) {
                 const auto assetsDir = options.projectDir / "assets";
-                if (std::filesystem::is_directory(assetsDir, ec)) {
+                if (std::filesystem::is_directory(ToNativeFsPath(assetsDir), ec)) {
                     const FileSystemPtr assetsFs        = new NativeFileSystem(FilePath(assetsDir), true);
                     const auto          canonicalAssets = std::filesystem::weakly_canonical(assetsDir, ec);
-                    for (std::filesystem::recursive_directory_iterator it(assetsDir, ec), end; !ec && it != end; it.increment(ec)) {
+                    for (std::filesystem::recursive_directory_iterator it(ToNativeFsPath(assetsDir), ec), end; !ec && it != end; it.increment(ec)) {
                         const auto p = it->path();
-                        if (p.extension() != ".world") {
+                        if (p.extension().string() != sceneExt) {
                             continue;
                         }
                         if (!asset_tool::IsPathWithinRoot(p, canonicalAssets)) {
                             return asset_tool::Invalid("world source escapes assets root: " + p.string());
                         }
                         std::string norm;
-                        if (!NormalizeLogicalPath(p.lexically_relative(assetsDir).generic_string(), norm)) {
+                        if (!NormalizeLogicalPath(
+                                StripWindowsExtendedPrefix(p).lexically_relative(StripWindowsExtendedPrefix(assetsDir)).generic_string(), norm)) {
                             return asset_tool::Invalid("non-canonical world path: " + p.string());
                         }
-                        if (!IsWorldAuxFile(assetsFs, norm) && !isChunkClaimedWorld(norm)) {
+                        if (!contributors.IsAuxiliarySourcePath(assetsFs, norm) && !isChunkClaimedWorld(norm)) {
                             outWorlds.push_back(std::move(norm));
                         }
                     }
@@ -516,8 +733,8 @@ namespace sky {
             } else {
                 for (const auto &entry : allCatalogEntries) {
                     std::string norm;
-                    if (entry.type == "World" && !entry.path.empty() && NormalizeLogicalPath(entry.path, norm) &&
-                        !scene::IsAuxiliarySceneLayerPath(norm) && !isChunkClaimedWorld(norm)) {
+                    if (entry.type == sceneType && !entry.path.empty() && NormalizeLogicalPath(entry.path, norm) &&
+                        !contributors.IsAuxiliarySourcePath({}, norm) && !isChunkClaimedWorld(norm)) {
                         outWorlds.push_back(std::move(norm));
                     }
                 }
@@ -525,7 +742,7 @@ namespace sky {
             }
 
             if (!rawDefaultScene.empty()) {
-                if (!NormalizeLogicalPath(rawDefaultScene, outCanonicalDefaultScene) || !outCanonicalDefaultScene.ends_with(".world")) {
+                if (!NormalizeLogicalPath(rawDefaultScene, outCanonicalDefaultScene) || !outCanonicalDefaultScene.ends_with(sceneExt)) {
                     return asset_tool::Invalid("invalid defaultScene in project descriptor: " + rawDefaultScene);
                 }
                 if (std::find(outWorlds.begin(), outWorlds.end(), outCanonicalDefaultScene) == outWorlds.end()) {
@@ -535,12 +752,12 @@ namespace sky {
             return {};
         }
 
-        ProductStatus ComputePackageClosureAndChunks(const PackageCommandOptions            &options,
-                                                     const ResolvedPackageConfig            &cfg,
-                                                     const AssetCatalog                     &cookedCatalog,
-                                                     const std::vector<AssetCatalogEntry>   &allCatalogEntries,
-                                                     const std::vector<std::string>         &selectedWorldPaths,
-                                                     std::unordered_map<Uuid, uint32_t>     &outUuidToChunkId)
+        ProductStatus ComputePackageClosureAndChunks(const PackageCommandOptions          &options,
+                                                     const ResolvedPackageConfig          &cfg,
+                                                     const AssetCatalog                   &cookedCatalog,
+                                                     const std::vector<AssetCatalogEntry> &allCatalogEntries,
+                                                     const std::vector<std::string>       &selectedWorldPaths,
+                                                     std::unordered_map<Uuid, uint32_t>   &outUuidToChunkId)
         {
             std::vector<Uuid> baseRoots;
             std::string       err;
@@ -803,10 +1020,15 @@ namespace sky {
         }
         const auto allCatalogEntries = cookedCatalog.ToEntries();
 
+        auto *contributors = PackageContributorRegistry::Get();
+        if (!contributors->HasSourceExtensionHandler(".world")) {
+            return asset_tool::Invalid("no package contributor registered for .world sources (ensure Content.Metadata is loaded)");
+        }
+
         std::vector<std::string> selectedWorldPaths;
         std::string              canonicalDefaultScene;
         if (const auto status =
-                DiscoverSelectedWorlds(options, cfg, cookedCatalog, allCatalogEntries, selectedWorldPaths, canonicalDefaultScene);
+                DiscoverSelectedWorlds(options, cfg, *contributors, cookedCatalog, allCatalogEntries, selectedWorldPaths, canonicalDefaultScene);
             !status) {
             return status;
         }
@@ -850,21 +1072,24 @@ namespace sky {
         std::error_code ec;
         bool            hasShaders = false;
         if (cfg.shaderCachePackaging != "none" && !options.shadersDir.empty()) {
-            if (!std::filesystem::is_directory(options.shadersDir, ec)) {
+            if (!std::filesystem::is_directory(ToNativeFsPath(options.shadersDir), ec)) {
                 return asset_tool::Invalid("cooked shader directory does not exist: " + options.shadersDir.string());
             }
-            const FileSystemPtr                shaderFs         = new NativeFileSystem(FilePath(options.shadersDir), true);
-            const aurora::ShaderPlatform       expectedPlatform = asset_tool::ParseShaderPlatformName(cfg.platform);
-            aurora::ShaderDistributionManifest manifest;
-            if (!aurora::ValidateShaderDistribution(*shaderFs, manifest, err, true, expectedPlatform)) {
-                return asset_tool::Invalid(err);
+            if (!contributors->HasSubsystemHandler("products/shaders")) {
+                return asset_tool::Invalid("no package contributor registered for subsystem 'products/shaders' (ensure Aurora.Metadata is loaded)");
+            }
+            const FileSystemPtr           shaderFs = new NativeFileSystem(FilePath(options.shadersDir), true);
+            const PackageSubsystemContext subsystemCtx{"products/shaders", shaderFs, cfg.platform, true, !options.development};
+            if (const auto status = contributors->ValidateSubsystem(subsystemCtx); !status) {
+                return status;
             }
             hasShaders = true;
         }
 
         // Assemble unified entry list once (in-memory catalog/modules_game.json + direct source paths -> zero temp stage).
         std::map<std::string, PackageWriteEntry> entryMap;
-        if (!CollectConfigEntries(options.engineDir, options.projectDir, options.development, canonicalDefaultScene, entryMap, err)) {
+        if (!CollectConfigEntries(options.engineDir, options.projectDir, cfg.hasProject ? &cfg.projectDesc : nullptr, options.development,
+                                  canonicalDefaultScene, entryMap, err)) {
             return asset_tool::Invalid(err);
         }
 

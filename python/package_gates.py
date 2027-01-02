@@ -8,50 +8,31 @@ import sys
 import zipfile
 from pathlib import Path
 
+_PYTHON_DIR = Path(__file__).resolve().parent
+if str(_PYTHON_DIR) not in sys.path:
+    sys.path.insert(0, str(_PYTHON_DIR))
+import module_manifests as _module_manifests
+
 PKG_META_NAME = 'package.meta'
 PKG_FORMAT_VERSION = 2
 
-FORBIDDEN_SHIPPING_SCOPED_PATHS = frozenset({
-    'configs/cook_targets.jsonc',
-    'configs/modules.json',
-    'configs/modules_editor.json',
-    'configs/modules_asset_tool.json',
-    'configs/modules_asset_audit.json',
-    'configs/export_preset.schema.json',
-    'configs/shader_requirements.json',
-    'products/bundles.json',
-    'products/asset-roots.json',
-    'products/asset-closure.json',
-    'products/shaders/requirements.json',
-    'bundles.json',
-    'resource.meta',
-    'shader.meta',
-})
+_SHIPPING_HYGIENE = _module_manifests.compute_shipping_hygiene()
 
-FORBIDDEN_EXTENSIONLESS_TOOLS = frozenset({
-    'assettool',
-    'shadercooktool',
-    'shaderheadertool',
-    'skymcpbridge',
-    'sandboxeditor',
-    'slangc',
-    'dxc',
-})
+FORBIDDEN_SHIPPING_SCOPED_PATHS = frozenset(_SHIPPING_HYGIENE['forbiddenScopedPaths'])
+FORBIDDEN_EXTENSIONLESS_TOOLS = frozenset(_SHIPPING_HYGIENE['forbiddenToolsLower'])
 
 BINARY_EXTENSIONS = ('.dll', '.dylib', '.exe', '.pdb', '.lib', '.a', '.so', '.framework')
 VERSIONED_SO_RE = re.compile(r'^(.+?)\.so\.[0-9]+(?:\.[0-9]+)*$')
 APPLE_BUNDLE_PREFIX_RE = re.compile(r'^(?:payload/)?[^/]+\.app/(?:contents/(?:resources|macos|frameworks)/)?')
 
-HARMONYOS_SHIPPING_LIB_EXCLUDES = [
-    '**/libAurora.ShaderCompiler.so',
-    '**/libslang*.so',
-    '**/libAurora.Cook.so',
-    '**/lib*.Builder*.so',
-    '**/libMcp*.so',
-    '**/libSkyUsd*.so',
-    '**/libSandbox*.so',
-    '**/lib*.Editor*.so',
-]
+HARMONYOS_SHIPPING_LIB_EXCLUDES = list(_SHIPPING_HYGIENE['harmonyOsLibExcludes'])
+
+_FORBIDDEN_MODULES_LOWER = frozenset(_SHIPPING_HYGIENE['forbiddenModulesLower'])
+_FORBIDDEN_MODULE_PREFIXES_LOWER = _SHIPPING_HYGIENE['forbiddenModulePrefixesLower']
+_FORBIDDEN_MODULE_SUFFIXES_LOWER = _SHIPPING_HYGIENE['forbiddenModuleSuffixesLower']
+_FORBIDDEN_MODULE_CONTAINS_LOWER = _SHIPPING_HYGIENE['forbiddenModuleContainsLower']
+_FORBIDDEN_THIRD_PARTY_PREFIXES_LOWER = _SHIPPING_HYGIENE['forbiddenThirdPartyBinaryPrefixesLower']
+_FORBIDDEN_TOOLS_LOWER = _SHIPPING_HYGIENE['forbiddenToolsLower']
 
 
 def print_line(text, file=None):
@@ -105,14 +86,34 @@ def iter_pkg_files(root):
     return files
 
 
-def _is_forbidden_binary_stem(stem):
-    stripped = stem.removeprefix('lib')
-    if stripped.startswith(('slang', 'dxcompiler', 'dxil', 'shadercooktool', 'shaderheadertool',
-                            'assettool', 'sandbox', 'mcp', 'skymcpbridge', 'skyusd')):
+def _matches_stem_or_delimited_prefix(stem, base):
+    if stem == base:
         return True
-    if ('aurora.shadercompiler' in stripped or 'aurora.cook' in stripped
-            or '.builder.' in stripped or stripped.endswith('.builder')
-            or '.editor.' in stripped or stripped.endswith('.editor')):
+    return len(stem) > len(base) and stem.startswith(base) and stem[len(base)] in ('.', '-', '_')
+
+
+def _is_forbidden_shipping_module_lower(name):
+    if name in _FORBIDDEN_MODULES_LOWER:
+        return True
+    if any(name.startswith(prefix) for prefix in _FORBIDDEN_MODULE_PREFIXES_LOWER):
+        return True
+    if any(name.endswith(suffix) for suffix in _FORBIDDEN_MODULE_SUFFIXES_LOWER):
+        return True
+    if any(needle in name for needle in _FORBIDDEN_MODULE_CONTAINS_LOWER):
+        return True
+    return False
+
+
+def _is_forbidden_binary_stem(stem):
+    lower = stem.lower()
+    stripped = lower[3:] if lower.startswith('lib') else lower
+    if _is_forbidden_shipping_module_lower(stripped):
+        return True
+    if any(_matches_stem_or_delimited_prefix(stripped, mod) for mod in _FORBIDDEN_MODULES_LOWER):
+        return True
+    if any(stripped.startswith(prefix) for prefix in _FORBIDDEN_THIRD_PARTY_PREFIXES_LOWER):
+        return True
+    if any(_matches_stem_or_delimited_prefix(stripped, tool) for tool in _FORBIDDEN_TOOLS_LOWER):
         return True
     return False
 

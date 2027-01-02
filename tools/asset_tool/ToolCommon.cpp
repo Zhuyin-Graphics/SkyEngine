@@ -1,55 +1,23 @@
 //
-// Shared helpers for AssetTool subcommands (see ToolCommon.h).
+// Shared helpers for AssetTool built-in subcommands (see ToolCommon.h).
 //
 
 #include "ToolCommon.h"
 
 #include <core/file/FileIO.h>
+#include <framework/application/ShippingHygieneGenerated.h>
 #include <framework/asset/AssetManager.h>
-
-#include <algorithm>
-#include <utility>
-#include <vector>
 
 namespace sky::asset_tool {
 
     bool IsForbiddenShippingModule(std::string_view name)
     {
-        return name == "Aurora.ShaderCompiler" || name == "Aurora.Cook" || name == "AssetTool" || name.starts_with("Mcp") ||
-               name.starts_with("SkyUsd") || name.starts_with("Sandbox") || name.ends_with(".Builder") ||
-               name.ends_with(".Builder.Module") || name.ends_with(".Build") || name.ends_with(".Editor") ||
-               name.find(".Editor.") != std::string_view::npos;
+        return shipping::IsForbiddenShippingModule(name);
     }
 
     bool IsShippingDevOnlyConfig(std::string_view relLogical)
     {
-        return relLogical == "configs/modules_editor.json" || relLogical == "configs/modules_asset_tool.json" ||
-               relLogical == "configs/modules_asset_audit.json" || relLogical == "configs/modules.json" ||
-               relLogical == "configs/cook_targets.jsonc" || relLogical == "configs/export_preset.schema.json" ||
-               relLogical == "configs/shader_requirements.json";
-    }
-
-    aurora::ShaderPlatform ParseShaderPlatformName(std::string_view name)
-    {
-        if (name == "windows") {
-            return aurora::ShaderPlatform::WINDOWS;
-        }
-        if (name == "macos") {
-            return aurora::ShaderPlatform::MACOS;
-        }
-        if (name == "ios") {
-            return aurora::ShaderPlatform::IOS;
-        }
-        if (name == "android") {
-            return aurora::ShaderPlatform::ANDROID_OS;
-        }
-        if (name == "linux") {
-            return aurora::ShaderPlatform::LINUX;
-        }
-        if (name == "harmonyos") {
-            return aurora::ShaderPlatform::HARMONYOS;
-        }
-        return aurora::ShaderPlatform::UNKNOWN;
+        return shipping::IsShippingDevOnlyConfig(relLogical);
     }
 
     bool ParseJsonFile(const std::filesystem::path &path, rapidjson::Document &out, std::string &error)
@@ -70,7 +38,7 @@ namespace sky::asset_tool {
     bool IsPathWithinRoot(const std::filesystem::path &candidate, const std::filesystem::path &canonicalRoot, bool requireRegularFile)
     {
         std::error_code ec;
-        if (requireRegularFile && !std::filesystem::is_regular_file(candidate, ec)) {
+        if (requireRegularFile && !std::filesystem::is_regular_file(ToNativeFsPath(candidate), ec)) {
             return false;
         }
         const auto resolved = std::filesystem::weakly_canonical(candidate, ec);
@@ -79,88 +47,6 @@ namespace sky::asset_tool {
         }
         const auto rel = resolved.lexically_relative(canonicalRoot);
         return !rel.empty() && !rel.is_absolute() && rel.generic_string().rfind("..", 0) != 0;
-    }
-
-    bool FindPrimarySkyproj(const std::filesystem::path &projectDir, std::filesystem::path &outPath)
-    {
-        outPath.clear();
-        if (projectDir.empty()) {
-            return false;
-        }
-        std::error_code                    ec;
-        std::vector<std::filesystem::path> skyprojFiles;
-        for (const auto &entry : std::filesystem::directory_iterator(projectDir, ec)) {
-            if (ec) {
-                break;
-            }
-            std::error_code fileEc;
-            if (entry.is_regular_file(fileEc) && entry.path().extension() == ".skyproj") {
-                skyprojFiles.push_back(entry.path());
-            }
-        }
-        std::sort(skyprojFiles.begin(), skyprojFiles.end());
-        if (skyprojFiles.empty()) {
-            return false;
-        }
-        outPath = std::move(skyprojFiles.front());
-        return true;
-    }
-
-    bool LoadExportPreset(const std::filesystem::path &projectDir,
-                          const std::string           &presetName,
-                          ExportPreset                &outPreset,
-                          std::string                 &error)
-    {
-        error.clear();
-        outPreset = {};
-        if (projectDir.empty()) {
-            error = "--preset requires --project";
-            return false;
-        }
-        ExportPresets loaded;
-        if (!loaded.Load((projectDir / "export_presets.json").string())) {
-            error = "failed to load or validate export_presets.json";
-            return false;
-        }
-        const auto *found = loaded.Find(presetName);
-        if (found == nullptr) {
-            error = "export preset not found: " + presetName;
-            return false;
-        }
-        outPreset = *found;
-        return true;
-    }
-
-    bool LoadProjectAndPreset(const std::filesystem::path &projectDir,
-                              const std::string           &presetName,
-                              ProjectDescriptor           &outProject,
-                              bool                        &outHasProject,
-                              ExportPreset                &outPreset,
-                              bool                        &outHasPreset,
-                              std::string                 &error)
-    {
-        error.clear();
-        outProject    = {};
-        outHasProject = false;
-        outPreset     = {};
-        outHasPreset  = false;
-
-        std::filesystem::path skyprojPath;
-        if (FindPrimarySkyproj(projectDir, skyprojPath)) {
-            if (!outProject.Read(skyprojPath.string())) {
-                error = "failed to parse project descriptor: " + skyprojPath.string();
-                return false;
-            }
-            outHasProject = true;
-        }
-
-        if (!presetName.empty()) {
-            if (!LoadExportPreset(projectDir, presetName, outPreset, error)) {
-                return false;
-            }
-            outHasPreset = true;
-        }
-        return true;
     }
 
     ProductStatus VerifyCatalogEntryAgainstProduct(const AssetCatalogEntry &entry, const std::string &bundleKey, bool verifyPayload)

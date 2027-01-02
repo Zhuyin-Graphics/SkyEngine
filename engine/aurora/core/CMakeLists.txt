@@ -28,6 +28,26 @@ sky_add_library(TARGET Aurora.ResourceData.Static STATIC
     INSTALL_DIR include
 )
 
+set(SHADER_SCHEMA_SRC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/aurora/shader/ShaderRef.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/aurora/shader/ShaderVariant.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/aurora/shader/ShaderSourceBundle.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/aurora/shader/ShaderCompanion.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/aurora/shader/ShaderDistribution.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/aurora/shader/ShaderCacheCodec.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/aurora/shader/ShaderCacheStore.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/aurora/shader/ShaderFileSystem.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/aurora/shader/ShaderUsage.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/aurora/shader/GlobalVariantLayout.cpp
+)
+list(REMOVE_ITEM SRC_FILES ${SHADER_SCHEMA_SRC})
+sky_add_library(TARGET Aurora.ShaderSchema.Static STATIC
+    SOURCES ${SHADER_SCHEMA_SRC}
+    PUBLIC_INC include
+    LINK_LIBS Core Aurora.ResourceData.Static Aurora.RHI.Data.Static 3rdParty::rapidjson
+    INSTALL_DIR include
+)
+
 sky_add_library(TARGET Aurora.Core.Static STATIC
     SOURCES
         ${SRC_FILES}
@@ -40,6 +60,7 @@ sky_add_library(TARGET Aurora.Core.Static STATIC
     LINK_LIBS
         Core
         Aurora.ResourceData.Static
+        Aurora.ShaderSchema.Static
         Aurora.RHI.Static
         Aurora.FrameBackend.Static
         3rdParty::rapidjson

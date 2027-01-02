@@ -7,6 +7,7 @@ set(ASSET_SRC_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/MaterialReflection.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/assets/LodGroupAsset.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/assets/AuroraAssetReflection.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/assets/AuroraAssetToolExtensions.cpp
 )
 list(REMOVE_ITEM SRC_FILES ${ASSET_SRC_FILES})
 
@@ -17,6 +18,7 @@ sky_add_library(TARGET Aurora.Assets.Static STATIC
         include
     LINK_LIBS
         Aurora.ResourceData.Static
+        Aurora.ShaderSchema.Static
         Aurora.RHI.Data.Static
         Framework
         Core

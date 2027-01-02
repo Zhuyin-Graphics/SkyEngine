@@ -1,7 +1,7 @@
 #include <aurora/shader/ShaderUsage.h>
 
+#include <aurora/shader/ShaderCacheStore.h>
 #include <aurora/shader/ShaderDistribution.h>
-#include <aurora/shader/ShaderResolver.h>
 #include <core/file/FileSystem.h>
 
 #include <rapidjson/document.h>
@@ -241,33 +241,6 @@ namespace sky::aurora {
             }
         }
         return groups;
-    }
-    bool BuildUsageCache(ShaderResolver                   &resolver,
-                         const std::vector<ShaderUsageEntry> &usage,
-                         std::string                       *error,
-                         const ShaderVariantSchema         *pipelineSchema)
-    {
-        for (const auto &group : GroupShaderUsage(usage)) {
-            for (auto entry : group.entries) {
-                if (!NormalizeUsage(entry, error)) {
-                    return false;
-                }
-                ShaderResolver::Request request;
-                request.relativePath = entry.relativePath;
-                request.entry        = entry.entry;
-                request.stage        = static_cast<ShaderStageFlagBit>(entry.stage);
-                request.target       = entry.target;
-                request.environment    = entry.environment;
-                request.variant        = &entry.variant;
-                request.pipelineSchema = pipelineSchema;
-                ShaderCompileResult result;
-                std::string         diagnostic;
-                if (!resolver.ResolveShader(request, result, &diagnostic)) {
-                    return Fail(error, entry.relativePath + ":" + entry.entry + " -> " + diagnostic);
-                }
-            }
-        }
-        return true;
     }
 
     bool ShaderUsageStore::Enabled()

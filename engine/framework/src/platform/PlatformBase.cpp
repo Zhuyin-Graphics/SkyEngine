@@ -127,12 +127,12 @@ namespace sky {
 
     std::string Platform::GetInternalPath() const
     {
-        return platform->GetInternalPath();
+        return platform != nullptr ? platform->GetInternalPath() : std::string{};
     }
 
     std::string Platform::GetBundlePath() const
     {
-        return platform->GetBundlePath();
+        return platform != nullptr ? platform->GetBundlePath() : std::string{};
     }
 
     std::string Platform::GetUserConfigPath() const
@@ -167,12 +167,12 @@ namespace sky {
 
     std::string Platform::GetEnvVariable(const std::string &env) const
     {
-        return platform->GetEnvVariable(env);
+        return platform != nullptr ? platform->GetEnvVariable(env) : std::string{};
     }
 
     FileSystemPtr Platform::GetBundleFileSystem() const
     {
-        return platform->GetBundleFileSystem();
+        return platform != nullptr ? platform->GetBundleFileSystem() : FileSystemPtr{};
     }
 
     FileSystemPtr Platform::GetUserDataFileSystem() const

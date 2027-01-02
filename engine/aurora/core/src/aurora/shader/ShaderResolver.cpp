@@ -886,4 +886,38 @@ namespace sky::aurora {
         outFuture.mState = std::move(state);
         return ShaderResolveStatus::Compile;
     }
+
+    bool BuildUsageCache(ShaderResolver                      &resolver,
+                         const std::vector<ShaderUsageEntry> &usage,
+                         std::string                         *error,
+                         const ShaderVariantSchema           *pipelineSchema)
+    {
+        for (const auto &group : GroupShaderUsage(usage)) {
+            for (const auto &entry : group.entries) {
+                ShaderUsageCollector validator;
+                validator.SetEnabled(true);
+                if (!validator.Record(entry, error)) {
+                    return false;
+                }
+                const auto             &normalized = validator.Entries().front();
+                ShaderResolver::Request request;
+                request.relativePath   = normalized.relativePath;
+                request.entry          = normalized.entry;
+                request.stage          = static_cast<ShaderStageFlagBit>(normalized.stage);
+                request.target         = normalized.target;
+                request.environment    = normalized.environment;
+                request.variant        = &normalized.variant;
+                request.pipelineSchema = pipelineSchema;
+                ShaderCompileResult result;
+                std::string         diagnostic;
+                if (!resolver.ResolveShader(request, result, &diagnostic)) {
+                    if (error != nullptr) {
+                        *error = normalized.relativePath + ":" + normalized.entry + " -> " + diagnostic;
+                    }
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
 } // namespace sky::aurora

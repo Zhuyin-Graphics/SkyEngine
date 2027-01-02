@@ -294,6 +294,7 @@ class AuroraIncludeBoundaryTest(unittest.TestCase):
             'Terrain',
             'Vegetation',
             'Aurora.ResourceData.Static',
+            'Aurora.ShaderSchema.Static',
             'Aurora.Core.Static',
             'Aurora.Pipeline.Static',
             'Water.Render.Static',
@@ -368,7 +369,7 @@ add_subdirectory(engine/aurora/world_bridge)
 add_subdirectory(engine/aurora/adaptor)
 add_subdirectory(engine/aurora/runtime)
 file(WRITE "${CMAKE_BINARY_DIR}/aurora-targets.txt" "")
-foreach(target Aurora.Renderer.Interface Aurora.ResourceData.Static Aurora.WorldBridge.Interface
+foreach(target Aurora.Renderer.Interface Aurora.ResourceData.Static Aurora.ShaderSchema.Static Aurora.WorldBridge.Interface
         Aurora.Core.Static Aurora.Pipeline.Static
         Aurora.Assets.Static Aurora.Adaptor.Static Aurora.Metadata Aurora.Render
         Aurora.CoreTest Aurora.PipelineTest Aurora.AdaptorTest
@@ -393,11 +394,13 @@ file(WRITE "${CMAKE_BINARY_DIR}/static-modules.txt" "${modules}")
     def check_targets(self, root, targets, tests, static):
         layers = {
             'Aurora.ResourceData.Static': ('core', {'Core', 'Aurora.Renderer.Interface', 'Aurora.RHI.Interface'}),
-            'Aurora.Core.Static': ('core', {'Core', 'Aurora.ResourceData.Static', 'Aurora.RHI.Static',
-                                            'Aurora.FrameBackend.Static', '3rdParty::rapidjson'}),
+            'Aurora.ShaderSchema.Static': ('core', {'Core', 'Aurora.ResourceData.Static', 'Aurora.RHI.Data.Static',
+                                                    '3rdParty::rapidjson'}),
+            'Aurora.Core.Static': ('core', {'Core', 'Aurora.ResourceData.Static', 'Aurora.ShaderSchema.Static',
+                                            'Aurora.RHI.Static', 'Aurora.FrameBackend.Static', '3rdParty::rapidjson'}),
             'Aurora.Pipeline.Static': ('pipeline', {'Core', 'Aurora.RHI.Static', 'Aurora.Core.Static'}),
-            'Aurora.Assets.Static': ('adaptor', {'Aurora.ResourceData.Static', 'Aurora.RHI.Data.Static',
-                                                 'Framework', 'Core'}),
+            'Aurora.Assets.Static': ('adaptor', {'Aurora.ResourceData.Static', 'Aurora.ShaderSchema.Static',
+                                                 'Aurora.RHI.Data.Static', 'Framework', 'Core'}),
             'Aurora.Adaptor.Static': ('adaptor', {'Aurora.Assets.Static', 'Aurora.WorldBridge.Interface',
                                                   'Aurora.Renderer.Interface', 'Aurora.Core.Static',
                                                   'Aurora.Pipeline.Static', 'Aurora.RHI.Static', 'Framework', 'Core'}),
@@ -451,9 +454,17 @@ file(WRITE "${CMAKE_BINARY_DIR}/static-modules.txt" "${modules}")
             'renderer/SceneBloom.cpp', 'renderer/SceneGi.cpp', 'renderer/SceneMedium.cpp',
             'renderer/ScenePostProcessSettings.cpp', 'renderer/SceneTsaa.cpp', 'renderer/SceneViewSettings.cpp',
         }
+        shader_schema_sources = {
+            'aurora/shader/ShaderRef.cpp', 'aurora/shader/ShaderVariant.cpp',
+            'aurora/shader/ShaderSourceBundle.cpp', 'aurora/shader/ShaderCompanion.cpp',
+            'aurora/shader/ShaderDistribution.cpp', 'aurora/shader/ShaderCacheCodec.cpp',
+            'aurora/shader/ShaderCacheStore.cpp', 'aurora/shader/ShaderFileSystem.cpp',
+            'aurora/shader/ShaderUsage.cpp', 'aurora/shader/GlobalVariantLayout.cpp',
+        }
         asset_sources = {
             'MeshAsset.cpp', 'SkinAsset.cpp', 'MaterialReflection.cpp',
             'assets/LodGroupAsset.cpp', 'assets/AuroraAssetReflection.cpp',
+            'assets/AuroraAssetToolExtensions.cpp',
         }
         expected = {}
         for layer, owner in (('core', 'Aurora.Core.Static'), ('pipeline', 'Aurora.Pipeline.Static'),
@@ -463,6 +474,8 @@ file(WRITE "${CMAKE_BINARY_DIR}/static-modules.txt" "${modules}")
                 rel = path.relative_to(source_root).as_posix()
                 if layer == 'core' and rel in resource_data_sources:
                     actual_owner = 'Aurora.ResourceData.Static'
+                elif layer == 'core' and rel in shader_schema_sources:
+                    actual_owner = 'Aurora.ShaderSchema.Static'
                 elif layer == 'adaptor' and rel in asset_sources:
                     actual_owner = 'Aurora.Assets.Static'
                 else:

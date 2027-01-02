@@ -9,6 +9,74 @@
     "exporter": "Optional offline interchange/export modules (excluded from game and product audit manifests).",
     "standalone": "Optional plugin or tool modules managed outside the core engine startup manifests."
   },
+  "shippingPolicy": {
+    "forbiddenRoles": [
+      "develop_runtime",
+      "builder",
+      "editor",
+      "exporter"
+    ],
+    "forbiddenModulePrefixes": [
+      "Mcp",
+      "SkyUsd",
+      "Sandbox"
+    ],
+    "forbiddenModuleSuffixes": [
+      ".Builder",
+      ".Builder.Module",
+      ".Build",
+      ".Editor"
+    ],
+    "forbiddenModuleContains": [
+      ".Builder.",
+      ".Editor."
+    ],
+    "forbiddenExtraModules": [
+      "AssetTool"
+    ],
+    "forbiddenThirdPartyBinaryPrefixes": [
+      "slang",
+      "dxcompiler",
+      "dxil"
+    ],
+    "forbiddenTools": [
+      "AssetTool",
+      "ShaderCookTool",
+      "ShaderHeaderTool",
+      "SkyMcpBridge",
+      "SandboxEditor",
+      "slangc",
+      "dxc"
+    ],
+    "devOnlyConfigs": [
+      "configs/modules_editor.json",
+      "configs/modules_asset_tool.json",
+      "configs/modules_asset_audit.json",
+      "configs/modules.json",
+      "configs/cook_targets.jsonc",
+      "configs/export_preset.schema.json",
+      "configs/shader_requirements.json"
+    ],
+    "forbiddenScopedManifests": [
+      "products/bundles.json",
+      "products/asset-roots.json",
+      "products/asset-closure.json",
+      "products/shaders/requirements.json",
+      "bundles.json",
+      "resource.meta",
+      "shader.meta"
+    ],
+    "harmonyOsExtraLibExcludes": [
+      "**/libslang*.so",
+      "**/libdxcompiler*.so",
+      "**/libdxil*.so",
+      "**/lib*.Builder*.so",
+      "**/libMcp*.so",
+      "**/libSkyUsd*.so",
+      "**/libSandbox*.so",
+      "**/lib*.Editor*.so"
+    ]
+  },
   "manifests": {
     "configs/modules_game.json": {
       "roles": [
