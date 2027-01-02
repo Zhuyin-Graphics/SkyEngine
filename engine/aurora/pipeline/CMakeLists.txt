@@ -41,9 +41,15 @@ if (SKY_BUILD_TEST)
             Aurora.ShaderCompiler.Static
             3rdParty::googletest
     )
-    # Shard heavy cross-target Slang compilation suite so each CTest process stays well within the 180s CI timeout.
+    # Split heavy cross-target Slang compilation suites so each CTest process stays well within the 180s CI timeout.
     add_test(NAME Aurora.PipelineTest
-        COMMAND Aurora.PipelineTest --gtest_filter=-ShaderTargets/*)
+        COMMAND Aurora.PipelineTest --gtest_filter=-ShaderTargets/*:Stage3BuiltinShaderSet3Test.*:ScenePostProcessTest.*:PipelineFullscreenDontCareTest.*)
+    add_test(NAME Aurora.PipelineTest.Stage3Shaders
+        COMMAND Aurora.PipelineTest --gtest_filter=Stage3BuiltinShaderSet3Test.*)
+    add_test(NAME Aurora.PipelineTest.PostProcessShaders
+        COMMAND Aurora.PipelineTest --gtest_filter=ScenePostProcessTest.*)
+    add_test(NAME Aurora.PipelineTest.FullscreenDontCare
+        COMMAND Aurora.PipelineTest --gtest_filter=PipelineFullscreenDontCareTest.*)
     foreach(SHARD_IDX RANGE 0 5)
         add_test(NAME Aurora.PipelineTest.ShaderTargets.${SHARD_IDX}
             COMMAND Aurora.PipelineTest --gtest_filter=ShaderTargets/*)
