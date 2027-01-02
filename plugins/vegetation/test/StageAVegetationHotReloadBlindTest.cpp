@@ -119,12 +119,6 @@ namespace {
     }
 
     class StageAVegetationHotReloadBlindTest : public ::testing::Test {
-    public:
-        static void SetUpTestSuite()
-        {
-            RegisterVegetationAssetType();
-        }
-
     protected:
         void SetUp() override
         {
