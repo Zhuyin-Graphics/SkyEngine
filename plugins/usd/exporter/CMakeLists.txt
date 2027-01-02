@@ -8,9 +8,9 @@ sky_add_library(TARGET SkyUsd.Exporter.Static STATIC
 )
 set_target_properties(SkyUsd.Exporter.Static PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-sky_add_library(TARGET SkyUsd.Exporter SHARED
+sky_add_module(TARGET SkyUsd.Exporter
     SOURCES module/UsdExporterModule.cpp
-    PRIVATE_LINK_LIBS SkyUsd.Exporter.Static SkyUsd.Core Framework
+    LINK_LIBS SkyUsd.Exporter.Static SkyUsd.Core Framework
 )
 
 if (SKY_BUILD_TEST)

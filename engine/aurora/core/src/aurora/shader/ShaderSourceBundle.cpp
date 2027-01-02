@@ -71,7 +71,11 @@ namespace sky::aurora {
         }
     } // namespace
 
-    bool LoadShaderSourceBundles(sky::IFileSystem &root, const std::string &owner, std::vector<ShaderSourceBundle> &bundles, std::string *error)
+    bool LoadShaderSourceBundles(sky::IFileSystem                      &root,
+                                 const std::string                     &owner,
+                                 std::vector<ShaderSourceBundle>       &bundles,
+                                 std::string                           *error,
+                                 const std::unordered_set<std::string> *existingOwners)
     {
         const auto fail = [&](std::string message) {
             if (error != nullptr) {
@@ -126,6 +130,9 @@ namespace sky::aurora {
             }
             auto found = inventories.find(next);
             if (found == inventories.end()) {
+                if (existingOwners != nullptr && next != owner && existingOwners->contains(next)) {
+                    continue;
+                }
                 return fail("Missing shader module dependency: " + next);
             }
             auto bundle = std::move(found->second);

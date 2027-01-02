@@ -184,6 +184,30 @@ namespace sky::editor {
         LOG_I("EditorRender", "Single renderer initialized; UI production stays on the host thread");
         return true;
     }
+    bool EditorRenderer::MergeProjectShaderBundle(const FileSystemPtr &shaderBundle, std::string &error)
+    {
+        error.clear();
+        if (!host.Get() || !shaderResources.sources) {
+            error = "Editor renderer is not initialized";
+            return false;
+        }
+        if (!shaderBundle) {
+            error = "Project shader bundle is unavailable";
+            return false;
+        }
+        const auto root = shaderBundle->CreateSubSystem("assets/shaders", false);
+        if (!root) {
+            error = "Project shader bundle is missing assets/shaders";
+            return false;
+        }
+        if (!shaderResources.sources->LoadBundles(*root, "", &error)) {
+            if (error.empty()) {
+                error = "Project shader bundle merge failed";
+            }
+            return false;
+        }
+        return true;
+    }
     bool EditorRenderer::SetSceneResources(std::shared_ptr<aurora::ISceneResourceSource> source)
     {
         if (started || sceneWorldBound || !host.Get() || !source || !previewSessions || !previewSessions->SetResources(source))

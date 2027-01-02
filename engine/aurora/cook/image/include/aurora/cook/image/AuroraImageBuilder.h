@@ -25,6 +25,7 @@ namespace sky::aurora {
         }
         std::string_view QueryType(const std::string &) const override;
         uint32_t         GetVersion() const override;
+        uint32_t         GetVersionForSettings(const Any &resolvedSettings) const override;
 
         bool IsPlatformDependent() const override
         {

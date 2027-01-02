@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace sky {
@@ -24,6 +25,9 @@ namespace sky::aurora {
     };
 
     bool IsShaderLogicalPath(const std::string &path);
-    bool
-    LoadShaderSourceBundles(sky::IFileSystem &root, const std::string &owner, std::vector<ShaderSourceBundle> &bundles, std::string *error = nullptr);
+    bool LoadShaderSourceBundles(sky::IFileSystem                      &root,
+                                 const std::string                     &owner,
+                                 std::vector<ShaderSourceBundle>       &bundles,
+                                 std::string                           *error          = nullptr,
+                                 const std::unordered_set<std::string> *existingOwners = nullptr);
 } // namespace sky::aurora

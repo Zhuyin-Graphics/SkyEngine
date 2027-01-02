@@ -32,6 +32,7 @@
 #include <rapidjson/document.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <limits>
 #include <string_view>
@@ -473,6 +474,42 @@ namespace sky {
             return true;
         }
 
+        bool ParseSpirvVersion(std::string_view text, uint32_t &outMajor, uint32_t &outMinor)
+        {
+            const size_t dot = text.find('.');
+            if (dot == std::string_view::npos || dot == 0u || dot + 1u >= text.size()) {
+                return false;
+            }
+            const auto parsePart = [](std::string_view part, uint32_t &out) {
+                if (part.empty()) {
+                    return false;
+                }
+                for (const char c : part) {
+                    if (c < '0' || c > '9') {
+                        return false;
+                    }
+                }
+                uint32_t value       = 0;
+                const auto [ptr, ec] = std::from_chars(part.data(), part.data() + part.size(), value, 10);
+                if (ec != std::errc{} || ptr != part.data() + part.size()) {
+                    return false;
+                }
+                out = value;
+                return true;
+            };
+            uint32_t major = 0;
+            uint32_t minor = 0;
+            if (!parsePart(text.substr(0, dot), major) || !parsePart(text.substr(dot + 1u), minor)) {
+                return false;
+            }
+            if (major == 0u || major > 99u || minor >= 100u) {
+                return false;
+            }
+            outMajor = major;
+            outMinor = minor;
+            return true;
+        }
+
         ProductStatus ResolveShaderTargets(const ShaderUsageEmitOptions &options,
                                            const ExportPreset           &preset,
                                            bool                          hasPreset,
@@ -481,8 +518,9 @@ namespace sky {
         {
             asset_tool::ResolvedTargetAndShaders resolved;
             std::string                          resolveErr;
-            if (!asset_tool::ResolveEffectiveTargetAndShaders(options.engineDir, options.projectDir, "", options.platform, options.presetName,
-                                                              options.shaderTargets, resolved, resolveErr, hasPreset ? &preset : nullptr)) {
+            if (!asset_tool::ResolveEffectiveTargetAndShaders(options.engineDir, options.projectDir, options.target, options.platform,
+                                                              options.presetName, options.shaderTargets, resolved, resolveErr,
+                                                              hasPreset ? &preset : nullptr)) {
                 return asset_tool::Invalid(resolveErr);
             }
             const std::string &platformStr = resolved.platform;
@@ -501,6 +539,16 @@ namespace sky {
                     return asset_tool::Invalid("duplicate shader target: " + tName);
                 }
                 aurora::ShaderTargetEnvironment env = aurora::DefaultShaderEnvironment(tEnum, outPlatform);
+                if (tEnum == aurora::ShaderTarget::SPIRV && !resolved.spirv.empty()) {
+                    uint32_t major = 0;
+                    uint32_t minor = 0;
+                    if (!ParseSpirvVersion(resolved.spirv, major, minor)) {
+                        return asset_tool::Invalid("invalid shader.spirv version '" + resolved.spirv + "' for target '" + resolved.canonicalTarget +
+                                                   "'");
+                    }
+                    env.profile        = "spirv_" + std::to_string(major) + "_" + std::to_string(minor);
+                    env.minimumVersion = major * 10000u + minor * 100u;
+                }
                 if (hasPreset) {
                     for (const auto &ov : preset.shaderEnvironments) {
                         if (ov.target != tName) {

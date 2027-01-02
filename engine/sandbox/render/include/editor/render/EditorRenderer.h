@@ -112,6 +112,8 @@ namespace sky::editor {
                   bool                 withPreview  = true,
                   aurora::VulkanConfig vulkan       = {},
                   FileSystemPtr        shaderBundle = {});
+        // Transactionally merges project shader bundles into shared shaderResources.sources after Init (e.g. Hub open).
+        bool MergeProjectShaderBundle(const FileSystemPtr &shaderBundle, std::string &error);
         void Start();
         void Tick(float delta);
         void Shutdown();

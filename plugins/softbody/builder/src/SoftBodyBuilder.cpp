@@ -2,6 +2,7 @@
 
 #include <framework/asset/AssetDataBase.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/asset/CookConfig.h>
 #include <framework/asset/SourceSnapshot.h>
 #include <softbody/assets/SoftBodyAsset.h>
 #include <softbody/assets/SoftBodyRecipe.h>
@@ -10,6 +11,31 @@
 #include <map>
 
 namespace sky::softbody {
+    bool SoftBodyBuilder::AppendExtraCookKeyBytes(const CookConfig     &config,
+                                                  const std::string    &target,
+                                                  const Any            &resolvedSettings,
+                                                  std::vector<uint8_t> &out) const
+    {
+        (void)resolvedSettings;
+        if (target.empty() || config.Empty() || config.FindTarget(target) == nullptr) {
+            return false;
+        }
+        std::string mergedMeshJson;
+        std::string err;
+        if (!config.ResolveMergedDomainJson(target, "mesh", mergedMeshJson, &err)) {
+            return false;
+        }
+        const auto appendText = [&out](std::string_view text) {
+            out.reserve(out.size() + text.size());
+            for (const char ch : text) {
+                out.push_back(static_cast<uint8_t>(ch));
+            }
+        };
+        appendText("mesh:");
+        appendText(mergedMeshJson);
+        return true;
+    }
+
     std::string_view SoftBodyBuilder::QueryType(const std::string &extension) const
     {
         return extension == ".softbodyrig" ? SOFT_BODY_ASSET_TYPE : std::string_view{};

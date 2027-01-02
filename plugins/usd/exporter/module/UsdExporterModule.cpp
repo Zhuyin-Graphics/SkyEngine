@@ -36,4 +36,4 @@ namespace sky::usd {
 
 } // namespace sky::usd
 
-REGISTER_MODULE(sky::usd::UsdExporterModule)
+REGISTER_MODULE_TAGGED(sky::usd::UsdExporterModule)

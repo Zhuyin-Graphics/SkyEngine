@@ -276,6 +276,7 @@
       "buildOption": "SKY_BUILD_SOFTBODY",
       "dependencies": [
         "SoftBody.Assets",
+        "SoftBody.Builder",
         "Aurora.Render.Editor"
       ]
     },

@@ -317,7 +317,8 @@ namespace {
             shaderUsageOptions.projectDir      = projectPath;
             shaderUsageOptions.engineDir       = enginePath;
             shaderUsageOptions.outputUsagePath = emitShaderUsagePath;
-            shaderUsageOptions.platform        = !platformName.empty() ? platformName : targetName;
+            shaderUsageOptions.target          = result.count("target") != 0u ? targetName : std::string{};
+            shaderUsageOptions.platform        = platformName;
             if (result.count("cooked") != 0u) {
                 shaderUsageOptions.cookedDir = result["cooked"].as<std::string>();
                 packOptions.cookedDir        = result["cooked"].as<std::string>();

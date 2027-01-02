@@ -262,9 +262,16 @@ namespace sky::aurora {
         if (bundles.contains(owner)) {
             return Fail(error, "Shader owner already registered: " + owner);
         }
-        if (!LoadShaderSourceBundles(root, owner, loaded, error)) {
+        std::unordered_set<std::string> existingOwners;
+        existingOwners.reserve(bundles.size());
+        for (const auto &[existingOwner, existingBundle] : bundles) {
+            (void)existingBundle;
+            existingOwners.insert(existingOwner);
+        }
+        if (!LoadShaderSourceBundles(root, owner, loaded, error, &existingOwners)) {
             return false;
         }
+        const bool hadLoaded = !loaded.empty();
         for (auto &bundle : loaded) {
             Normalize(bundle);
             const auto found = bundles.find(bundle.owner);
@@ -273,6 +280,9 @@ namespace sky::aurora {
             }
         }
         std::erase_if(loaded, [&](const auto &bundle) { return bundles.contains(bundle.owner); });
+        if (owner.empty() && loaded.empty()) {
+            return Fail(error, hadLoaded ? "Shader bundle owners already registered" : "Shader source inventory declares no modules");
+        }
         return AddBundles(loaded, error);
     }
 

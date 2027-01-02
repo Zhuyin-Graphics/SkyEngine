@@ -128,6 +128,22 @@ namespace sky::aurora {
             return data.receiveShadow;
         }
 
+        // Non-blocking polling accessors for render-bridge evaluation; never invoke SyncLodGroupBlocking() or BlockUntilLoaded().
+        ComponentPreparation PollLodGroupNonBlocking(std::string *outError = nullptr) const
+        {
+            return PollLodGroupAsync(outError);
+        }
+        const Asset<sky::aurora::LodGroup> *TryGetLodGroupAssetNonBlocking() const
+        {
+            PollLodGroupAsync();
+            return (retainedAsset && retainedAsset->IsLoaded()) ? retainedAsset.get() : nullptr;
+        }
+        AssetLoadError GetLodGroupLoadErrorNonBlocking() const
+        {
+            PollLodGroupAsync();
+            return syncFailed ? syncLoadError : lodGroupSlot.GetLastError();
+        }
+
         // Direct synchronous accessors ensure ready/error state immediately while keeping PrepareForWorld non-blocking.
         Asset<sky::aurora::LodGroup> *GetLodGroupAsset() const
         {

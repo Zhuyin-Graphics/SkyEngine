@@ -1064,11 +1064,16 @@ namespace sky {
 
                 std::vector<uint8_t> canonicalSettingsBytes;
                 (void)builder->SerializeCanonicalSettings(resolvedSettings, canonicalSettingsBytes);
+                if (!builder->AppendExtraCookKeyBytes(cookCfg, target, resolvedSettings, canonicalSettingsBytes)) {
+                    const std::string extraErr = "Failed to compute extra cook key inputs for target '" + target + "'";
+                    failSource(uuid, isRequested, extraErr, snap->source->path.GetStr() + ": " + extraErr);
+                    continue;
+                }
 
                 CookKeyInput keyIn;
                 keyIn.sourceUuid             = uuid;
                 keyIn.builderId              = snap->source->ext;
-                keyIn.builderVersion         = builder->GetVersion();
+                keyIn.builderVersion         = builder->GetVersionForSettings(resolvedSettings);
                 keyIn.isPlatformDependent    = builder->IsPlatformDependent();
                 keyIn.target                 = target;
                 keyIn.compressProducts       = compressProducts;

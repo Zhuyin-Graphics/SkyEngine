@@ -1004,6 +1004,13 @@ namespace sky::editor {
             }
             return;
         }
+        if (!project.resourceModules.empty()) {
+            FileSystemPtr shaderBundle;
+            std::string   shaderError;
+            if (!StageProjectShaderBundle(project, shaderBundle, shaderError) || !renderer.MergeProjectShaderBundle(shaderBundle, shaderError)) {
+                LOG_E(TAG, "Project shaders unavailable; using editor shader resources: %s", shaderError.c_str());
+            }
+        }
         if (!BuildEditor(message)) {
             projectLock.Release();
             if (hubView != nullptr) {
