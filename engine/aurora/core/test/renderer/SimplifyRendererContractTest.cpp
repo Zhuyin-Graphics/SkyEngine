@@ -389,8 +389,6 @@ namespace sky::aurora {
 
         static_assert(HasOnRetired<IRenderStageContributor>);
         static_assert(!HasOnDeviceReset<IRenderStageContributor>);
-        static_assert(HasOnRetired<ISceneRenderExtension>);
-        static_assert(!HasOnDeviceReset<ISceneRenderExtension>);
         static_assert(HasOnRetired<IFrameGraphFeature>);
         static_assert(!HasOnDeviceReset<IFrameGraphFeature>);
 

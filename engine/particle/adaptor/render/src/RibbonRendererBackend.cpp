@@ -4,8 +4,8 @@
 #include "ParticleRibbonPass.h"
 
 #include <algorithm>
-#include <aurora/pipeline/SceneBlackboard.h>
 #include <aurora/renderer/PassResourceBindings.h>
+#include <aurora/renderer/SceneMedium.h>
 #include <cmath>
 #include <particle/ParticleGpuLayout.h>
 #include <particle/ParticleState.h>
@@ -42,8 +42,7 @@ namespace sky::particle {
         ++frameCounter;
         std::erase_if(emitterTrails, [&](const auto &kv) { return frameCounter - kv.second.lastSeenFrame > 180u; });
 
-        return PrepareParticleShaders(context, files, "particle/ParticleRibbonRender.slang", "Particle ribbon shader sources are unavailable",
-                                      needReactive, ribbonShader, reactiveShader);
+        return PrepareParticleShaders(context, files, "particle/ParticleRibbonRender.slang", needReactive, ribbonShader, reactiveShader);
     }
 
     aurora::FrameOperationResult RibbonRendererBackend::EncodeDraw(aurora::FrameGraphBuildContext      &context,
@@ -240,28 +239,22 @@ namespace sky::particle {
             segmentsRange = std::get<aurora::RasterBufferRange>(uploadedSegs);
         }
 
-        auto sceneToLogical = aurora::RenderIdentityMatrix();
-        sceneToLogical.v[5] = -1.f;
-
         shared::ParticleRibbonParams params{};
-        params.viewProjection = target->logicalToClip * sceneToLogical * stage.view.view.projection * stage.view.view.view;
+        params.viewProjection = stage.logicalToClip * stage.sceneToLogical * stage.view.view.projection * stage.view.view.view;
         const auto viewInv    = stage.view.view.view.Inverse();
         params.cameraRight    = {viewInv.v[0], viewInv.v[1], viewInv.v[2], 0.f};
         params.cameraUp       = {viewInv.v[4], viewInv.v[5], viewInv.v[6], 0.f};
         params.cameraPosition = {viewInv.v[12], viewInv.v[13], viewInv.v[14], stage.view.view.projection.v[15] != 0.f ? 1.f : 0.f};
 
-        const auto *bb             = aurora::BlackboardFromStageContext(stage);
-        const auto  fog            = (bb && bb->medium) ? *bb->medium : aurora::SceneHeightFog{};
-        const auto  mediumLighting = bb ? bb->mediumLighting : aurora::SceneMediumLightingResources{};
+        const auto  fog            = stage.medium.medium ? *stage.medium.medium : aurora::SceneHeightFog{};
+        const auto &mediumLighting = stage.medium.lighting;
         params.medium              = {fog.extinction, fog.baseHeight, 1.f / fog.scaleHeight, fog.maxDistance};
         params.mediumColor         = {fog.color.x, fog.color.y, fog.color.z,
                               renderer.blend == ParticleBlendMode::ALPHA           ? 0.f
                                       : renderer.blend == ParticleBlendMode::PREMULTIPLIED ? 1.f
                                                                                            : 2.f};
         params.ribbonParams        = {faceCamera ? 1.f : 0.f, 0.f, 0.f, 0.f};
-        const float preExp         = bb ? bb->frameExposure.preExposure : stage.preExposure;
-        const float invPreExp      = bb ? bb->frameExposure.invPreExposure : stage.invPreExposure;
-        params.exposure            = {preExp, invPreExp, 0.f, 0.f};
+        params.exposure            = {stage.preExposure, stage.invPreExposure, 0.f, 0.f};
         const auto volume          = aurora::PackSceneMedium(fog);
         std::copy(volume.begin(), volume.end(), params.volume);
 

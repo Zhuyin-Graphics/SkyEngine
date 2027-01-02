@@ -3,7 +3,7 @@
 //
 #pragma once
 
-#include <aurora/pipeline/SceneMediumLayout.h>
+#include <aurora/renderer/SceneMediumLayout.h>
 #include <aurora/shader/SharedShader.h>
 
 #define WEATHER_ENVIRONMENT_FIELDS(F, A, T)                                                                                                          \

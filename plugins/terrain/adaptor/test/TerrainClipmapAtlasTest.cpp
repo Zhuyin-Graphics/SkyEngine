@@ -14,6 +14,7 @@
 #include <terrain/adaptor/TerrainAtlasManager.h>
 #include <terrain/adaptor/TerrainClipmap.h>
 #include <terrain/adaptor/TerrainRenderFeature.h>
+#include <terrain/adaptor/TerrainRenderSource.h>
 
 #include <cmath>
 #include <cstring>

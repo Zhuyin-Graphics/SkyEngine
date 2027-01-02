@@ -145,6 +145,7 @@ namespace sky::aurora {
 
     private:
         friend class FrameComposer;
+        friend class FrameGraphBuildContext;
         FramePersistentBuffer(BufferHandle                value,
                               Buffer::Descriptor          desc,
                               std::shared_ptr<const void> ownerToken,
@@ -367,6 +368,19 @@ namespace sky::aurora {
             (void)finalState;
             return FrameError{FrameErrorCode::UNSUPPORTED, "Persistent feature buffer import is unavailable"};
         }
+
+    protected:
+        static FramePersistentBuffer MakePersistentBuffer(BufferHandle                value,
+                                                          Buffer::Descriptor          desc,
+                                                          std::shared_ptr<const void> ownerToken   = {},
+                                                          std::shared_ptr<const void> borrowPin    = {},
+                                                          const IRenderBackend       *backendOwner = nullptr,
+                                                          const IFrameContext        *contextOwner = nullptr,
+                                                          std::weak_ptr<const void>   anchorOwner  = {})
+        {
+            return FramePersistentBuffer(value, desc, std::move(ownerToken), std::move(borrowPin), backendOwner, contextOwner,
+                                         std::move(anchorOwner));
+        }
     };
 
     // Base wrapper that forwards all FrameGraphBuildContext calls so restricted views only override intercepted ops.
@@ -561,83 +575,9 @@ namespace sky::aurora {
         {
             return FrameOperationComplete{};
         }
-        virtual FrameOperationResult WritePersistentBuffer(BufferHandle, uint64_t offset, std::span<const std::byte>)
-        {
-            (void)offset;
-            return FrameError{FrameErrorCode::UNSUPPORTED, "Persistent host buffer writes are unavailable"};
-        }
-        virtual std::optional<BackendBufferDesc> GetBufferDesc(BufferHandle) const noexcept
-        {
-            return {};
-        }
     };
 
-    // Borrowed for the callback only; scene color/depth are owned by the scene feature.
     enum class SceneTemporalResponse : uint8_t { UNKNOWN, STABLE, REACTIVE, END };
-    struct SceneRenderStageContext {
-        const PreparedViewData &view;
-        GraphImageHandle        color;
-        GraphImageHandle        depth{};
-        Extent2D                extent{};
-        GraphImageHandle        temporalResponse;
-        void                   *blackboard            = nullptr;
-        float                   preExposure           = 1.f;
-        float                   invPreExposure        = 1.f;
-        bool                    sceneMediumPassActive = false;
-    };
-
-    class IRenderStageContributor;
-
-    class ISceneRenderExtension {
-    public:
-        virtual ~ISceneRenderExtension() = default;
-        virtual IRenderStageContributor *AsStageContributor() noexcept
-        {
-            return nullptr;
-        }
-        // Zero-RTTI capability query for pipeline-level extension interfaces (e.g. ISceneMediumProvider).
-        virtual const void *QueryExtensionInterface(SceneExtensionTypeId interfaceId) const noexcept
-        {
-            (void)interfaceId;
-            return nullptr;
-        }
-        virtual Name     GetName() const = 0;
-        virtual uint32_t GetOrder() const
-        {
-            return 0;
-        }
-        virtual bool RequiresDepth() const
-        {
-            return true;
-        }
-        virtual bool RequiresSampledDepth() const
-        {
-            return false;
-        }
-        virtual bool SupportsReverseDepth() const
-        {
-            return false;
-        }
-        virtual SceneTemporalResponse GetTemporalResponse() const
-        {
-            return SceneTemporalResponse::UNKNOWN;
-        }
-        virtual FrameOperationResult Prepare(FrameFeaturePrepareContext &)
-        {
-            return FrameOperationComplete{};
-        }
-        virtual std::optional<RendererError> Validate(const FrameExtensionPayload &) const = 0;
-        // Loaded scene attachments only; must not clear or retain borrowed state.
-        virtual FrameOperationResult Build(FrameGraphBuildContext &, const SceneRenderStageContext &, const FrameExtensionPayload &) = 0;
-        // Reads final current scene HDR after all color contributors, before temporal resolve/exposure/display.
-        virtual FrameOperationResult MeasureSceneColor(FrameGraphBuildContext &, const SceneRenderStageContext &, const FrameExtensionPayload &)
-        {
-            return FrameOperationComplete{};
-        }
-        virtual void OnRetired()
-        {
-        }
-    };
 
     // Registration/removal is coordinator-owned; unload waits for all plan CPU/GPU borrowers.
     class IFrameGraphFeature {

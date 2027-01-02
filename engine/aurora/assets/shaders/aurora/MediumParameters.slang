@@ -1,7 +1,7 @@
 #ifndef AURORA_MEDIUM_PARAMETERS
 #define AURORA_MEDIUM_PARAMETERS
 #include <aurora/HeightFog.slang>
-#include <aurora/pipeline/SceneMediumLayout.slangh>
+#include <aurora/renderer/SceneMediumLayout.slangh>
 
 // Local shader view only; SceneMediumLayout owns the packed uniform slots.
 // Lengths are world meters. Decode copies packed values without conversion or normalization.

@@ -6,7 +6,6 @@
 
 #include "VegetationCullPass.h"
 #include "VegetationPass.h"
-#include <aurora/pipeline/SceneBlackboard.h>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <aurora/shader/ShaderTechnique.h>
 #include <core/logger/Logger.h>
@@ -15,15 +14,14 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
-#include <set>
 #include <span>
 
 static const char *TAG = "VegetationRender";
 
 namespace sky::vegetation {
     namespace {
-        constexpr uint32_t                     kMaxPayloadCells     = 4096u;
-        constexpr uint32_t                     kMaxInstancesPerCell = 65536u;
+        constexpr uint32_t kMaxPayloadCells     = 4096u;
+        constexpr uint32_t kMaxInstancesPerCell = 65536u;
         constexpr aurora::SceneExtensionTypeId kVegetationViewStageSlotId =
             aurora::MakeSceneExtensionTypeId("sky::vegetation::VegetationViewStageState");
 
@@ -79,38 +77,6 @@ namespace sky::vegetation {
             return {};
         }
 
-        std::variant<aurora::FrameError, aurora::ShaderHandle> CompileRasterProgram(aurora::FrameFeaturePrepareContext &context,
-                                                                                    const aurora::ShaderResources      &files,
-                                                                                    aurora::API                         backend,
-                                                                                    const char                         *relPath,
-                                                                                    const char                         *vsEntry,
-                                                                                    const char                         *fsEntry)
-        {
-            aurora::ShaderTechnique tech;
-            tech.vertex         = {.relativePath = relPath, .entry = vsEntry};
-            tech.fragment       = {.relativePath = relPath, .entry = fsEntry};
-            const auto compiled = aurora::CompileShaderTechnique(files, backend, tech);
-            if (const auto *err = std::get_if<aurora::RendererError>(&compiled)) {
-                return aurora::FrameError{aurora::FrameErrorCode::COMPILE_FAILED, err->message};
-            }
-            return context.CreateShader(std::get<aurora::RenderTechniqueData>(compiled));
-        }
-
-        std::variant<aurora::FrameError, aurora::ShaderHandle> CompileComputeProgram(aurora::FrameFeaturePrepareContext &context,
-                                                                                     const aurora::ShaderResources      &files,
-                                                                                     aurora::API                         backend,
-                                                                                     const char                         *relPath,
-                                                                                     const char                         *csEntry)
-        {
-            aurora::ShaderTechnique tech;
-            tech.compute        = {.relativePath = relPath, .entry = csEntry};
-            const auto compiled = aurora::CompileShaderTechnique(files, backend, tech);
-            if (const auto *err = std::get_if<aurora::RendererError>(&compiled)) {
-                return aurora::FrameError{aurora::FrameErrorCode::COMPILE_FAILED, err->message};
-            }
-            return context.CreateShader(std::get<aurora::RenderTechniqueData>(compiled));
-        }
-
         uint64_t NextBufferCapacity(uint64_t needed, uint64_t minCap) noexcept
         {
             uint64_t cap = std::max(needed, minCap);
@@ -119,8 +85,8 @@ namespace sky::vegetation {
         }
     } // namespace
 
-    std::variant<aurora::RendererError, aurora::FrameExtensionPayload> EncodeVegetationRenderSnapshot(VegetationRenderSnapshot snapshot,
-                                                                                                      aurora::ViewportId       output)
+    std::variant<aurora::RendererError, aurora::FrameExtensionPayload>
+    EncodeVegetationRenderSnapshot(VegetationRenderSnapshot snapshot, aurora::ViewportId output)
     {
         if (!output.IsValid()) {
             return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT, "Vegetation payload requires valid output"};
@@ -140,7 +106,8 @@ namespace sky::vegetation {
         return payload;
     }
 
-    std::variant<aurora::RendererError, aurora::FrameExtensionPayload> EncodeVegetationViewportUnbind(aurora::ViewportId output)
+    std::variant<aurora::RendererError, aurora::FrameExtensionPayload>
+    EncodeVegetationViewportUnbind(aurora::ViewportId output)
     {
         if (!output.IsValid()) {
             return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT, "Vegetation unbind payload requires valid output"};
@@ -154,7 +121,8 @@ namespace sky::vegetation {
         return payload;
     }
 
-    std::variant<aurora::RendererError, const VegetationRenderSnapshot *> DecodeVegetationRenderPayload(const aurora::FrameExtensionPayload &payload)
+    std::variant<aurora::RendererError, const VegetationRenderSnapshot *>
+    DecodeVegetationRenderPayload(const aurora::FrameExtensionPayload &payload)
     {
         if (payload.feature != Name("vegetation")) {
             return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, "Unexpected vegetation payload feature name"};
@@ -171,7 +139,8 @@ namespace sky::vegetation {
             return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, "Vegetation payload requires a typed snapshot"};
         }
         if (!payload.bytes.empty()) {
-            return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, "Vegetation snapshot payload must not carry trailing wire bytes"};
+            return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET,
+                                         "Vegetation snapshot payload must not carry trailing wire bytes"};
         }
         const auto *typed = aurora::CastExtensionSnapshot<VegetationFrameSnapshot>(payload.snapshot);
         if (!typed) {
@@ -179,7 +148,8 @@ namespace sky::vegetation {
         }
         if (typed->unbindViewport) {
             if (typed->data.worldId || !typed->data.addedOrUpdated.empty() || !typed->data.removed.empty() || !typed->data.interactors.empty()) {
-                return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT, "Vegetation unbind payload must carry empty world data"};
+                return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
+                                             "Vegetation unbind payload must carry empty world data"};
             }
             return &typed->data;
         }
@@ -206,22 +176,17 @@ namespace sky::vegetation {
         bool                                      hasDrawable     = false;
     };
 
-    VegetationRenderFeature::VegetationRenderFeature(aurora::ShaderResources resources) : files(std::move(resources))
-    {
-    }
+    VegetationRenderFeature::VegetationRenderFeature(aurora::ShaderResources resources) : files(std::move(resources)) {}
 
     VegetationRenderFeature::~VegetationRenderFeature() = default;
 
     bool VegetationRenderFeature::WantsBuildWithoutPayload(aurora::ViewportId output) const noexcept
     {
-        if (!output.IsValid()) {
+        const auto worldId = viewportTracker.FindWorld(output);
+        if (!worldId) {
             return false;
         }
-        const auto vpIt = viewportWorlds.find({output.index, output.generation});
-        if (vpIt == viewportWorlds.end()) {
-            return false;
-        }
-        const auto wIt = worlds.find(vpIt->second);
+        const auto wIt = worlds.find(*worldId);
         return wIt != worlds.end() && wIt->second.cells.GetResidentCellCount() > 0u;
     }
 
@@ -243,42 +208,23 @@ namespace sky::vegetation {
         if (foliageShader.IsValid() && depthShader.IsValid() && (!needGpuCull || gpuCullReady)) {
             return aurora::FrameOperationComplete{};
         }
-        if (files.mode == aurora::ShaderResourceMode::DEVELOPMENT && !files.sources) {
-            return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Vegetation shader sources are unavailable"};
+
+        aurora::ShaderTechnique foliageTech{};
+        foliageTech.vertex   = {.relativePath = "vegetation/VegetationFoliage.slang", .entry = "VSMain"};
+        foliageTech.fragment = {.relativePath = "vegetation/VegetationFoliage.slang", .entry = "FSMain"};
+        aurora::ShaderTechnique depthTech{};
+        depthTech.vertex   = {.relativePath = "vegetation/VegetationFoliage.slang", .entry = "VSMain"};
+        depthTech.fragment = {.relativePath = "vegetation/VegetationFoliage.slang", .entry = "FSDepth"};
+
+        const std::array<aurora::ShaderBatchEntry, 2> rasterBatch = {{
+            {foliageTech, &foliageShader, true},
+            {depthTech, &depthShader, true},
+        }};
+        if (const auto res = aurora::PrepareShaderBatch(context, files, rasterBatch);
+            std::holds_alternative<aurora::FrameError>(res)) {
+            return res;
         }
-        const auto           info = context.GetRendererInfo();
-        aurora::ShaderHandle newFoliage;
-        aurora::ShaderHandle newDepth;
-        const auto           cleanupRaster = [&]() {
-            if (newFoliage.IsValid()) {
-                (void)context.DestroyShader(newFoliage);
-            }
-            if (newDepth.IsValid()) {
-                (void)context.DestroyShader(newDepth);
-            }
-        };
-        if (!foliageShader.IsValid()) {
-            auto compiled = CompileRasterProgram(context, files, info.backend, "vegetation/VegetationFoliage.slang", "VSMain", "FSMain");
-            if (const auto *err = std::get_if<aurora::FrameError>(&compiled)) {
-                cleanupRaster();
-                return *err;
-            }
-            newFoliage = std::get<aurora::ShaderHandle>(compiled);
-        }
-        if (!depthShader.IsValid()) {
-            auto compiled = CompileRasterProgram(context, files, info.backend, "vegetation/VegetationFoliage.slang", "VSMain", "FSDepth");
-            if (const auto *err = std::get_if<aurora::FrameError>(&compiled)) {
-                cleanupRaster();
-                return *err;
-            }
-            newDepth = std::get<aurora::ShaderHandle>(compiled);
-        }
-        if (newFoliage.IsValid()) {
-            foliageShader = newFoliage;
-        }
-        if (newDepth.IsValid()) {
-            depthShader = newDepth;
-        }
+
         if (needGpuCull && !gpuCullUnavailable && (!cullResetShader.IsValid() || !cullPopulateShader.IsValid())) {
             if (cullResetShader.IsValid()) {
                 (void)context.DestroyShader(cullResetShader);
@@ -288,186 +234,99 @@ namespace sky::vegetation {
                 (void)context.DestroyShader(cullPopulateShader);
                 cullPopulateShader = {};
             }
-            auto rCompiled = CompileComputeProgram(context, files, info.backend, "vegetation/VegetationCull.slang", "CSResetVegetationArgs");
-            if (const auto *err = std::get_if<aurora::FrameError>(&rCompiled)) {
-                LOG_W(TAG, "Vegetation GPU cull reset shader unavailable (%s); falling back to CPU culling", err->message.c_str());
+            aurora::ShaderTechnique resetTech{};
+            resetTech.compute = {.relativePath = "vegetation/VegetationCull.slang", .entry = "CSResetVegetationArgs"};
+            aurora::ShaderTechnique populateTech{};
+            populateTech.compute = {.relativePath = "vegetation/VegetationCull.slang", .entry = "CSPopulateAndCullVegetation"};
+
+            const std::array<aurora::ShaderBatchEntry, 2> cullBatch = {{
+                {resetTech, &cullResetShader, true},
+                {populateTech, &cullPopulateShader, true},
+            }};
+            if (const auto res = aurora::PrepareShaderBatch(context, files, cullBatch);
+                const auto *err = std::get_if<aurora::FrameError>(&res)) {
+                LOG_W(TAG, "Vegetation GPU cull shaders unavailable (%s); falling back to CPU culling", err->message.c_str());
                 gpuCullUnavailable = true;
-            } else {
-                const auto resetHandle = std::get<aurora::ShaderHandle>(rCompiled);
-                auto       pCompiled =
-                    CompileComputeProgram(context, files, info.backend, "vegetation/VegetationCull.slang", "CSPopulateAndCullVegetation");
-                if (const auto *err2 = std::get_if<aurora::FrameError>(&pCompiled)) {
-                    (void)context.DestroyShader(resetHandle);
-                    LOG_W(TAG, "Vegetation GPU cull populate shader unavailable (%s); falling back to CPU culling", err2->message.c_str());
-                    gpuCullUnavailable = true;
-                } else {
-                    cullResetShader    = resetHandle;
-                    cullPopulateShader = std::get<aurora::ShaderHandle>(pCompiled);
-                }
             }
         }
         return aurora::FrameOperationComplete{};
     }
 
-    void VegetationRenderFeature::DestroyTierMeshes(aurora::FrameFeaturePrepareContext &context)
+    bool VegetationRenderFeature::HasCachedTierMeshes() const noexcept
     {
-        if (nearVertexBuffer.IsValid()) {
-            (void)context.DestroyPersistentBuffer(nearVertexBuffer);
-            nearVertexBuffer = {};
-        }
-        if (nearIndexBuffer.IsValid()) {
-            (void)context.DestroyPersistentBuffer(nearIndexBuffer);
-            nearIndexBuffer = {};
-        }
-        if (farVertexBuffer.IsValid()) {
-            (void)context.DestroyPersistentBuffer(farVertexBuffer);
-            farVertexBuffer = {};
-        }
-        if (farIndexBuffer.IsValid()) {
-            (void)context.DestroyPersistentBuffer(farIndexBuffer);
-            farIndexBuffer = {};
-        }
-        nearVertexBytes = 0u;
-        nearIndexBytes  = 0u;
-        nearIndexCount  = 0u;
-        farVertexBytes  = 0u;
-        farIndexBytes   = 0u;
-        farIndexCount   = 0u;
-        meshesDirty     = true;
-        meshesCommitted = false;
-        meshesPendingUploadSeq.reset();
+        return !cachedNearMesh.vertices.empty() && !cachedNearMesh.indices.empty() && !cachedFarMesh.vertices.empty() &&
+               !cachedFarMesh.indices.empty();
+    }
+
+    void VegetationRenderFeature::ResetTierMeshes()
+    {
+        nearVertexBuffer.Reset();
+        nearIndexBuffer.Reset();
+        farVertexBuffer.Reset();
+        farIndexBuffer.Reset();
+        nearIndexCount = 0u;
+        farIndexCount  = 0u;
         cachedNearMesh = {};
         cachedFarMesh  = {};
     }
 
-    aurora::FrameOperationResult VegetationRenderFeature::EnsureTierMeshes(aurora::FrameFeaturePrepareContext &context)
+    void VegetationRenderFeature::PrepareTierMeshData()
     {
-        if (nearVertexBuffer.IsValid() && nearIndexBuffer.IsValid() && farVertexBuffer.IsValid() && farIndexBuffer.IsValid()) {
-            return aurora::FrameOperationComplete{};
+        if (HasCachedTierMeshes()) {
+            return;
         }
-
-        VegetationMeshData nextNear = BuildNearFoliageTuftMesh();
-        VegetationMeshData nextFar  = BuildFarBillboardPatchMesh();
-
-        const uint64_t nextNearVbBytes = static_cast<uint64_t>(nextNear.vertices.size()) * sizeof(VegetationVertex);
-        const uint64_t nextNearIbBytes = static_cast<uint64_t>(nextNear.indices.size()) * sizeof(uint32_t);
-        const uint64_t nextFarVbBytes  = static_cast<uint64_t>(nextFar.vertices.size()) * sizeof(VegetationVertex);
-        const uint64_t nextFarIbBytes  = static_cast<uint64_t>(nextFar.indices.size()) * sizeof(uint32_t);
-
-        aurora::BufferHandle newNearVb, newNearIb, newFarVb, newFarIb;
-        auto                 cleanupNew = [&]() {
-            if (newNearVb.IsValid()) {
-                (void)context.DestroyPersistentBuffer(newNearVb);
-            }
-            if (newNearIb.IsValid()) {
-                (void)context.DestroyPersistentBuffer(newNearIb);
-            }
-            if (newFarVb.IsValid()) {
-                (void)context.DestroyPersistentBuffer(newFarVb);
-            }
-            if (newFarIb.IsValid()) {
-                (void)context.DestroyPersistentBuffer(newFarIb);
-            }
-        };
-
-        auto makePersistent = [&](uint64_t size, aurora::BufferUsageFlags usage, aurora::BufferHandle &dst) -> aurora::FrameOperationResult {
-            aurora::Buffer::Descriptor desc;
-            desc.size    = NextBufferCapacity(size, 256u);
-            desc.memory  = aurora::MemoryType::GPU_ONLY;
-            desc.usage   = usage | aurora::BufferUsageFlagBit::TRANSFER_DST;
-            auto created = context.CreatePersistentBuffer(desc);
-            if (const auto *err = std::get_if<aurora::FrameError>(&created)) {
-                return *err;
-            }
-            dst = std::get<aurora::BufferHandle>(created);
-            return aurora::FrameOperationComplete{};
-        };
-
-        if (const auto r = makePersistent(nextNearVbBytes, aurora::BufferUsageFlagBit::VERTEX, newNearVb);
-            std::holds_alternative<aurora::FrameError>(r)) {
-            cleanupNew();
-            return r;
-        }
-        if (const auto r = makePersistent(nextNearIbBytes, aurora::BufferUsageFlagBit::INDEX, newNearIb);
-            std::holds_alternative<aurora::FrameError>(r)) {
-            cleanupNew();
-            return r;
-        }
-        if (const auto r = makePersistent(nextFarVbBytes, aurora::BufferUsageFlagBit::VERTEX, newFarVb);
-            std::holds_alternative<aurora::FrameError>(r)) {
-            cleanupNew();
-            return r;
-        }
-        if (const auto r = makePersistent(nextFarIbBytes, aurora::BufferUsageFlagBit::INDEX, newFarIb);
-            std::holds_alternative<aurora::FrameError>(r)) {
-            cleanupNew();
-            return r;
-        }
-
-        DestroyTierMeshes(context);
-        cachedNearMesh   = std::move(nextNear);
-        cachedFarMesh    = std::move(nextFar);
-        nearVertexBytes  = nextNearVbBytes;
-        nearIndexBytes   = nextNearIbBytes;
-        nearIndexCount   = static_cast<uint32_t>(cachedNearMesh.indices.size());
-        farVertexBytes   = nextFarVbBytes;
-        farIndexBytes    = nextFarIbBytes;
-        farIndexCount    = static_cast<uint32_t>(cachedFarMesh.indices.size());
-        nearVertexBuffer = newNearVb;
-        nearIndexBuffer  = newNearIb;
-        farVertexBuffer  = newFarVb;
-        farIndexBuffer   = newFarIb;
-        meshesDirty      = true;
-        meshesCommitted  = false;
-        meshesPendingUploadSeq.reset();
-        return aurora::FrameOperationComplete{};
+        cachedNearMesh = BuildNearFoliageTuftMesh();
+        cachedFarMesh  = BuildFarBillboardPatchMesh();
+        nearIndexCount = static_cast<uint32_t>(cachedNearMesh.indices.size());
+        farIndexCount  = static_cast<uint32_t>(cachedFarMesh.indices.size());
+        nearVertexBuffer.MarkDirty();
+        nearIndexBuffer.MarkDirty();
+        farVertexBuffer.MarkDirty();
+        farIndexBuffer.MarkDirty();
     }
 
-    aurora::FrameOperationResult VegetationRenderFeature::UploadTierMeshesIfDirty(aurora::FrameGraphBuildContext &context,
-                                                                                  aurora::GraphBufferHandle       nearVbHandle,
-                                                                                  aurora::GraphBufferHandle       nearIbHandle,
-                                                                                  aurora::GraphBufferHandle       farVbHandle,
-                                                                                  aurora::GraphBufferHandle       farIbHandle,
-                                                                                  uint64_t                        frameSeq)
+    aurora::FrameOperationResult VegetationRenderFeature::EnsureTierMeshesUploaded(aurora::FrameGraphBuildContext &context,
+                                                                                   aurora::GraphBufferHandle      &outNearVb,
+                                                                                   aurora::GraphBufferHandle      &outNearIb,
+                                                                                   aurora::GraphBufferHandle      &outFarVb,
+                                                                                   aurora::GraphBufferHandle      &outFarIb)
     {
-        if (!meshesDirty || meshesPendingUploadSeq == frameSeq) {
-            return aurora::FrameOperationComplete{};
-        }
-        // Export each uploaded persistent buffer so FrameGraph DCE never drops copies when one tier is culled.
-        auto uploadMesh = [&](std::span<const std::byte> bytes, aurora::BufferUsageFlags usage, aurora::GraphBufferHandle dst,
-                              const char *label) -> aurora::FrameOperationResult {
-            auto up = context.Upload(bytes, usage | aurora::BufferUsageFlagBit::TRANSFER_SRC);
-            if (const auto *err = std::get_if<aurora::FrameError>(&up)) {
+        auto uploadOne = [&](aurora::StagedPersistentBuffer &buf, std::span<const std::byte> data, aurora::BufferUsageFlags usage,
+                             const char *debugName, const char *copyLabel,
+                             aurora::GraphBufferHandle &outHandle) -> aurora::FrameOperationResult {
+            aurora::StagedPersistentBuffer::UploadDesc desc{};
+            desc.usage       = usage;
+            desc.finalState  = aurora::CopyBufferState::COMMON;
+            desc.minCapacity = 256u;
+            desc.debugName   = debugName;
+            desc.copyLabel   = copyLabel;
+            auto res         = buf.EnsureUploaded(context, data, desc);
+            if (const auto *err = std::get_if<aurora::FrameError>(&res)) {
                 return *err;
             }
-            const auto &r = std::get<aurora::RasterBufferRange>(up);
-            if (const auto res = context.Copy(aurora::BufferCopyPass{r.buffer, dst, r.offset, 0u, r.size, true, label});
-                std::holds_alternative<aurora::FrameError>(res)) {
-                return res;
-            }
-            return context.Export(aurora::GraphBufferExport{dst, 0u, r.size});
+            outHandle = std::get<aurora::GraphBufferHandle>(res);
+            return aurora::FrameOperationComplete{};
         };
-        if (const auto r = uploadMesh(std::as_bytes(std::span{cachedNearMesh.vertices}), aurora::BufferUsageFlagBit::VERTEX, nearVbHandle,
-                                      "vegetation.upload.near_vb");
+        if (const auto r = uploadOne(nearVertexBuffer, std::as_bytes(std::span{cachedNearMesh.vertices}), aurora::BufferUsageFlagBit::VERTEX,
+                                     "vegetation.near_vb", "vegetation.upload.near_vb", outNearVb);
             std::holds_alternative<aurora::FrameError>(r)) {
             return r;
         }
-        if (const auto r = uploadMesh(std::as_bytes(std::span{cachedNearMesh.indices}), aurora::BufferUsageFlagBit::INDEX, nearIbHandle,
-                                      "vegetation.upload.near_ib");
+        if (const auto r = uploadOne(nearIndexBuffer, std::as_bytes(std::span{cachedNearMesh.indices}), aurora::BufferUsageFlagBit::INDEX,
+                                     "vegetation.near_ib", "vegetation.upload.near_ib", outNearIb);
             std::holds_alternative<aurora::FrameError>(r)) {
             return r;
         }
-        if (const auto r = uploadMesh(std::as_bytes(std::span{cachedFarMesh.vertices}), aurora::BufferUsageFlagBit::VERTEX, farVbHandle,
-                                      "vegetation.upload.far_vb");
+        if (const auto r = uploadOne(farVertexBuffer, std::as_bytes(std::span{cachedFarMesh.vertices}), aurora::BufferUsageFlagBit::VERTEX,
+                                     "vegetation.far_vb", "vegetation.upload.far_vb", outFarVb);
             std::holds_alternative<aurora::FrameError>(r)) {
             return r;
         }
-        if (const auto r = uploadMesh(std::as_bytes(std::span{cachedFarMesh.indices}), aurora::BufferUsageFlagBit::INDEX, farIbHandle,
-                                      "vegetation.upload.far_ib");
+        if (const auto r = uploadOne(farIndexBuffer, std::as_bytes(std::span{cachedFarMesh.indices}), aurora::BufferUsageFlagBit::INDEX,
+                                     "vegetation.far_ib", "vegetation.upload.far_ib", outFarIb);
             std::holds_alternative<aurora::FrameError>(r)) {
             return r;
         }
-        meshesPendingUploadSeq = frameSeq;
         return aurora::FrameOperationComplete{};
     }
 
@@ -500,11 +359,6 @@ namespace sky::vegetation {
         stats.residentInstances = totalInstances;
     }
 
-    aurora::FrameOperationResult VegetationRenderFeature::Prepare(aurora::FrameFeaturePrepareContext &context)
-    {
-        return OnPrepare(context);
-    }
-
     aurora::FrameOperationResult VegetationRenderFeature::OnPrepare(aurora::FrameFeaturePrepareContext &context)
     {
         bool anyVegetation = false;
@@ -513,8 +367,8 @@ namespace sky::vegetation {
             const VegetationRenderSnapshot        *snap    = nullptr;
             const std::vector<aurora::ViewportId> *outputs = nullptr;
         };
-        std::vector<DecodedExt>  decodedSnapshots;
-        std::vector<ViewportKey> unbindOutputs;
+        std::vector<DecodedExt>         decodedSnapshots;
+        std::vector<aurora::ViewportId> unbindOutputs;
 
         for (const auto &ext : context.GetInputs().prepared->extensions) {
             if (ext.feature != GetName()) {
@@ -528,7 +382,7 @@ namespace sky::vegetation {
             if (!snap->worldId) {
                 for (const auto &out : ext.outputs) {
                     if (out.IsValid()) {
-                        unbindOutputs.emplace_back(out.index, out.generation);
+                        unbindOutputs.push_back(out);
                     }
                 }
                 continue;
@@ -540,46 +394,10 @@ namespace sky::vegetation {
             decodedSnapshots.push_back({snap, &ext.outputs});
         }
 
-        std::set<ViewKey>     activeViews;
-        std::set<ViewportKey> activeOutputs;
-        for (const auto &view : context.GetInputs().prepared->views) {
-            if (view.id.IsValid() && view.view.output.IsValid()) {
-                activeViews.insert({view.id.index, view.id.generation});
-                activeOutputs.insert({view.view.output.index, view.view.output.generation});
-            }
-        }
-
-        if (!context.GetInputs().prepared->views.empty()) {
-            hasObservedPreparedViews = true;
-        }
-        if (hasObservedPreparedViews) {
-            std::erase_if(viewBindings, [&](const auto &entry) { return !activeViews.contains(entry.first); });
-            for (const auto &view : context.GetInputs().prepared->views) {
-                if (view.id.IsValid() && view.view.output.IsValid()) {
-                    viewBindings[{view.id.index, view.id.generation}] = {
-                        {view.view.output.index, view.view.output.generation},
-                        {view.view.scene.index, view.view.scene.generation},
-                    };
-                }
-            }
-            std::erase_if(viewportWorlds, [&](const auto &vp) { return !activeOutputs.contains(vp.first); });
-        }
-        for (const auto &vpKey : unbindOutputs) {
-            viewportWorlds.erase(vpKey);
-            retiredViewportWorlds.erase(vpKey);
-        }
-        // Recover retired viewports once active views exist; keep them across 0-view transitional frames.
-        if (!activeOutputs.empty()) {
-            for (auto it = retiredViewportWorlds.begin(); it != retiredViewportWorlds.end();) {
-                if (activeOutputs.contains(it->first)) {
-                    const auto wIt = worlds.find(it->second);
-                    if (wIt != worlds.end() && wIt->second.cells.GetResidentCellCount() > 0u && !viewportWorlds.contains(it->first)) {
-                        viewportWorlds[it->first] = it->second;
-                    }
-                }
-                it = retiredViewportWorlds.erase(it);
-            }
-        }
+        viewportTracker.SyncPreparedViews(context.GetInputs().prepared->views, unbindOutputs, [&](const Uuid &worldId) {
+            const auto wIt = worlds.find(worldId);
+            return wIt != worlds.end() && wIt->second.cells.GetResidentCellCount() > 0u;
+        });
 
         bool hasResidentWorld = false;
         for (const auto &[wid, w] : worlds) {
@@ -593,7 +411,7 @@ namespace sky::vegetation {
         if (!anyVegetation && !hasResidentWorld) {
             stats.residentCells     = 0u;
             stats.residentInstances = 0u;
-            DestroyTierMeshes(context);
+            ResetTierMeshes();
             return aurora::FrameOperationComplete{};
         }
 
@@ -605,15 +423,10 @@ namespace sky::vegetation {
             ApplySnapshot(world, *entry.snap);
             if (world.cells.GetResidentCellCount() > 0u) {
                 for (const auto &out : *entry.outputs) {
-                    if (out.IsValid()) {
-                        const ViewportKey vpKey{out.index, out.generation};
-                        viewportWorlds[vpKey] = entry.snap->worldId;
-                        retiredViewportWorlds.erase(vpKey);
-                    }
+                    viewportTracker.BindViewport(out, entry.snap->worldId);
                 }
             } else {
-                std::erase_if(viewportWorlds, [&](const auto &vp) { return vp.second == entry.snap->worldId; });
-                std::erase_if(retiredViewportWorlds, [&](const auto &vp) { return vp.second == entry.snap->worldId; });
+                viewportTracker.UnbindWorld(entry.snap->worldId);
                 worlds.erase(entry.snap->worldId);
             }
         }
@@ -627,24 +440,19 @@ namespace sky::vegetation {
         stats.residentCells     = totalCells;
         stats.residentInstances = totalInstances;
         if (totalCells == 0u) {
-            DestroyTierMeshes(context);
+            ResetTierMeshes();
             return aurora::FrameOperationComplete{};
         }
-        if (const auto r = EnsureTierMeshes(context); std::holds_alternative<aurora::FrameError>(r)) {
-            return r;
-        }
+        PrepareTierMeshData();
         return aurora::FrameOperationComplete{};
     }
 
-    std::variant<aurora::FrameError, std::shared_ptr<VegetationRenderFeature::ViewStageState>> VegetationRenderFeature::BuildPreViewCompute(
-        aurora::FrameGraphBuildContext &context, const aurora::SceneStageViewContext &viewStage, const aurora::FrameExtensionPayload &payload)
+    std::variant<aurora::FrameError, std::shared_ptr<VegetationRenderFeature::ViewStageState>>
+    VegetationRenderFeature::BuildPreViewCompute(aurora::FrameGraphBuildContext      &context,
+                                                 const aurora::SceneStageViewContext &viewStage,
+                                                 const aurora::FrameExtensionPayload &payload)
     {
-        if (viewStage.view.id.IsValid() && viewStage.view.view.output.IsValid()) {
-            viewBindings[{viewStage.view.id.index, viewStage.view.id.generation}] = {
-                {viewStage.view.view.output.index, viewStage.view.view.output.generation},
-                {viewStage.view.view.scene.index, viewStage.view.view.scene.generation},
-            };
-        }
+        viewportTracker.ObserveView(viewStage.view.id, viewStage.view.view.output, viewStage.view.view.scene);
 
         Uuid                            worldId;
         const VegetationRenderSnapshot *snap = nullptr;
@@ -657,19 +465,17 @@ namespace sky::vegetation {
             if (!snap->worldId) {
                 return std::shared_ptr<ViewStageState>{};
             }
-            worldId = snap->worldId;
-            if (viewStage.view.view.output.IsValid()) {
-                const auto wCheck = worlds.find(worldId);
-                if (wCheck != worlds.end() && wCheck->second.cells.GetResidentCellCount() > 0u) {
-                    viewportWorlds[{viewStage.view.view.output.index, viewStage.view.view.output.generation}] = worldId;
-                }
+            worldId           = snap->worldId;
+            const auto wCheck = worlds.find(worldId);
+            if (wCheck != worlds.end() && wCheck->second.cells.GetResidentCellCount() > 0u) {
+                viewportTracker.BindViewport(viewStage.view.view.output, worldId);
             }
         } else {
-            const auto vpIt = viewportWorlds.find({viewStage.view.view.output.index, viewStage.view.view.output.generation});
-            if (vpIt == viewportWorlds.end()) {
+            const auto boundWorld = viewportTracker.FindWorld(viewStage.view.view.output);
+            if (!boundWorld) {
                 return std::shared_ptr<ViewStageState>{};
             }
-            worldId = vpIt->second;
+            worldId = *boundWorld;
         }
         auto wIter = worlds.find(worldId);
         if (wIter == worlds.end() || wIter->second.cells.GetResidentCellCount() == 0u) {
@@ -678,7 +484,7 @@ namespace sky::vegetation {
         if (!foliageShader.IsValid()) {
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Vegetation shaders are unavailable"};
         }
-        if (!nearVertexBuffer.IsValid() || !nearIndexBuffer.IsValid() || !farVertexBuffer.IsValid() || !farIndexBuffer.IsValid()) {
+        if (!HasCachedTierMeshes()) {
             return std::shared_ptr<ViewStageState>{};
         }
         auto &world = wIter->second;
@@ -698,31 +504,11 @@ namespace sky::vegetation {
             return std::shared_ptr<ViewStageState>{};
         }
 
-        const uint64_t frameSeq = context.GetInputs().prepared ? context.GetInputs().prepared->packetSequence : 0u;
-
-        // Idempotent buffer imports keyed on frame-commit status (never flips mid-graph across views/stages).
-        auto nVbImp = context.ImportBuffer(nearVertexBuffer, aurora::CopyBufferState::COMMON, aurora::CopyBufferState::COMMON, meshesCommitted);
-        if (const auto *err = std::get_if<aurora::FrameError>(&nVbImp)) {
-            return *err;
-        }
-        auto nIbImp = context.ImportBuffer(nearIndexBuffer, aurora::CopyBufferState::COMMON, aurora::CopyBufferState::COMMON, meshesCommitted);
-        if (const auto *err = std::get_if<aurora::FrameError>(&nIbImp)) {
-            return *err;
-        }
-        auto fVbImp = context.ImportBuffer(farVertexBuffer, aurora::CopyBufferState::COMMON, aurora::CopyBufferState::COMMON, meshesCommitted);
-        if (const auto *err = std::get_if<aurora::FrameError>(&fVbImp)) {
-            return *err;
-        }
-        auto fIbImp = context.ImportBuffer(farIndexBuffer, aurora::CopyBufferState::COMMON, aurora::CopyBufferState::COMMON, meshesCommitted);
-        if (const auto *err = std::get_if<aurora::FrameError>(&fIbImp)) {
-            return *err;
-        }
-        const auto nearVertexHandle = std::get<aurora::GraphBufferHandle>(nVbImp);
-        const auto nearIndexHandle  = std::get<aurora::GraphBufferHandle>(nIbImp);
-        const auto farVertexHandle  = std::get<aurora::GraphBufferHandle>(fVbImp);
-        const auto farIndexHandle   = std::get<aurora::GraphBufferHandle>(fIbImp);
-
-        if (const auto  r   = UploadTierMeshesIfDirty(context, nearVertexHandle, nearIndexHandle, farVertexHandle, farIndexHandle, frameSeq);
+        aurora::GraphBufferHandle nearVertexHandle{};
+        aurora::GraphBufferHandle nearIndexHandle{};
+        aurora::GraphBufferHandle farVertexHandle{};
+        aurora::GraphBufferHandle farIndexHandle{};
+        if (const auto r = EnsureTierMeshesUploaded(context, nearVertexHandle, nearIndexHandle, farVertexHandle, farIndexHandle);
             const auto *err = std::get_if<aurora::FrameError>(&r)) {
             return *err;
         }
@@ -750,9 +536,9 @@ namespace sky::vegetation {
             const auto &candRange = std::get<aurora::RasterBufferRange>(upCand);
 
             aurora::Buffer::Descriptor visDesc;
-            visDesc.size    = NextBufferCapacity(candBytes, 256u);
-            visDesc.memory  = aurora::MemoryType::GPU_ONLY;
-            visDesc.usage   = aurora::BufferUsageFlagBit::STORAGE;
+            visDesc.size   = NextBufferCapacity(candBytes, 256u);
+            visDesc.memory = aurora::MemoryType::GPU_ONLY;
+            visDesc.usage  = aurora::BufferUsageFlagBit::STORAGE;
             auto nearVisBuf = context.CreateBuffer(visDesc);
             if (const auto *err = std::get_if<aurora::FrameError>(&nearVisBuf)) {
                 return *err;
@@ -800,9 +586,7 @@ namespace sky::vegetation {
                 draft.buffers.push_back({shared::VegetationCullPassBindings::gCull.set, shared::VegetationCullPassBindings::gCull.binding,
                                          cullUbo.range, cullUbo.dynamicOffset, aurora::FrameAccessMode::READ});
                 draft.buffers.push_back({shared::VegetationCullPassBindings::gIndirectArgs.set,
-                                         shared::VegetationCullPassBindings::gIndirectArgs.binding,
-                                         {indHandle, 0u, 40u},
-                                         0u,
+                                         shared::VegetationCullPassBindings::gIndirectArgs.binding, {indHandle, 0u, 40u}, 0u,
                                          aurora::FrameAccessMode::WRITE});
                 if (const auto r = aurora::SetComputeBindings(resetPass, std::move(draft)); const auto *err = std::get_if<aurora::FrameError>(&r)) {
                     return *err;
@@ -824,19 +608,13 @@ namespace sky::vegetation {
                                          shared::VegetationCullPassBindings::gCandidateInstances.binding, candRange, 0u,
                                          aurora::FrameAccessMode::READ});
                 draft.buffers.push_back({shared::VegetationCullPassBindings::gVisibleNearInstances.set,
-                                         shared::VegetationCullPassBindings::gVisibleNearInstances.binding,
-                                         {nearVisHandle, 0u, visDesc.size},
-                                         0u,
+                                         shared::VegetationCullPassBindings::gVisibleNearInstances.binding, {nearVisHandle, 0u, visDesc.size}, 0u,
                                          aurora::FrameAccessMode::WRITE});
                 draft.buffers.push_back({shared::VegetationCullPassBindings::gVisibleFarInstances.set,
-                                         shared::VegetationCullPassBindings::gVisibleFarInstances.binding,
-                                         {farVisHandle, 0u, visDesc.size},
-                                         0u,
+                                         shared::VegetationCullPassBindings::gVisibleFarInstances.binding, {farVisHandle, 0u, visDesc.size}, 0u,
                                          aurora::FrameAccessMode::WRITE});
                 draft.buffers.push_back({shared::VegetationCullPassBindings::gIndirectArgs.set,
-                                         shared::VegetationCullPassBindings::gIndirectArgs.binding,
-                                         {indHandle, 0u, 40u},
-                                         0u,
+                                         shared::VegetationCullPassBindings::gIndirectArgs.binding, {indHandle, 0u, 40u}, 0u,
                                          aurora::FrameAccessMode::READ_WRITE});
                 if (const auto r = aurora::SetComputeBindings(cullPass, std::move(draft)); const auto *err = std::get_if<aurora::FrameError>(&r)) {
                     return *err;
@@ -881,9 +659,7 @@ namespace sky::vegetation {
             state->hasDrawable = true;
         }
 
-        if (auto *bb = aurora::BlackboardFromStageContext(viewStage)) {
-            bb->SetSlot(kVegetationViewStageSlotId, state);
-        }
+        viewStage.SetSlot(kVegetationViewStageSlotId, state);
         return state;
     }
 
@@ -891,12 +667,11 @@ namespace sky::vegetation {
                                                                            const aurora::SceneStageViewContext &viewStage,
                                                                            const aurora::FrameExtensionPayload &payload)
     {
-        const auto *bb = aurora::BlackboardFromStageContext(viewStage);
-        if (!bb || bb->shadowAtlas.graph == 0 || bb->shadowCascadeCount == 0u || bb->shadowResolution == 0u || !depthShader.IsValid() ||
-            !nearVertexBuffer.IsValid() || !nearIndexBuffer.IsValid()) {
+        if (viewStage.shadow.atlas.graph == 0 || viewStage.shadow.cascadeCount == 0u || viewStage.shadow.resolution == 0u ||
+            !depthShader.IsValid() || !HasCachedTierMeshes()) {
             return aurora::FrameOperationComplete{};
         }
-        auto                      state = bb->GetSlot<ViewStageState>(kVegetationViewStageSlotId);
+        auto                      state = viewStage.GetSlot<ViewStageState>(kVegetationViewStageSlotId);
         Uuid                      worldId;
         float                     timeSeconds = 0.f;
         aurora::GraphBufferHandle nearVbHandle{};
@@ -920,11 +695,11 @@ namespace sky::vegetation {
                 worldId     = snap->worldId;
                 timeSeconds = (preparedTime != 0.f) ? preparedTime : snap->timeSeconds;
             } else {
-                const auto vpIt = viewportWorlds.find({viewStage.view.view.output.index, viewStage.view.view.output.generation});
-                if (vpIt == viewportWorlds.end()) {
+                const auto boundWorld = viewportTracker.FindWorld(viewStage.view.view.output);
+                if (!boundWorld) {
                     return aurora::FrameOperationComplete{};
                 }
-                worldId     = vpIt->second;
+                worldId     = *boundWorld;
                 timeSeconds = preparedTime;
             }
         }
@@ -943,33 +718,11 @@ namespace sky::vegetation {
         }
 
         if (nearVbHandle.graph == 0 || nearIbHandle.graph == 0) {
-            auto nVbImp = context.ImportBuffer(nearVertexBuffer, aurora::CopyBufferState::COMMON, aurora::CopyBufferState::COMMON, meshesCommitted);
-            if (const auto *err = std::get_if<aurora::FrameError>(&nVbImp)) {
-                return *err;
-            }
-            auto nIbImp = context.ImportBuffer(nearIndexBuffer, aurora::CopyBufferState::COMMON, aurora::CopyBufferState::COMMON, meshesCommitted);
-            if (const auto *err = std::get_if<aurora::FrameError>(&nIbImp)) {
-                return *err;
-            }
-            nearVbHandle            = std::get<aurora::GraphBufferHandle>(nVbImp);
-            nearIbHandle            = std::get<aurora::GraphBufferHandle>(nIbImp);
-            const uint64_t frameSeq = context.GetInputs().prepared ? context.GetInputs().prepared->packetSequence : 0u;
-            if (meshesDirty && meshesPendingUploadSeq != frameSeq) {
-                auto fVbImp =
-                    context.ImportBuffer(farVertexBuffer, aurora::CopyBufferState::COMMON, aurora::CopyBufferState::COMMON, meshesCommitted);
-                if (const auto *err = std::get_if<aurora::FrameError>(&fVbImp)) {
-                    return *err;
-                }
-                auto fIbImp = context.ImportBuffer(farIndexBuffer, aurora::CopyBufferState::COMMON, aurora::CopyBufferState::COMMON, meshesCommitted);
-                if (const auto *err = std::get_if<aurora::FrameError>(&fIbImp)) {
-                    return *err;
-                }
-                const auto farVbHandle = std::get<aurora::GraphBufferHandle>(fVbImp);
-                const auto farIbHandle = std::get<aurora::GraphBufferHandle>(fIbImp);
-                if (const auto  r   = UploadTierMeshesIfDirty(context, nearVbHandle, nearIbHandle, farVbHandle, farIbHandle, frameSeq);
-                    const auto *err = std::get_if<aurora::FrameError>(&r)) {
-                    return *err;
-                }
+            aurora::GraphBufferHandle farVbHandle{};
+            aurora::GraphBufferHandle farIbHandle{};
+            if (const auto r = EnsureTierMeshesUploaded(context, nearVbHandle, nearIbHandle, farVbHandle, farIbHandle);
+                std::holds_alternative<aurora::FrameError>(r)) {
+                return r;
             }
         }
 
@@ -980,7 +733,8 @@ namespace sky::vegetation {
         const auto     shadowRange  = std::get<aurora::RasterBufferRange>(upShadow);
         const uint32_t shadowCount  = static_cast<uint32_t>(shadowInstances.size());
         const uint32_t actorCount   = static_cast<uint32_t>(std::min<size_t>(world.interactors.size(), kMaxVegetationInteractors));
-        const uint32_t cascadeCount = std::min<uint32_t>(bb->shadowCascadeCount, static_cast<uint32_t>(bb->shadowCascadeProjections.size()));
+        const uint32_t cascadeCount = std::min<uint32_t>(viewStage.shadow.cascadeCount,
+                                                         static_cast<uint32_t>(viewStage.shadow.cascadeProjections.size()));
 
         Vector3 shadowMin(shadowInstances[0].inst0.x, shadowInstances[0].inst0.y, shadowInstances[0].inst0.z);
         Vector3 shadowMax = shadowMin;
@@ -1001,7 +755,8 @@ namespace sky::vegetation {
         params.cameraPosition  = {cameraPos.x, cameraPos.y, cameraPos.z, timeSeconds};
         params.windDirStrength = {world.wind.direction.x, world.wind.direction.y, world.wind.direction.z, world.wind.strength};
         params.windParams      = {world.wind.gustFrequency, world.wind.turbulenceScale, world.wind.bendStiffness, 1.f};
-        params.tierParams      = {world.config.nearTierDistance, world.config.farTierDistance, world.config.maxDrawDistance, world.config.fadeWidth};
+        params.tierParams      = {world.config.nearTierDistance, world.config.farTierDistance, world.config.maxDrawDistance,
+                                  world.config.fadeWidth};
         params.mediumColor     = {0.f, 0.f, 0.f, static_cast<float>(actorCount)};
         params.exposure        = {1.f, 1.f, 0.f, 0.f};
         for (uint32_t i = 0u; i < kMaxVegetationStyles; ++i) {
@@ -1018,13 +773,13 @@ namespace sky::vegetation {
         }
 
         for (uint32_t cascade = 0u; cascade < cascadeCount; ++cascade) {
-            auto cascadeFrustum = ExtractVegetationFrustumPlanes(bb->shadowCascadeProjections[cascade]);
+            auto cascadeFrustum      = ExtractVegetationFrustumPlanes(viewStage.shadow.cascadeProjections[cascade]);
             // Omit near plane so upstream off-frustum shadow casters are not culled (vertex shader pancakes z >= 0).
             cascadeFrustum.planes[4] = Vector4(0.f, 0.f, 0.f, 1.f);
             if (!AabbIntersectsVegetationFrustum(cascadeFrustum, shadowMin, shadowMax)) {
                 continue;
             }
-            params.viewProjection = bb->shadowCascadeProjections[cascade];
+            params.viewProjection = viewStage.shadow.cascadeProjections[cascade];
 
             aurora::PassResourceBindings bindings(shared::GetVegetationFoliagePassReflection());
             if (const auto r = bindings.UniformData(shared::VegetationFoliagePassBindings::gVegetation, params);
@@ -1038,11 +793,11 @@ namespace sky::vegetation {
 
             aurora::RasterDraw draw;
             draw.shader   = depthShader;
-            draw.scissor  = {{0, 0}, {bb->shadowResolution, bb->shadowResolution}};
+            draw.scissor  = {{0, 0}, {viewStage.shadow.resolution, viewStage.shadow.resolution}};
             draw.cullMode = aurora::CullModeFlagBits::NONE;
             draw.depth    = {true, true, aurora::CompareOp::LESS_OR_EQUAL};
             draw.vertices.push_back(aurora::RasterVertexStream{
-                .range  = {nearVbHandle, 0u, nearVertexBytes},
+                .range  = {nearVbHandle, 0u, nearVertexBuffer.ValidBytes()},
                 .stride = sizeof(VegetationVertex),
                 .rate   = aurora::VertexInputRate::PER_VERTEX,
             });
@@ -1053,7 +808,7 @@ namespace sky::vegetation {
             draw.attributes.push_back(aurora::RasterVertexAttribute{2u, 0u, static_cast<uint32_t>(offsetof(VegetationVertex, uvMeta)),
                                                                     aurora::Format::F_RGBA32, "TEXCOORD", 0u});
             draw.indexed = aurora::RasterIndexedDraw{
-                .range   = {nearIbHandle, 0u, nearIndexBytes},
+                .range   = {nearIbHandle, 0u, nearIndexBuffer.ValidBytes()},
                 .type    = aurora::IndexType::U32,
                 .command = aurora::CmdDrawIndexed{nearIndexCount, shadowCount, 0u, 0, 0u},
             };
@@ -1066,12 +821,12 @@ namespace sky::vegetation {
             aurora::FrameRasterPass shadowPass;
             shadowPass.profileLabel = "vegetation.shadow.csm";
             shadowPass.depth        = aurora::RasterDepthAttachment{
-                       .image    = bb->shadowAtlas,
-                       .load     = aurora::LoadOp::LOAD,
-                       .store    = aurora::StoreOp::STORE,
-                       .clear    = 1.f,
-                       .view     = {.mip = 0u, .layer = cascade},
-                       .readOnly = false,
+                .image    = viewStage.shadow.atlas,
+                .load     = aurora::LoadOp::LOAD,
+                .store    = aurora::StoreOp::STORE,
+                .clear    = 1.f,
+                .view     = {.mip = 0u, .layer = cascade},
+                .readOnly = false,
             };
             shadowPass.draws.push_back(std::move(draw));
             if (const auto r = context.Raster(std::move(shadowPass)); std::holds_alternative<aurora::FrameError>(r)) {
@@ -1081,14 +836,13 @@ namespace sky::vegetation {
         return aurora::FrameOperationComplete{};
     }
 
-    aurora::FrameOperationResult VegetationRenderFeature::BuildOpaqueStage(aurora::FrameGraphBuildContext       &context,
-                                                                           const aurora::SceneStageViewContext  &viewStage,
-                                                                           const aurora::FrameExtensionPayload  &payload,
-                                                                           std::shared_ptr<const ViewStageState> precomputed)
+    aurora::FrameOperationResult VegetationRenderFeature::BuildOpaqueStage(aurora::FrameGraphBuildContext        &context,
+                                                                           const aurora::SceneStageViewContext   &viewStage,
+                                                                           const aurora::FrameExtensionPayload   &payload,
+                                                                           std::shared_ptr<const ViewStageState>  precomputed)
     {
-        const auto *bb = aurora::BlackboardFromStageContext(viewStage);
-        if (!precomputed && bb) {
-            precomputed = bb->GetSlot<ViewStageState>(kVegetationViewStageSlotId);
+        if (!precomputed) {
+            precomputed = viewStage.GetSlot<ViewStageState>(kVegetationViewStageSlotId);
         }
         if (!precomputed) {
             auto computed = BuildPreViewCompute(context, viewStage, payload);
@@ -1111,46 +865,40 @@ namespace sky::vegetation {
         const auto   &world     = wIter->second;
         const Vector3 cameraPos = viewStage.view.view.cameraPosition;
 
+        const aurora::SceneHeightFog fog =
+            viewStage.medium.medium != nullptr ? *viewStage.medium.medium : aurora::SceneHeightFog{};
+        const bool suppressInlineFog = viewStage.sceneMediumPassActive;
+        const aurora::ScenePrimaryDirectionalLight primaryLight =
+            viewStage.primaryLight.valid ? viewStage.primaryLight
+                                         : aurora::ResolvePrimaryDirectionalLight(viewStage.view, viewStage.medium.medium);
         Vector3 sunDir(0.45f, 0.78f, 0.42f);
         Vector3 sunColor(1.0f, 0.96f, 0.88f);
         float   sunIntensity = 2.6f;
         float   ambientInt   = 0.45f;
-        bool    hasDirLight  = false;
-        for (const auto &light : viewStage.view.lights) {
-            if (light.light.kind == aurora::RenderLightKind::DIRECTIONAL && light.light.intensity > 0.f) {
-                sunDir            = -light.light.direction;
-                sunColor          = light.light.color;
-                const float scale = light.light.unit == aurora::RenderLightUnit::PHOTOMETRIC ? (1.f / aurora::PHYSICAL_LUMINANCE_SCALE) : 1.f;
-                sunIntensity      = light.light.intensity * scale;
-                hasDirLight       = true;
-                break;
+        if (primaryLight.valid) {
+            sunDir = primaryLight.directionToLight;
+            if (primaryLight.intensity > 0.f) {
+                sunColor     = primaryLight.color;
+                sunIntensity = primaryLight.intensity;
             }
         }
-        const auto &mediumOpt         = bb ? bb->medium : std::optional<aurora::SceneHeightFog>{};
-        const auto  fog               = mediumOpt.value_or(aurora::SceneHeightFog{});
-        const bool  suppressInlineFog = viewStage.sceneMediumPassActive || (bb && bb->sceneMediumPassActive);
-        if (!hasDirLight && mediumOpt.has_value() && fog.volume.sunDirection.Length() > 1e-4f) {
-            sunDir = fog.volume.sunDirection;
-        }
         sunDir.Normalize();
-
-        const float preExp    = bb ? bb->frameExposure.preExposure : viewStage.preExposure;
-        const float invPreExp = bb ? bb->frameExposure.invPreExposure : viewStage.invPreExposure;
 
         shared::VegetationPassParams baseParams{};
         baseParams.viewProjection  = viewStage.jitteredViewProjection;
         baseParams.cameraPosition  = {cameraPos.x, cameraPos.y, cameraPos.z, precomputed->timeSeconds};
         baseParams.windDirStrength = {world.wind.direction.x, world.wind.direction.y, world.wind.direction.z, world.wind.strength};
         baseParams.windParams      = {world.wind.gustFrequency, world.wind.turbulenceScale, world.wind.bendStiffness, 0.f};
-        baseParams.tierParams   = {world.config.nearTierDistance, world.config.farTierDistance, world.config.maxDrawDistance, world.config.fadeWidth};
-        baseParams.sunDirection = {sunDir.x, sunDir.y, sunDir.z, sunIntensity};
-        baseParams.sunColor     = {sunColor.x, sunColor.y, sunColor.z, ambientInt};
-        baseParams.medium       = {suppressInlineFog ? 0.f : fog.extinction, fog.baseHeight, fog.scaleHeight > 1e-4f ? (1.f / fog.scaleHeight) : 0.f,
-                             fog.maxDistance};
+        baseParams.tierParams      = {world.config.nearTierDistance, world.config.farTierDistance, world.config.maxDrawDistance,
+                                      world.config.fadeWidth};
+        baseParams.sunDirection    = {sunDir.x, sunDir.y, sunDir.z, sunIntensity};
+        baseParams.sunColor        = {sunColor.x, sunColor.y, sunColor.z, ambientInt};
+        baseParams.medium          = {suppressInlineFog ? 0.f : fog.extinction, fog.baseHeight,
+                                      fog.scaleHeight > 1e-4f ? (1.f / fog.scaleHeight) : 0.f, fog.maxDistance};
 
         const uint32_t actorCount = static_cast<uint32_t>(std::min<size_t>(world.interactors.size(), kMaxVegetationInteractors));
         baseParams.mediumColor    = {fog.color.x, fog.color.y, fog.color.z, static_cast<float>(actorCount)};
-        baseParams.exposure       = {preExp, invPreExp, 0.f, 0.f};
+        baseParams.exposure       = {viewStage.preExposure, viewStage.invPreExposure, 0.f, 0.f};
 
         for (uint32_t i = 0u; i < kMaxVegetationStyles; ++i) {
             const auto &st                 = world.config.styles[i];
@@ -1171,16 +919,17 @@ namespace sky::vegetation {
         rasterPass.load         = aurora::LoadOp::LOAD;
         rasterPass.store        = aurora::StoreOp::STORE;
         rasterPass.depth        = aurora::RasterDepthAttachment{
-                   .image    = viewStage.depth,
-                   .load     = aurora::LoadOp::LOAD,
-                   .store    = aurora::StoreOp::STORE,
-                   .clear    = viewStage.reverseDepth ? 0.f : 1.f,
-                   .readOnly = false,
+            .image    = viewStage.depth,
+            .load     = aurora::LoadOp::LOAD,
+            .store    = aurora::StoreOp::STORE,
+            .clear    = viewStage.reverseDepth ? 0.f : 1.f,
+            .readOnly = false,
         };
 
-        auto appendTierDraw = [&](aurora::GraphBufferHandle vb, uint64_t vbBytes, aurora::GraphBufferHandle ib, uint64_t ibBytes, uint32_t idxCount,
-                                  const aurora::RasterBufferRange &visRange, const std::optional<aurora::RasterIndirectDraw> &indirect,
-                                  uint32_t directCount, float tierMode) -> aurora::FrameOperationResult {
+        auto appendTierDraw = [&](aurora::GraphBufferHandle vb, uint64_t vbBytes, aurora::GraphBufferHandle ib, uint64_t ibBytes,
+                                  uint32_t idxCount, const aurora::RasterBufferRange &visRange,
+                                  const std::optional<aurora::RasterIndirectDraw> &indirect, uint32_t directCount,
+                                  float tierMode) -> aurora::FrameOperationResult {
             if (!indirect && directCount == 0u) {
                 return aurora::FrameOperationComplete{};
             }
@@ -1207,12 +956,15 @@ namespace sky::vegetation {
                 .stride = sizeof(VegetationVertex),
                 .rate   = aurora::VertexInputRate::PER_VERTEX,
             });
-            draw.attributes.push_back(aurora::RasterVertexAttribute{0u, 0u, static_cast<uint32_t>(offsetof(VegetationVertex, position)),
-                                                                    aurora::Format::F_RGB32, "POSITION", 0u});
-            draw.attributes.push_back(aurora::RasterVertexAttribute{1u, 0u, static_cast<uint32_t>(offsetof(VegetationVertex, normal)),
-                                                                    aurora::Format::F_RGB32, "NORMAL", 0u});
-            draw.attributes.push_back(aurora::RasterVertexAttribute{2u, 0u, static_cast<uint32_t>(offsetof(VegetationVertex, uvMeta)),
-                                                                    aurora::Format::F_RGBA32, "TEXCOORD", 0u});
+            draw.attributes.push_back(
+                aurora::RasterVertexAttribute{0u, 0u, static_cast<uint32_t>(offsetof(VegetationVertex, position)), aurora::Format::F_RGB32,
+                                              "POSITION", 0u});
+            draw.attributes.push_back(
+                aurora::RasterVertexAttribute{1u, 0u, static_cast<uint32_t>(offsetof(VegetationVertex, normal)), aurora::Format::F_RGB32,
+                                              "NORMAL", 0u});
+            draw.attributes.push_back(
+                aurora::RasterVertexAttribute{2u, 0u, static_cast<uint32_t>(offsetof(VegetationVertex, uvMeta)), aurora::Format::F_RGBA32,
+                                              "TEXCOORD", 0u});
             draw.indexed = aurora::RasterIndexedDraw{
                 .range   = {ib, 0u, ibBytes},
                 .type    = aurora::IndexType::U32,
@@ -1230,14 +982,15 @@ namespace sky::vegetation {
             return aurora::FrameOperationComplete{};
         };
 
-        if (const auto r =
-                appendTierDraw(precomputed->nearVertexHandle, nearVertexBytes, precomputed->nearIndexHandle, nearIndexBytes, nearIndexCount,
-                               precomputed->nearVisibleRange, precomputed->nearIndirect, precomputed->directNearCount, 0.f);
+        if (const auto r = appendTierDraw(precomputed->nearVertexHandle, nearVertexBuffer.ValidBytes(), precomputed->nearIndexHandle,
+                                          nearIndexBuffer.ValidBytes(), nearIndexCount, precomputed->nearVisibleRange, precomputed->nearIndirect,
+                                          precomputed->directNearCount, 0.f);
             std::holds_alternative<aurora::FrameError>(r)) {
             return r;
         }
-        if (const auto r = appendTierDraw(precomputed->farVertexHandle, farVertexBytes, precomputed->farIndexHandle, farIndexBytes, farIndexCount,
-                                          precomputed->farVisibleRange, precomputed->farIndirect, precomputed->directFarCount, 1.f);
+        if (const auto r = appendTierDraw(precomputed->farVertexHandle, farVertexBuffer.ValidBytes(), precomputed->farIndexHandle,
+                                          farIndexBuffer.ValidBytes(), farIndexCount, precomputed->farVisibleRange, precomputed->farIndirect,
+                                          precomputed->directFarCount, 1.f);
             std::holds_alternative<aurora::FrameError>(r)) {
             return r;
         }
@@ -1269,94 +1022,30 @@ namespace sky::vegetation {
         return aurora::FrameOperationComplete{};
     }
 
-    aurora::FrameOperationResult VegetationRenderFeature::Build(aurora::FrameGraphBuildContext        &context,
-                                                                const aurora::SceneRenderStageContext &stage,
-                                                                const aurora::FrameExtensionPayload   &payload)
-    {
-        const auto target = context.GetOutput(stage.view.view.output);
-        if (!target) {
-            return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Vegetation scene target is unavailable"};
-        }
-        auto sceneToLogical                          = aurora::RenderIdentityMatrix();
-        sceneToLogical.v[5]                          = -1.f;
-        const Matrix4                       viewProj = target->logicalToClip * sceneToLogical * stage.view.view.projection * stage.view.view.view;
-        const aurora::SceneStageViewContext viewStage{
-            .view                   = stage.view,
-            .color                  = stage.color,
-            .depth                  = stage.depth,
-            .stableDepth            = stage.depth,
-            .temporalResponse       = stage.temporalResponse,
-            .extent                 = stage.extent,
-            .jitteredViewProjection = viewProj,
-            .stableViewProjection   = viewProj,
-            .reverseDepth           = stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE,
-            .blackboard             = stage.blackboard,
-            .preExposure            = stage.preExposure,
-            .invPreExposure         = stage.invPreExposure,
-            .sceneMediumPassActive  = stage.sceneMediumPassActive,
-        };
-        auto pre = BuildPreViewCompute(context, viewStage, payload);
-        if (const auto *err = std::get_if<aurora::FrameError>(&pre)) {
-            return *err;
-        }
-        return BuildOpaqueStage(context, viewStage, payload, std::get<std::shared_ptr<ViewStageState>>(std::move(pre)));
-    }
-
     void VegetationRenderFeature::OnFrameCommitted(uint64_t sequence)
     {
-        if (meshesPendingUploadSeq && *meshesPendingUploadSeq <= sequence) {
-            meshesDirty     = false;
-            meshesCommitted = true;
-            meshesPendingUploadSeq.reset();
-        }
+        nearVertexBuffer.OnFrameCommitted(sequence);
+        nearIndexBuffer.OnFrameCommitted(sequence);
+        farVertexBuffer.OnFrameCommitted(sequence);
+        farIndexBuffer.OnFrameCommitted(sequence);
     }
 
     void VegetationRenderFeature::OnFrameDiscarded(uint64_t sequence)
     {
-        if (meshesPendingUploadSeq && *meshesPendingUploadSeq == sequence) {
-            meshesPendingUploadSeq.reset();
-        }
+        nearVertexBuffer.OnFrameDiscarded(sequence);
+        nearIndexBuffer.OnFrameDiscarded(sequence);
+        farVertexBuffer.OnFrameDiscarded(sequence);
+        farIndexBuffer.OnFrameDiscarded(sequence);
     }
 
     void VegetationRenderFeature::OnViewDestroyed(aurora::ViewId view)
     {
-        const ViewKey key{view.index, view.generation};
-        if (const auto it = viewBindings.find(key); it != viewBindings.end()) {
-            const ViewportKey vpKey = it->second.output;
-            viewBindings.erase(it);
-            const bool stillReferenced =
-                std::any_of(viewBindings.begin(), viewBindings.end(), [&](const auto &entry) { return entry.second.output == vpKey; });
-            if (!stillReferenced) {
-                if (const auto vpIt = viewportWorlds.find(vpKey); vpIt != viewportWorlds.end()) {
-                    retiredViewportWorlds[vpKey] = vpIt->second;
-                    viewportWorlds.erase(vpIt);
-                }
-            }
-        }
+        viewportTracker.OnViewDestroyed(view);
     }
 
     void VegetationRenderFeature::OnSceneDestroyed(aurora::SceneId scene)
     {
-        const SceneKey           sKey{scene.index, scene.generation};
-        std::vector<ViewportKey> removedOutputs;
-        for (auto it = viewBindings.begin(); it != viewBindings.end();) {
-            if (it->second.scene == sKey) {
-                removedOutputs.push_back(it->second.output);
-                it = viewBindings.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        for (const auto &vpKey : removedOutputs) {
-            const bool stillReferenced =
-                std::any_of(viewBindings.begin(), viewBindings.end(), [&](const auto &entry) { return entry.second.output == vpKey; });
-            if (!stillReferenced) {
-                if (const auto vpIt = viewportWorlds.find(vpKey); vpIt != viewportWorlds.end()) {
-                    retiredViewportWorlds[vpKey] = vpIt->second;
-                    viewportWorlds.erase(vpIt);
-                }
-            }
-        }
+        viewportTracker.OnSceneDestroyed(scene);
     }
 
     void VegetationRenderFeature::OnRetired()
@@ -1365,28 +1054,11 @@ namespace sky::vegetation {
         depthShader        = {};
         cullResetShader    = {};
         cullPopulateShader = {};
-        nearVertexBuffer   = {};
-        nearIndexBuffer    = {};
-        farVertexBuffer    = {};
-        farIndexBuffer     = {};
-        nearVertexBytes    = 0u;
-        nearIndexBytes     = 0u;
-        nearIndexCount     = 0u;
-        farVertexBytes     = 0u;
-        farIndexBytes      = 0u;
-        farIndexCount      = 0u;
-        meshesDirty        = true;
-        meshesCommitted    = false;
-        meshesPendingUploadSeq.reset();
-        cachedNearMesh = {};
-        cachedFarMesh  = {};
+        ResetTierMeshes();
         worlds.clear();
-        viewportWorlds.clear();
-        retiredViewportWorlds.clear();
-        viewBindings.clear();
-        hasObservedPreparedViews = false;
-        stats                    = {};
-        gpuCullUnavailable       = false;
+        viewportTracker.Reset();
+        stats              = {};
+        gpuCullUnavailable = false;
     }
 
 } // namespace sky::vegetation

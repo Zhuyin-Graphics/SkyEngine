@@ -9,7 +9,6 @@
 #include "SceneTransparentRenderer.h"
 #include "SelectionMaskPass.h"
 #include "SelectionOutlinePass.h"
-#include <aurora/pipeline/SceneBlackboard.h>
 #include "ShaderArtifactTest.h"
 #include "ShaderSourcesFixture.h"
 #include "TransparentPass.h"
@@ -18,7 +17,9 @@
 #include <aurora/pipeline/SceneHighlight.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/pipeline/SceneRenderPipeline.h>
+#include <aurora/renderer/IRenderStageContributor.h>
 #include <aurora/renderer/PassResourceBindings.h>
+#include <aurora/renderer/SceneMedium.h>
 #include <aurora/shader/ShaderCompilerSlang.h>
 #include <bit>
 #include <cmath>
@@ -592,11 +593,15 @@ namespace {
         std::vector<std::string>       shaderRequests;
         ShaderVariant                  pipelineValues;
     };
-    class SceneExtensionCapture final : public ISceneRenderExtension, public ISceneMediumProvider {
+    class SceneExtensionCapture final : public IRenderStageContributor, public ISceneMediumProvider {
     public:
         const void *QueryExtensionInterface(SceneExtensionTypeId interfaceId) const noexcept override
         {
             return interfaceId == SCENE_MEDIUM_PROVIDER_INTERFACE ? static_cast<const ISceneMediumProvider *>(this) : nullptr;
+        }
+        RenderStageMask GetStageMask() const override
+        {
+            return StageBit(RenderStage::SKY_AND_MEDIUM);
         }
         bool RequiresSampledDepth() const override
         {
@@ -615,16 +620,18 @@ namespace {
             return {};
         }
         FrameOperationResult
-        Build(FrameGraphBuildContext &context, const SceneRenderStageContext &stage, const FrameExtensionPayload &payload) override
+        OnBuildStage(RenderStage, FrameGraphBuildContext &context, const SceneStageViewContext &stage, const FrameExtensionPayload &payload) override
         {
             ++calls;
             color = stage.color;
             depth = stage.depth;
             bytes = payload.bytes;
-            if (const auto *bb = BlackboardFromStageContext(stage)) {
-                received = bb->medium;
-                lighting = bb->mediumLighting;
+            if (stage.medium.medium != nullptr) {
+                received = *stage.medium.medium;
+            } else {
+                received.reset();
             }
+            lighting = stage.medium.lighting;
             if (fail)
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Stage rejected"};
             FrameRasterPass pass;

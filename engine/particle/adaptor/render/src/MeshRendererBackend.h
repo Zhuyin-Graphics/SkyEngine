@@ -1,10 +1,10 @@
 #pragma once
 
+#include <aurora/renderer/StagedPersistentBuffer.h>
 #include <particle/render/IParticleRendererBackend.h>
 
 #include <array>
 #include <cstdint>
-#include <optional>
 #include <vector>
 
 namespace sky::particle {
@@ -28,18 +28,16 @@ namespace sky::particle {
         void                         OnRetired() override;
 
     private:
-        struct PrimitiveBuffer {
-            aurora::BufferHandle    buffer;
-            std::vector<Vector4>    cpuVertices;
-            uint32_t                vertexCount = 0u;
-            bool                    committed   = false;
-            std::optional<uint64_t> uploadRecordedSeq;
+        struct PrimitiveSlot {
+            aurora::StagedPersistentBuffer buffer;
+            std::vector<Vector4>           cpuVertices;
+            uint32_t                       vertexCount = 0u;
         };
 
-        aurora::ShaderHandle                                                         meshShader;
-        aurora::ShaderHandle                                                         reactiveShader;
-        aurora::SamplerHandle                                                        meshSampler;
-        std::array<PrimitiveBuffer, static_cast<size_t>(ParticleMeshPrimitive::END)> primitives;
+        aurora::ShaderHandle                                                       meshShader;
+        aurora::ShaderHandle                                                       reactiveShader;
+        aurora::SamplerHandle                                                      meshSampler;
+        std::array<PrimitiveSlot, static_cast<size_t>(ParticleMeshPrimitive::END)> primitives;
     };
 
 } // namespace sky::particle

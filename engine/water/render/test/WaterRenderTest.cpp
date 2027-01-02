@@ -4,8 +4,6 @@
 
 #include <water/render/WaterRenderFeature.h>
 
-#include "WaterPayload.h"
-
 #include <aurora/shader/ShaderCompilerSlang.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <chrono>
@@ -38,7 +36,12 @@ using namespace sky::water;
 namespace {
     struct FakeWaterBuffer {
         aurora::Buffer::Descriptor desc;
-        std::vector<uint8_t>       data;
+        bool                       initialized = false;
+    };
+
+    struct ForeignWaterSnapshot final
+        : aurora::SceneExtensionSnapshot<ForeignWaterSnapshot, aurora::MakeSceneExtensionTypeId("test.water.ForeignSnapshot")> {
+        uint32_t dummy = 1u;
     };
 
     class TwoPassBuildContext final : public aurora::FrameGraphBuildContext {
@@ -62,26 +65,6 @@ namespace {
             std::shared_ptr<const aurora::ShaderParameterTable> GetShaderParameterTable(aurora::ShaderHandle h) const noexcept override
             {
                 return owner.GetShaderParameterTable(h);
-            }
-            std::variant<aurora::FrameError, aurora::BufferHandle> CreatePersistentBuffer(const aurora::Buffer::Descriptor &desc) override
-            {
-                return owner.CreatePreparePersistentBuffer(desc);
-            }
-            aurora::FrameOperationResult DestroyPersistentBuffer(aurora::BufferHandle h) override
-            {
-                owner.persistentBuffers.erase(h.index);
-                return aurora::FrameOperationComplete{};
-            }
-            aurora::FrameOperationResult WritePersistentBuffer(aurora::BufferHandle h, uint64_t offset, std::span<const std::byte> data) override
-            {
-                const auto it = owner.persistentBuffers.find(h.index);
-                if (it == owner.persistentBuffers.end() || it->second.desc.memory == aurora::MemoryType::GPU_ONLY)
-                    return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, "Invalid staging buffer"};
-                if (offset + data.size() > it->second.data.size())
-                    return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, "Staging write out of bounds"};
-                if (!data.empty())
-                    std::memcpy(it->second.data.data() + offset, data.data(), data.size());
-                return aurora::FrameOperationComplete{};
             }
 
         private:
@@ -217,27 +200,46 @@ namespace {
             return handle;
         }
 
-        std::variant<aurora::FrameError, aurora::BufferHandle> CreatePreparePersistentBuffer(const aurora::Buffer::Descriptor &desc)
+        std::variant<aurora::FrameError, aurora::FramePersistentBuffer>
+        CreatePersistentBuffer(const aurora::Buffer::Descriptor &desc) override
         {
             if (!supportPersistentBuffers)
                 return aurora::FrameError{aurora::FrameErrorCode::UNSUPPORTED};
             const aurora::BufferHandle handle{nextHandle++, 1u};
-            persistentBuffers[handle.index] = FakeWaterBuffer{desc, std::vector<uint8_t>(static_cast<size_t>(desc.size))};
-            return handle;
+            const uint32_t             idx = handle.index;
+            persistentBuffers[idx]         = FakeWaterBuffer{desc, false};
+            livePersistentBuffers->insert(idx);
+            std::weak_ptr<std::unordered_set<uint32_t>> weakLive = livePersistentBuffers;
+            std::shared_ptr<void>                       owner(new uint32_t(idx), [weakLive](uint32_t *p) {
+                if (auto live = weakLive.lock())
+                    live->erase(*p);
+                delete p;
+            });
+            return MakePersistentBuffer(handle, desc, std::move(owner));
         }
 
-        std::variant<aurora::FrameError, aurora::GraphBufferHandle>
-        ImportBuffer(aurora::BufferHandle, aurora::CopyBufferState, aurora::CopyBufferState, bool) override
+        std::variant<aurora::FrameError, aurora::FrameImportedBuffer>
+        ImportPersistentBuffer(const aurora::FramePersistentBuffer &buffer, aurora::CopyBufferState) override
         {
             if (!supportPersistentBuffers)
                 return aurora::FrameError{aurora::FrameErrorCode::UNSUPPORTED};
             ++bufferImports;
-            return aurora::GraphBufferHandle{1, nextHandle++};
+            const auto                     it   = persistentBuffers.find(buffer.GetHandle().index);
+            const bool                     init = (it != persistentBuffers.end()) && it->second.initialized;
+            const aurora::GraphBufferHandle gh{1, nextHandle++};
+            importedPersistentBuffers[gh.index] = buffer.GetHandle();
+            return aurora::FrameImportedBuffer{gh, init};
         }
 
-        aurora::FrameOperationResult Copy(aurora::BufferCopyPass) override
+        aurora::FrameOperationResult Copy(aurora::BufferCopyPass pass) override
         {
             ++bufferCopies;
+            if (const auto dit = importedPersistentBuffers.find(pass.destination.index); dit != importedPersistentBuffers.end()) {
+                if (const auto bit = persistentBuffers.find(dit->second.index); bit != persistentBuffers.end()) {
+                    bit->second.initialized = true;
+                    copiedDestUsages.push_back(bit->second.desc.usage);
+                }
+            }
             return aurora::FrameOperationComplete{};
         }
         aurora::FrameOperationResult Copy(aurora::BufferImageCopyPass) override { return aurora::FrameOperationComplete{}; }
@@ -276,6 +278,10 @@ namespace {
         std::unordered_map<uint32_t, std::shared_ptr<aurora::ShaderReflection>>     shaderReflections;
         std::unordered_map<uint32_t, std::shared_ptr<aurora::ShaderParameterTable>> shaderTables;
         std::unordered_map<uint32_t, FakeWaterBuffer>                               persistentBuffers;
+        std::shared_ptr<std::unordered_set<uint32_t>>                               livePersistentBuffers =
+            std::make_shared<std::unordered_set<uint32_t>>();
+        std::unordered_map<uint32_t, aurora::BufferHandle>                          importedPersistentBuffers;
+        std::vector<aurora::BufferUsageFlags>                                       copiedDestUsages;
         std::unordered_map<uint32_t, aurora::Image::Descriptor>                  imageDescs;
         std::unordered_set<uint32_t>                                             transientImages;
         std::vector<std::pair<aurora::RenderResourceKey, aurora::GraphImageHandle>> resolvedImages;
@@ -287,25 +293,15 @@ namespace {
         std::vector<aurora::ClearImagePass>                      clearPasses;
     };
 
-    struct WireHeaderView {
-        uint32_t             version           = WaterPayload::VERSION;
-        uint32_t             enabled           = 1;
-        uint32_t             drawCount         = 0;
-        uint32_t             hasSource         = 0;
-        uint32_t             synchronizedClock = 0;
-        WaterShadingSettings compositeShading;
-        Vector3              wind{};
-        double               wavePhaseSeconds = 0.0;
-        WaterStamp           source;
-    };
-
-    struct WireDrawRecordView {
-        WaterRenderBodyDraw draw;
-        uint32_t            flowResourceIndex = std::numeric_limits<uint32_t>::max();
-        uint32_t            vertexCount       = 0;
-        uint32_t            indexCount        = 0;
-        uint64_t            customMeshKey     = 0;
-    };
+    aurora::SceneStageViewContext MakeWaterStageContext(const aurora::PreparedViewData &view, aurora::Extent2D extent = {64, 64})
+    {
+        aurora::SceneStageViewContext stage{view};
+        stage.color            = {1, 0};
+        stage.depth            = {1, 1};
+        stage.extent           = extent;
+        stage.temporalResponse = {1, 2};
+        return stage;
+    }
 
     WaterRenderFrame MakeMultiBodyFrame(WaterDebugView debugView = WaterDebugView::WATER_DEPTH)
     {
@@ -357,10 +353,13 @@ TEST(WaterRender, FeatureContractAndMultiBodyPayloadRoundTrip)
     WaterRenderFeature feature;
     EXPECT_EQ(feature.GetName(), Name("water.surface"));
     EXPECT_EQ(feature.GetOrder(), 75u);
+    EXPECT_EQ(feature.GetStageMask(), aurora::StageBit(aurora::RenderStage::SKY_AND_MEDIUM));
     EXPECT_TRUE(feature.RequiresDepth());
     EXPECT_TRUE(feature.RequiresSampledDepth());
     EXPECT_TRUE(feature.SupportsReverseDepth());
     EXPECT_EQ(feature.GetTemporalResponse(), aurora::SceneTemporalResponse::REACTIVE);
+    EXPECT_TRUE(payload.bytes.empty());
+    EXPECT_NE(payload.snapshot, nullptr);
     EXPECT_FALSE(feature.Validate(payload).has_value());
 
     const auto decoded = DecodeWaterRenderFrame(payload);
@@ -378,47 +377,83 @@ TEST(WaterRender, MalformedPayloadRejectsCorruptEnumBoolAndSize)
     const auto encoded = EncodeWaterFrame(frame, {0, 1});
     ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(encoded));
     const auto valid = std::get<aurora::FrameExtensionPayload>(encoded);
-    ASSERT_EQ(valid.bytes.size(), sizeof(WireHeaderView) + frame.drawCount * sizeof(WireDrawRecordView));
+    ASSERT_TRUE(valid.bytes.empty());
+    const auto *validSnap = aurora::CastExtensionSnapshot<WaterFrameSnapshot>(valid.snapshot);
+    ASSERT_NE(validSnap, nullptr);
 
     WaterRenderFeature feature;
 
-    auto badVersion = valid;
-    const uint32_t v2 = 2u;
-    std::memcpy(badVersion.bytes.data(), &v2, sizeof(v2));
-    EXPECT_TRUE(feature.Validate(badVersion).has_value());
+    auto cloneWithMutatedSnapshot = [&](auto &&mutator) {
+        auto copy = valid;
+        auto snap = std::make_shared<WaterFrameSnapshot>(*validSnap);
+        mutator(*snap);
+        copy.snapshot = std::move(snap);
+        return copy;
+    };
 
-    auto           badEnum = valid;
-    const uint32_t endType = static_cast<uint32_t>(WaterBodyType::END);
-    std::memcpy(badEnum.bytes.data() + sizeof(WireHeaderView) + offsetof(WireDrawRecordView, draw) + offsetof(WaterRenderBodyDraw, bodyType),
-                &endType, sizeof(endType));
-    EXPECT_TRUE(feature.Validate(badEnum).has_value());
+    // Non-empty wire bytes rejected.
+    {
+        auto trailing = valid;
+        trailing.bytes.push_back(0u);
+        EXPECT_TRUE(feature.Validate(trailing).has_value());
+        EXPECT_TRUE(std::holds_alternative<aurora::RendererError>(DecodeWaterRenderFrame(trailing)));
+    }
 
-    auto       badBool    = valid;
-    const auto flagOffset = offsetof(WireHeaderView, compositeShading) + offsetof(WaterShadingSettings, refraction) +
-                            offsetof(WaterRefractionSettings, enabled);
-    std::memset(badBool.bytes.data() + flagOffset, 2, sizeof(bool));
-    EXPECT_TRUE(feature.Validate(badBool).has_value());
+    // Null or foreign snapshot type rejected.
+    {
+        auto missing = valid;
+        missing.snapshot.reset();
+        EXPECT_TRUE(feature.Validate(missing).has_value());
+        EXPECT_TRUE(std::holds_alternative<aurora::RendererError>(DecodeWaterRenderFrame(missing)));
 
-    auto badMatrix = valid;
-    const float nanVal = std::numeric_limits<float>::quiet_NaN();
-    std::memcpy(badMatrix.bytes.data() + sizeof(WireHeaderView) + offsetof(WireDrawRecordView, draw) +
-                    offsetof(WaterRenderBodyDraw, modelMatrix),
-                &nanVal, sizeof(nanVal));
-    EXPECT_TRUE(feature.Validate(badMatrix).has_value());
+        auto foreign     = valid;
+        foreign.snapshot = std::make_shared<ForeignWaterSnapshot>();
+        EXPECT_TRUE(feature.Validate(foreign).has_value());
+        EXPECT_TRUE(std::holds_alternative<aurora::RendererError>(DecodeWaterRenderFrame(foreign)));
+    }
 
-    auto truncated = valid;
-    truncated.bytes.pop_back();
-    EXPECT_TRUE(feature.Validate(truncated).has_value());
+    // Corrupt bodyType == END rejected.
+    {
+        const auto badEnum = cloneWithMutatedSnapshot([](WaterFrameSnapshot &s) { s.frame.draws[0].bodyType = WaterBodyType::END; });
+        EXPECT_TRUE(feature.Validate(badEnum).has_value());
+    }
 
-    auto trailing = valid;
-    trailing.bytes.push_back(0u);
-    EXPECT_TRUE(feature.Validate(trailing).has_value());
+    // Non-finite modelMatrix rejected.
+    {
+        const auto badMatrix = cloneWithMutatedSnapshot([](WaterFrameSnapshot &s) {
+            s.frame.draws[0].modelMatrix.v[0] = std::numeric_limits<float>::quiet_NaN();
+        });
+        EXPECT_TRUE(feature.Validate(badMatrix).has_value());
+    }
+
+    // Mismatched drawExtras count or out-of-range drawCount rejected.
+    {
+        const auto badExtras = cloneWithMutatedSnapshot([](WaterFrameSnapshot &s) { s.drawExtras.pop_back(); });
+        EXPECT_TRUE(feature.Validate(badExtras).has_value());
+
+        const auto zeroDraws = cloneWithMutatedSnapshot([](WaterFrameSnapshot &s) {
+            s.frame.drawCount = 0u;
+            s.drawExtras.clear();
+        });
+        EXPECT_TRUE(feature.Validate(zeroDraws).has_value());
+    }
+
+    // Wrong envelope feature or missing output rejected.
+    {
+        auto wrongFeature    = valid;
+        wrongFeature.feature = Name("water.other");
+        EXPECT_TRUE(feature.Validate(wrongFeature).has_value());
+
+        auto noOutput = valid;
+        noOutput.outputs.clear();
+        EXPECT_TRUE(feature.Validate(noOutput).has_value());
+    }
 }
 
 TEST(WaterRender, PayloadV3ExtrasCustomMeshAndFlowResourceRoundTripAndValidation)
 {
     WaterRenderFrame singleFrame;
-    singleFrame.drawCount = 1u;
+    singleFrame.drawCount                = 1u;
     singleFrame.draws[0].bodyType        = WaterBodyType::RIVER;
     singleFrame.draws[0].customMeshAsset = Uuid::Create();
     singleFrame.draws[0].flowMapAsset    = Uuid::Create();
@@ -428,57 +463,80 @@ TEST(WaterRender, PayloadV3ExtrasCustomMeshAndFlowResourceRoundTripAndValidation
     trs.translation                  = {10.f, 2.f, -5.f};
     singleFrame.draws[0].modelMatrix = trs.ToMatrix();
 
-    WaterMeshPatch customPatch = MakeTrianglePatch();
-    std::array<WaterEncodedDrawExtras, 1> extras = {{{0u, &customPatch}}};
-    const auto encoded = EncodeWaterFrame(singleFrame, {0, 1}, extras);
+    auto                                   customPatch = std::make_shared<WaterMeshPatch>(MakeTrianglePatch());
+    std::array<WaterEncodedDrawExtras, 1>  extras      = {{{0u, customPatch, 77u}}};
+    const auto                             encoded     = EncodeWaterFrame(singleFrame, {0, 1}, extras);
     ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(encoded));
     auto payload = std::get<aurora::FrameExtensionPayload>(encoded);
+    EXPECT_TRUE(payload.bytes.empty());
+
+    WaterRenderFeature feature;
 
     // Out-of-range flowResourceIndex is rejected while payload.resources is empty.
-    EXPECT_TRUE(std::holds_alternative<aurora::RendererError>(DecodeWaterPayload(payload)));
+    EXPECT_TRUE(feature.Validate(payload).has_value());
+    EXPECT_TRUE(std::holds_alternative<aurora::RendererError>(DecodeWaterRenderFrame(payload)));
 
     payload.resources.push_back(aurora::RenderResourceKey{Uuid::Create(), 1u, 1u});
-    const auto decoded = DecodeWaterPayload(payload);
-    ASSERT_TRUE(std::holds_alternative<WaterPayload>(decoded));
-    const auto &wire = std::get<WaterPayload>(decoded);
-    EXPECT_EQ(wire.flowResourceIndices[0], 0u);
-    EXPECT_EQ(wire.customMeshes[0].vertices.size(), 3u);
-    EXPECT_EQ(wire.customMeshes[0].indices.size(), 3u);
-    EXPECT_FLOAT_EQ(wire.draws[0].flowMapStrength, 0.85f);
-    EXPECT_FLOAT_EQ(wire.draws[0].flowUvScale, 2.25f);
-    EXPECT_FLOAT_EQ(wire.draws[0].modelMatrix.v[12], 10.f);
+    EXPECT_FALSE(feature.Validate(payload).has_value());
+    const auto decoded = DecodeWaterRenderFrame(payload);
+    ASSERT_TRUE(std::holds_alternative<WaterRenderFrame>(decoded));
+    const auto &outFrame = std::get<WaterRenderFrame>(decoded);
+    const auto *snap     = aurora::CastExtensionSnapshot<WaterFrameSnapshot>(payload.snapshot);
+    ASSERT_NE(snap, nullptr);
+    ASSERT_EQ(snap->drawExtras.size(), 1u);
+    EXPECT_EQ(snap->drawExtras[0].flowResourceIndex, 0u);
+    EXPECT_EQ(snap->drawExtras[0].customMeshKey, 77u);
+    ASSERT_NE(snap->drawExtras[0].customMesh, nullptr);
+    EXPECT_EQ(snap->drawExtras[0].customMesh->vertices.size(), 3u);
+    EXPECT_EQ(snap->drawExtras[0].customMesh->indices.size(), 3u);
+    EXPECT_FLOAT_EQ(outFrame.draws[0].flowMapStrength, 0.85f);
+    EXPECT_FLOAT_EQ(outFrame.draws[0].flowUvScale, 2.25f);
+    EXPECT_FLOAT_EQ(outFrame.draws[0].modelMatrix.v[12], 10.f);
 
-    // Corrupt custom mesh index out of bounds at tail.
-    auto badIdx = payload;
-    const uint32_t oob = 99u;
-    std::memcpy(badIdx.bytes.data() + badIdx.bytes.size() - sizeof(uint32_t), &oob, sizeof(oob));
-    EXPECT_TRUE(std::holds_alternative<aurora::RendererError>(DecodeWaterPayload(badIdx)));
+    // Mutated snapshot with out-of-bounds custom mesh index is rejected.
+    {
+        auto badIdx  = payload;
+        auto badSnap = std::make_shared<WaterFrameSnapshot>(*snap);
+        auto badMesh = std::make_shared<WaterMeshPatch>(*customPatch);
+        badMesh->indices.back()     = 99u;
+        badSnap->drawExtras[0].customMesh = std::move(badMesh);
+        badIdx.snapshot             = std::move(badSnap);
+        EXPECT_TRUE(feature.Validate(badIdx).has_value());
+        EXPECT_TRUE(std::holds_alternative<aurora::RendererError>(DecodeWaterRenderFrame(badIdx)));
+    }
 
-    // Corrupt indexCount % 3 != 0 and vertexCount overflow.
-    const size_t idxCountOff =
-        sizeof(WireHeaderView) + offsetof(WireDrawRecordView, indexCount);
-    const size_t vertCountOff =
-        sizeof(WireHeaderView) + offsetof(WireDrawRecordView, vertexCount);
-    auto badTri = payload;
-    const uint32_t twoIndices = 2u;
-    std::memcpy(badTri.bytes.data() + idxCountOff, &twoIndices, sizeof(twoIndices));
-    EXPECT_TRUE(std::holds_alternative<aurora::RendererError>(DecodeWaterPayload(badTri)));
-
-    auto overflowCounts = payload;
-    const uint32_t hugeCount = std::numeric_limits<uint32_t>::max();
-    std::memcpy(overflowCounts.bytes.data() + vertCountOff, &hugeCount, sizeof(hugeCount));
-    EXPECT_TRUE(std::holds_alternative<aurora::RendererError>(DecodeWaterPayload(overflowCounts)));
+    // Mutated snapshot with indexCount % 3 != 0 or NaN vertex is rejected.
+    {
+        auto badTri  = payload;
+        auto badSnap = std::make_shared<WaterFrameSnapshot>(*snap);
+        auto badMesh = std::make_shared<WaterMeshPatch>(*customPatch);
+        badMesh->indices.pop_back();
+        badSnap->drawExtras[0].customMesh = std::move(badMesh);
+        badTri.snapshot                   = std::move(badSnap);
+        EXPECT_TRUE(feature.Validate(badTri).has_value());
+        EXPECT_TRUE(std::holds_alternative<aurora::RendererError>(DecodeWaterRenderFrame(badTri)));
+    }
+    {
+        auto badNan  = payload;
+        auto badSnap = std::make_shared<WaterFrameSnapshot>(*snap);
+        auto badMesh = std::make_shared<WaterMeshPatch>(*customPatch);
+        badMesh->vertices[0].positionAndU.x = std::numeric_limits<float>::quiet_NaN();
+        badSnap->drawExtras[0].customMesh   = std::move(badMesh);
+        badNan.snapshot                     = std::move(badSnap);
+        EXPECT_TRUE(feature.Validate(badNan).has_value());
+        EXPECT_TRUE(std::holds_alternative<aurora::RendererError>(DecodeWaterRenderFrame(badNan)));
+    }
 
     // EncodeWaterFrame rejects mismatched extras count and invalid mesh topology.
     std::array<WaterEncodedDrawExtras, 2> wrongExtras{};
     EXPECT_TRUE(std::holds_alternative<aurora::RendererError>(EncodeWaterFrame(singleFrame, {0, 1}, wrongExtras)));
 
-    WaterMeshPatch badMesh = customPatch;
-    badMesh.indices.pop_back(); // % 3 != 0
-    extras[0].customMesh = &badMesh;
+    auto badMesh = std::make_shared<WaterMeshPatch>(*customPatch);
+    badMesh->indices.pop_back(); // % 3 != 0
+    extras[0].customMesh = badMesh;
     EXPECT_TRUE(std::holds_alternative<aurora::RendererError>(EncodeWaterFrame(singleFrame, {0, 1}, extras)));
 
-    badMesh.indices = {0u, 1u, 55u}; // out of bounds
+    badMesh->indices = {0u, 1u, 55u}; // out of bounds
     EXPECT_TRUE(std::holds_alternative<aurora::RendererError>(EncodeWaterFrame(singleFrame, {0, 1}, extras)));
 }
 
@@ -494,7 +552,7 @@ TEST(WaterRender, TwoPassDepthAndSurfaceBuildCompilesShadersAndEmitsBothPasses)
 
     WaterRenderFeature  feature(std::get<aurora::ShaderResources>(std::move(loaded)));
     TwoPassBuildContext ctx;
-    const auto          prepareRes = feature.Prepare(ctx);
+    const auto          prepareRes = feature.OnPrepare(ctx);
     ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(prepareRes))
         << std::get<aurora::FrameError>(prepareRes).message;
 
@@ -502,15 +560,11 @@ TEST(WaterRender, TwoPassDepthAndSurfaceBuildCompilesShadersAndEmitsBothPasses)
     const auto encoded = EncodeWaterFrame(frame, {0, 1});
     ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(encoded));
 
-    aurora::SceneRenderStageContext stage{ctx.view};
-    stage.color            = {1, 0};
-    stage.depth            = {1, 1};
-    stage.extent           = {64, 64};
-    stage.temporalResponse = {1, 2};
-
-    const auto buildRes = feature.Build(ctx, stage, std::get<aurora::FrameExtensionPayload>(encoded));
+    const auto stage    = MakeWaterStageContext(ctx.view, {64, 64});
+    const auto buildRes = feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, std::get<aurora::FrameExtensionPayload>(encoded));
     ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(buildRes))
         << std::get<aurora::FrameError>(buildRes).message;
+    feature.OnFrameCommitted(1u);
 
     ASSERT_EQ(ctx.createdImages.size(), 16u);
     EXPECT_EQ(ctx.createdImages[0].format, aurora::PixelFormat::RGBA16_SFLOAT);  // detail fallback
@@ -560,8 +614,9 @@ TEST(WaterRender, TwoPassDepthAndSurfaceBuildCompilesShadersAndEmitsBothPasses)
     // Samplers are cached across frames until OnRetired().
     ctx.rasterPasses.clear();
     ctx.clearPasses.clear();
-    const auto buildRes2 = feature.Build(ctx, stage, std::get<aurora::FrameExtensionPayload>(encoded));
+    const auto buildRes2 = feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, std::get<aurora::FrameExtensionPayload>(encoded));
     ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(buildRes2));
+    feature.OnFrameCommitted(2u);
     EXPECT_EQ(ctx.samplerCreations, 3u);
 
     aurora::ShaderCompilerFactory::Get().Register(previous);
@@ -579,16 +634,12 @@ TEST(WaterRender, CustomMeshResolvedFlowMapAllDebugViewsAndRetireWorkCleanly)
 
     WaterRenderFeature  feature(std::get<aurora::ShaderResources>(std::move(loaded)));
     TwoPassBuildContext ctx;
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Prepare(ctx)));
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnPrepare(ctx)));
 
     const aurora::RenderResourceKey flowKey{Uuid::Create(), 1u, 1u};
     ctx.resolvedImages.emplace_back(flowKey, aurora::GraphImageHandle{2, 99});
 
-    aurora::SceneRenderStageContext stage{ctx.view};
-    stage.color            = {1, 0};
-    stage.depth            = {1, 1};
-    stage.extent           = {64, 64};
-    stage.temporalResponse = {1, 2};
+    const auto stage = MakeWaterStageContext(ctx.view, {64, 64});
 
     const std::array<WaterDebugView, 13> modes = {{
         WaterDebugView::NONE,
@@ -612,26 +663,29 @@ TEST(WaterRender, CustomMeshResolvedFlowMapAllDebugViewsAndRetireWorkCleanly)
     sampledColorDesc.usage  = aurora::ImageUsageFlagBit::RENDER_TARGET | aurora::ImageUsageFlagBit::SAMPLED;
     ctx.sceneColorDesc      = sampledColorDesc;
 
+    uint64_t seq = 1u;
     for (const auto mode : modes) {
-        auto           frame = MakeMultiBodyFrame(mode);
-        WaterMeshPatch customPatch = MakeTrianglePatch();
+        auto frame       = MakeMultiBodyFrame(mode);
+        auto customPatch = std::make_shared<WaterMeshPatch>(MakeTrianglePatch());
         std::array<WaterEncodedDrawExtras, 2> extras = {{
-            {0u, &customPatch}, // River with resolved flow map + custom mesh
-            {0u, nullptr},      // Ocean with resolved flow map + quadtree LOD
+            {0u, customPatch, 1u}, // River with resolved flow map + custom mesh
+            {0u, nullptr, 0u},     // Ocean with resolved flow map + quadtree LOD
         }};
         auto encoded = EncodeWaterFrame(frame, {0, 1}, extras);
         ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(encoded));
         auto payload = std::get<aurora::FrameExtensionPayload>(encoded);
         payload.resources.push_back(flowKey);
 
+        ctx.prepared->packetSequence = seq;
         ctx.createdImages.clear();
         ctx.clearPasses.clear();
         ctx.rasterPasses.clear();
         ctx.computePasses.clear();
         ctx.uploads.clear();
-        const auto buildRes = feature.Build(ctx, stage, payload);
+        const auto buildRes = feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, payload);
         ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(buildRes))
             << std::get<aurora::FrameError>(buildRes).message;
+        feature.OnFrameCommitted(seq++);
         ASSERT_EQ(ctx.computePasses.size(), 6u);
         if (mode == WaterDebugView::NONE) {
             EXPECT_EQ(ctx.clearPasses.size(), 1u);
@@ -668,15 +722,17 @@ TEST(WaterRender, CustomMeshResolvedFlowMapAllDebugViewsAndRetireWorkCleanly)
         EXPECT_EQ(ctx.uploads[2].second, sizeof(WaterPatchInstance));
     }
 
-    // OnRetired() clears cached shaders & samplers; Prepare + Build succeeds afterwards.
+    // OnRetired() clears cached shaders & samplers; OnPrepare + OnBuildStage succeeds afterwards.
     feature.OnRetired();
     ctx.sceneColorDesc.reset();
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Prepare(ctx)));
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnPrepare(ctx)));
     const auto fallbackEncoded = EncodeWaterFrame(MakeMultiBodyFrame(WaterDebugView::FLOW_VELOCITY), {0, 1});
     ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(fallbackEncoded));
     ctx.clearPasses.clear();
+    ctx.prepared->packetSequence = seq;
     ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(
-        feature.Build(ctx, stage, std::get<aurora::FrameExtensionPayload>(fallbackEncoded))));
+        feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, std::get<aurora::FrameExtensionPayload>(fallbackEncoded))));
+    feature.OnFrameCommitted(seq++);
     EXPECT_EQ(ctx.samplerCreations, 6u);
     EXPECT_EQ(ctx.clearPasses.size(), 3u);
 
@@ -729,17 +785,14 @@ TEST(WaterRender, PersistentInstancedHighDetailOceanCachingAndSpeedup)
     ctx.prepared->extensions.push_back(std::get<aurora::FrameExtensionPayload>(encoded));
 
     WaterRenderFeature feature(std::get<aurora::ShaderResources>(std::move(loaded)));
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Prepare(ctx)));
+    ctx.prepared->packetSequence = 1u;
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnPrepare(ctx)));
 
-    aurora::SceneRenderStageContext stage{ctx.view};
-    stage.color            = {1, 0};
-    stage.depth            = {1, 1};
-    stage.extent           = {1280, 720};
-    stage.temporalResponse = {1, 2};
+    const auto stage = MakeWaterStageContext(ctx.view, {1280, 720});
 
     // Frame 1: one-time Copy upload of persistent U16 16x16 unit grid + Octree seed buffer + Hi-Z + Compute cull + 1 indirect draw.
     ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(
-        feature.Build(ctx, stage, std::get<aurora::FrameExtensionPayload>(encoded))));
+        feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, std::get<aurora::FrameExtensionPayload>(encoded))));
     EXPECT_EQ(ctx.bufferCopies, 3u); // 1 unit grid (VB + IB) + 1 initial Octree seed upload
     ASSERT_EQ(ctx.computePasses.size(), 10u); // 6 FFT + 2 Hi-Z + 2 Meshlet
     EXPECT_EQ(ctx.computePasses[6].profileLabel, "water.hiz.base");
@@ -763,19 +816,37 @@ TEST(WaterRender, PersistentInstancedHighDetailOceanCachingAndSpeedup)
         EXPECT_EQ(instDraw.indirect->arguments.offset, 0u);
     }
 
-    // Frame 2 (unchanged camera): zero uploads, zero buffer copies, cached CPU octree + persistent GPU seed buffer.
-    ctx.bufferCopies = 0u;
+    // Discard Frame 1 before commit -> StagedPersistentBuffer must re-upload on Frame 2.
+    feature.OnFrameDiscarded(1u);
+    ctx.prepared->packetSequence = 2u;
+    ctx.bufferCopies             = 0u;
     ctx.uploads.clear();
+    ctx.copiedDestUsages.clear();
     ctx.rasterPasses.clear();
     ctx.computePasses.clear();
     ctx.createdBuffers.clear();
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Prepare(ctx)));
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnPrepare(ctx)));
     ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(
-        feature.Build(ctx, stage, std::get<aurora::FrameExtensionPayload>(encoded))));
+        feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, std::get<aurora::FrameExtensionPayload>(encoded))));
+    EXPECT_EQ(ctx.bufferCopies, 3u);
+    feature.OnFrameCommitted(2u);
+
+    // Frame 3 (unchanged camera after commit): zero uploads, zero buffer copies, cached CPU octree + persistent GPU seed buffer.
+    ctx.prepared->packetSequence = 3u;
+    ctx.bufferCopies             = 0u;
+    ctx.uploads.clear();
+    ctx.copiedDestUsages.clear();
+    ctx.rasterPasses.clear();
+    ctx.computePasses.clear();
+    ctx.createdBuffers.clear();
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnPrepare(ctx)));
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(
+        feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, std::get<aurora::FrameExtensionPayload>(encoded))));
+    feature.OnFrameCommitted(3u);
     EXPECT_EQ(ctx.bufferCopies, 0u);
     EXPECT_TRUE(ctx.uploads.empty());
 
-    // Frame 3 (camera moved): rebuilds Octree and uploads only the compact seed buffer (<= 512 seeds = 16 KB).
+    // Frame 4 (camera moved): rebuilds Octree and uploads only the compact seed buffer (<= 512 seeds = 16 KB).
     {
         const Vector3 eye{14.f, 12.f, -22.f};
         const Vector3 target{14.f, 0.f, 48.f};
@@ -791,20 +862,28 @@ TEST(WaterRender, PersistentInstancedHighDetailOceanCachingAndSpeedup)
         v.v[12] = -r.Dot(eye); v.v[13] = -u.Dot(eye); v.v[14] = -f.Dot(eye);
         ctx.view.view.view = v;
     }
-    ctx.bufferCopies = 0u;
+    ctx.prepared->packetSequence = 4u;
+    ctx.bufferCopies             = 0u;
     ctx.uploads.clear();
+    ctx.copiedDestUsages.clear();
     ctx.rasterPasses.clear();
     ctx.computePasses.clear();
     ctx.createdBuffers.clear();
     const auto t0 = std::chrono::steady_clock::now();
     ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(
-        feature.Build(ctx, stage, std::get<aurora::FrameExtensionPayload>(encoded))));
+        feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, std::get<aurora::FrameExtensionPayload>(encoded))));
     const double newUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    feature.OnFrameCommitted(4u);
     EXPECT_EQ(ctx.bufferCopies, 1u);
     ASSERT_EQ(ctx.uploads.size(), 1u);
-    EXPECT_TRUE(ctx.uploads[0].first.TestBit(aurora::BufferUsageFlagBit::STORAGE));
+    EXPECT_TRUE(ctx.uploads[0].first.TestBit(aurora::BufferUsageFlagBit::TRANSFER_SRC));
+    ASSERT_EQ(ctx.copiedDestUsages.size(), 1u);
+    EXPECT_TRUE(ctx.copiedDestUsages[0].TestBit(aurora::BufferUsageFlagBit::STORAGE));
     const size_t uploadedBytes = ctx.uploads[0].second;
     EXPECT_LE(uploadedBytes, 512u * sizeof(WaterPatchInstance));
+
+    feature.OnRetired();
+    EXPECT_TRUE(ctx.livePersistentBuffers->empty());
 
     // Compare CPU bytes & time vs legacy full-mesh generation at 2048m / lod=7 / subdiv=32.
     auto sceneToLogical = aurora::RenderIdentityMatrix();
@@ -858,19 +937,15 @@ TEST(WaterRender, TbdrSubpassChainUsesMemorylessStoresAndTileInputs)
     ctx.sceneColorDesc      = sampledColorDesc;
 
     WaterRenderFeature feature(std::get<aurora::ShaderResources>(std::move(loaded)));
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Prepare(ctx)));
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnPrepare(ctx)));
 
     const auto encoded = EncodeWaterFrame(MakeMultiBodyFrame(WaterDebugView::NONE), {0, 1});
     ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(encoded));
 
-    aurora::SceneRenderStageContext stage{ctx.view};
-    stage.color            = {1, 0};
-    stage.depth            = {1, 1};
-    stage.extent           = {64, 64};
-    stage.temporalResponse = {1, 2};
+    const auto stage = MakeWaterStageContext(ctx.view, {64, 64});
 
     ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(
-        feature.Build(ctx, stage, std::get<aurora::FrameExtensionPayload>(encoded))));
+        feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, std::get<aurora::FrameExtensionPayload>(encoded))));
 
     ASSERT_EQ(ctx.rasterPasses.size(), 4u);
     const auto &depthPass    = ctx.rasterPasses[1];
@@ -920,7 +995,7 @@ TEST(WaterRender, NonOceanFrameSkipsFftComputePassesAndUsesFallback)
     TwoPassBuildContext ctx;
     ctx.info.backend = aurora::API::METAL;
     WaterRenderFeature feature(std::get<aurora::ShaderResources>(std::move(loaded)));
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Prepare(ctx)));
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnPrepare(ctx)));
 
     WaterRenderFrame riverOnly;
     riverOnly.enabled   = true;
@@ -939,14 +1014,10 @@ TEST(WaterRender, NonOceanFrameSkipsFftComputePassesAndUsesFallback)
     const auto encoded = EncodeWaterFrame(riverOnly, {0, 1});
     ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(encoded));
 
-    aurora::SceneRenderStageContext stage{ctx.view};
-    stage.color            = {1, 0};
-    stage.depth            = {1, 1};
-    stage.extent           = {64, 64};
-    stage.temporalResponse = {1, 2};
+    const auto stage = MakeWaterStageContext(ctx.view, {64, 64});
 
     ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(
-        feature.Build(ctx, stage, std::get<aurora::FrameExtensionPayload>(encoded))));
+        feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, std::get<aurora::FrameExtensionPayload>(encoded))));
     EXPECT_TRUE(ctx.computePasses.empty());
     bool foundFftFallback = false;
     for (const auto &clear : ctx.clearPasses) {
@@ -971,7 +1042,7 @@ TEST(WaterRender, OceanFftDisabledSkipsFftPassesAndCustomSettingsRoundTrip)
     TwoPassBuildContext ctx;
     ctx.info.backend = aurora::API::METAL;
     WaterRenderFeature feature(std::get<aurora::ShaderResources>(std::move(loaded)));
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Prepare(ctx)));
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnPrepare(ctx)));
 
     WaterRenderFrame oceanNoFft = MakeMultiBodyFrame(WaterDebugView::NONE);
     oceanNoFft.draws[0]         = oceanNoFft.draws[1];
@@ -990,13 +1061,9 @@ TEST(WaterRender, OceanFftDisabledSkipsFftPassesAndCustomSettingsRoundTrip)
     EXPECT_FLOAT_EQ(std::get<WaterRenderFrame>(decoded).draws[0].fft.amplitudeScale, 1.75f);
     EXPECT_FLOAT_EQ(std::get<WaterRenderFrame>(decoded).draws[0].fft.cascadeLengths[0], 300.f);
 
-    aurora::SceneRenderStageContext stage{ctx.view};
-    stage.color            = {1, 0};
-    stage.depth            = {1, 1};
-    stage.extent           = {64, 64};
-    stage.temporalResponse = {1, 2};
+    const auto stage = MakeWaterStageContext(ctx.view, {64, 64});
     ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(
-        feature.Build(ctx, stage, std::get<aurora::FrameExtensionPayload>(encoded))));
+        feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, std::get<aurora::FrameExtensionPayload>(encoded))));
     for (const auto &pass : ctx.computePasses) {
         EXPECT_NE(pass.profileLabel, "water.fft.init");
         EXPECT_NE(pass.profileLabel, "water.fft.horiz");
@@ -1015,7 +1082,7 @@ TEST(WaterRender, OceanFftDisabledSkipsFftPassesAndCustomSettingsRoundTrip)
     const auto encodedOn            = EncodeWaterFrame(oceanNoFft, {0, 1});
     ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(encodedOn));
     ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(
-        feature.Build(ctx, stage, std::get<aurora::FrameExtensionPayload>(encodedOn))));
+        feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, std::get<aurora::FrameExtensionPayload>(encodedOn))));
     bool foundFftInit = false, foundFftHoriz = false, foundFftVert = false;
     for (const auto &pass : ctx.computePasses) {
         if (pass.profileLabel == "water.fft.init")

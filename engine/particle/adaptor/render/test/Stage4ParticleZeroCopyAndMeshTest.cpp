@@ -16,6 +16,7 @@
 #include <particle/ParticleSystemDesc.h>
 #include <particle/render/ParticleRenderFeature.h>
 #include <particle/render/ParticleRenderPayload.h>
+#include <particle/render/ParticleRenderSource.h>
 
 #include <algorithm>
 #include <array>

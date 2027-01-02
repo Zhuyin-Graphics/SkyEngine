@@ -78,7 +78,12 @@ namespace sky::aurora {
         EXPECT_EQ(stageCtx.extent.height, 720u);
         EXPECT_TRUE(stageCtx.reverseDepth);
         EXPECT_TRUE(stageCtx.tsaaActive);
-        EXPECT_EQ(BlackboardFromStageContext(stageCtx), &bb);
+        ASSERT_NE(stageCtx.GetSlot<TestBlackboardData>(kSlotA), nullptr);
+        EXPECT_EQ(stageCtx.GetSlot<TestBlackboardData>(kSlotA)->value, 99u);
+        EXPECT_EQ(stageCtx.GetSlot<TestBlackboardData>(kSlotB), nullptr);
+        stageCtx.SetSlot(kSlotB, first);
+        ASSERT_NE(bb.GetSlot<TestBlackboardData>(kSlotB), nullptr);
+        EXPECT_EQ(bb.GetSlot<TestBlackboardData>(kSlotB)->value, 42u);
     }
 
     TEST(SceneRenderPipelineTest, TypedSnapshotsValidateThroughPipeline)

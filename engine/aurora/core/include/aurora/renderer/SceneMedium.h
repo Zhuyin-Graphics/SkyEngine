@@ -1,16 +1,20 @@
 #pragma once
 
 #include <array>
-#include <aurora/pipeline/SceneMediumLayout.h>
 #include <aurora/renderer/IRenderFeature.h>
 #include <aurora/renderer/ISceneExtensionSnapshot.h>
 #include <aurora/renderer/RendererTypes.h>
+#include <aurora/renderer/SceneMediumLayout.h>
 #include <core/math/Vector2.h>
+#include <core/math/Vector3.h>
 #include <core/math/Vector4.h>
+#include <cstdint>
 #include <optional>
 #include <variant>
 
 namespace sky::aurora {
+    class IRenderStageContributor;
+
     struct SceneVolume {
         uint32_t steps = 0, lightSteps = 4;
         Vector3  rayleigh{};
@@ -61,17 +65,14 @@ namespace sky::aurora {
 
     inline constexpr SceneExtensionTypeId SCENE_MEDIUM_PROVIDER_INTERFACE = MakeSceneExtensionTypeId("sky::aurora::ISceneMediumProvider");
 
-    // Pipeline-side medium provider contract queried via ISceneRenderExtension::QueryExtensionInterface without RTTI.
+    // Pipeline-side medium provider contract queried via IRenderStageContributor::QueryExtensionInterface without RTTI.
     class ISceneMediumProvider {
     public:
         virtual ~ISceneMediumProvider() = default;
         virtual std::variant<RendererError, std::optional<SceneHeightFog>> DescribeMedium(const FrameExtensionPayload &) const = 0;
     };
 
-    inline const ISceneMediumProvider *AsSceneMediumProvider(const ISceneRenderExtension &extension) noexcept
-    {
-        return static_cast<const ISceneMediumProvider *>(extension.QueryExtensionInterface(SCENE_MEDIUM_PROVIDER_INTERFACE));
-    }
+    const ISceneMediumProvider *AsSceneMediumProvider(const IRenderStageContributor &contributor) noexcept;
 
     using PackedSceneMedium = std::array<Vector4, SCENE_MEDIUM_VECTOR_COUNT>;
 

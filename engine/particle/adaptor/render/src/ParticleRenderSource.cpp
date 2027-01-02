@@ -1,7 +1,6 @@
 #include <particle/render/ParticleRenderSource.h>
 
 #include <aurora/renderer/RenderResourceHost.h>
-#include <aurora/renderer/SceneExtensionRetirementQueue.h>
 #include <core/logger/Logger.h>
 #include <particle/render/ParticleRenderPayload.h>
 
@@ -30,27 +29,53 @@ namespace sky::particle {
             if (triCount == 0u || range.firstIndex > cpu.indices.size() || indexCount > cpu.indices.size() - range.firstIndex) {
                 return {};
             }
+            const bool hasNormals = (cpu.normals.size() == cpu.positions.size());
+            const bool hasUvs     = (cpu.uvs.size() == cpu.positions.size());
             std::vector<Vector4> verts;
             verts.reserve(static_cast<size_t>(triCount) * 6u);
             for (uint32_t t = 0u; t < triCount; ++t) {
-                const auto fetchPos = [&](uint32_t k) -> Vector3 {
-                    const uint64_t idx = static_cast<uint64_t>(cpu.indices[range.firstIndex + k]) + range.vertexOffset;
+                const auto fetchIdx = [&](uint32_t k) -> uint64_t {
+                    return static_cast<uint64_t>(cpu.indices[range.firstIndex + k]) + range.vertexOffset;
+                };
+                const auto fetchPos = [&](uint64_t idx) -> Vector3 {
                     return idx < cpu.positions.size() ? cpu.positions[static_cast<size_t>(idx)] : Vector3{0.f, 0.f, 0.f};
                 };
-                const Vector3 p0 = fetchPos(t * 3u + 0u);
-                const Vector3 p1 = fetchPos(t * 3u + 1u);
-                const Vector3 p2 = fetchPos(t * 3u + 2u);
-                const Vector3 e1{p1.x - p0.x, p1.y - p0.y, p1.z - p0.z};
-                const Vector3 e2{p2.x - p0.x, p2.y - p0.y, p2.z - p0.z};
-                Vector3       fn{e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
-                const float   l = std::sqrt(fn.x * fn.x + fn.y * fn.y + fn.z * fn.z);
-                fn              = (l > 1e-6f) ? Vector3{fn.x / l, fn.y / l, fn.z / l} : Vector3{0.f, 1.f, 0.f};
-                verts.push_back({p0.x, p0.y, p0.z, 0.f});
-                verts.push_back({fn.x, fn.y, fn.z, 0.f});
-                verts.push_back({p1.x, p1.y, p1.z, 0.f});
-                verts.push_back({fn.x, fn.y, fn.z, 0.f});
-                verts.push_back({p2.x, p2.y, p2.z, 0.f});
-                verts.push_back({fn.x, fn.y, fn.z, 0.f});
+                const uint64_t i0 = fetchIdx(t * 3u + 0u);
+                const uint64_t i1 = fetchIdx(t * 3u + 1u);
+                const uint64_t i2 = fetchIdx(t * 3u + 2u);
+                const Vector3  p0 = fetchPos(i0);
+                const Vector3  p1 = fetchPos(i1);
+                const Vector3  p2 = fetchPos(i2);
+                const Vector3  e1{p1.x - p0.x, p1.y - p0.y, p1.z - p0.z};
+                const Vector3  e2{p2.x - p0.x, p2.y - p0.y, p2.z - p0.z};
+                Vector3        fn{e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
+                const float    l = std::sqrt(fn.x * fn.x + fn.y * fn.y + fn.z * fn.z);
+                fn               = (l > 1e-6f) ? Vector3{fn.x / l, fn.y / l, fn.z / l} : Vector3{0.f, 1.f, 0.f};
+
+                const auto fetchNorm = [&](uint64_t idx) -> Vector3 {
+                    if (!hasNormals || idx >= cpu.normals.size())
+                        return fn;
+                    const Vector3 &n = cpu.normals[static_cast<size_t>(idx)];
+                    if (!std::isfinite(n.x) || !std::isfinite(n.y) || !std::isfinite(n.z))
+                        return fn;
+                    const float nl = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
+                    return (nl > 1e-6f) ? Vector3{n.x / nl, n.y / nl, n.z / nl} : fn;
+                };
+                const auto fetchUv = [&](uint64_t idx) -> Vector2 {
+                    if (!hasUvs || idx >= cpu.uvs.size())
+                        return {0.f, 0.f};
+                    const Vector2 &uv = cpu.uvs[static_cast<size_t>(idx)];
+                    return (std::isfinite(uv.x) && std::isfinite(uv.y)) ? uv : Vector2{0.f, 0.f};
+                };
+
+                const Vector3 n0 = fetchNorm(i0), n1 = fetchNorm(i1), n2 = fetchNorm(i2);
+                const Vector2 uv0 = fetchUv(i0), uv1 = fetchUv(i1), uv2 = fetchUv(i2);
+                verts.push_back({p0.x, p0.y, p0.z, uv0.x});
+                verts.push_back({n0.x, n0.y, n0.z, uv0.y});
+                verts.push_back({p1.x, p1.y, p1.z, uv1.x});
+                verts.push_back({n1.x, n1.y, n1.z, uv1.y});
+                verts.push_back({p2.x, p2.y, p2.z, uv2.x});
+                verts.push_back({n2.x, n2.y, n2.z, uv2.y});
             }
             return verts;
         }
@@ -134,11 +159,7 @@ namespace sky::particle {
         whiteTexture = {};
         whiteKey     = {};
         gpuCapsReady.store(false, std::memory_order_relaxed);
-        if (registeredScene.IsValid())
-            aurora::SceneExtensionRetirementQueue::Get()->Request(id, registeredScene);
-        registeredScene = {};
-        registeredEpoch = 0u;
-        feature.reset();
+        session.RequestRetire();
     }
 
     void ParticleRenderSource::RemoveWorld(const Uuid &world)
@@ -469,23 +490,15 @@ namespace sky::particle {
 
     std::optional<aurora::RendererError> ParticleRenderSource::Append(aurora::FramePacket &packet, const aurora::SceneExtensionSourceContext &context)
     {
-        if (!id.IsValid() || !context.hostEpoch || !context.scene.IsValid())
-            return aurora::RendererError{aurora::RendererErrorCode::NOT_READY, "Particle scene source requires an active renderer"};
-        const bool shadersReady = (context.shaders.mode == aurora::ShaderResourceMode::DEVELOPMENT)
-                                      ? (context.shaders.sources != nullptr)
-                                      : (context.shaders.products.Get() != nullptr);
-        if (!shadersReady)
-            return aurora::RendererError{aurora::RendererErrorCode::NOT_READY, "Particle host shader resources are unavailable"};
+        auto began = session.BeginAppend(context, [](const aurora::ShaderResources &shaders) {
+            return std::make_shared<ParticleRenderFeature>(shaders);
+        });
+        if (const auto *error = std::get_if<aurora::RendererError>(&began))
+            return *error;
+        const auto &activeSession = std::get<aurora::SceneExtensionSessionHelper<ParticleRenderFeature>::Session>(began);
+        const bool  newSession    = activeSession.isNewSession;
 
-        const bool newSession = context.scene != registeredScene || context.hostEpoch != registeredEpoch;
-        if (!newSession && (shaders.mode != context.shaders.mode || shaders.sources != context.shaders.sources ||
-                            shaders.products.Get() != context.shaders.products.Get()))
-            return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT, "Particle shader context changed within the host session"};
-
-        const auto          candidate = newSession ? std::make_shared<ParticleRenderFeature>(context.shaders) : feature;
         aurora::FramePacket additions;
-        if (newSession)
-            additions.featureCommands.push_back(aurora::RegisterSceneExtension{id, context.scene, candidate});
 
         std::unordered_map<Uuid, std::vector<ViewBinding>>              nextViews;
         std::vector<std::shared_ptr<const aurora::SceneImageResources>> nextRetainedTextures;
@@ -518,6 +531,7 @@ namespace sky::particle {
             }
             meshCache[mid] = std::move(entry);
         }
+        session.Commit(packet, context, activeSession);
         MergeAdditions(packet, std::move(additions));
         for (const auto &[worldId, worldViews] : nextViews) {
             if (worldViews.empty())
@@ -543,18 +557,12 @@ namespace sky::particle {
                 ++it;
             }
         }
-        if (newSession) {
-            feature = candidate;
-            shaders = context.shaders;
-        }
         const bool backendSupportsGpu = (context.renderer.backend == aurora::API::VULKAN || context.renderer.backend == aurora::API::DX12 ||
                                          context.renderer.backend == aurora::API::METAL);
         gpuCapsReady.store(backendSupportsGpu, std::memory_order_relaxed);
 
         views            = std::move(nextViews);
         retainedTextures = std::move(nextRetainedTextures);
-        registeredScene  = context.scene;
-        registeredEpoch  = context.hostEpoch;
         return {};
     }
 

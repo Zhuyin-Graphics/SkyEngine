@@ -3,6 +3,7 @@
 #include "graph/FrameFeatureRegistry.h"
 
 #include <aurora/backend/IRenderBackend.h>
+#include <aurora/renderer/IRenderStageContributor.h>
 #include <aurora/renderer/RendererProvider.h>
 #include <aurora/rhi/Instance.h>
 #include <common/MockRenderBackend.h>
@@ -223,7 +224,7 @@ TEST(FrameFeatureRegistryHardening, ReclaimsRetiredEntriesPastCapacityAndGuardsC
         Name name;
         bool scene = false;
     };
-    class DummyExtension final : public ISceneRenderExtension {
+    class DummyExtension final : public IRenderStageContributor {
     public:
         explicit DummyExtension(Name n) : name(n)
         {
@@ -236,11 +237,15 @@ TEST(FrameFeatureRegistryHardening, ReclaimsRetiredEntriesPastCapacityAndGuardsC
         {
             return 1;
         }
+        RenderStageMask GetStageMask() const override
+        {
+            return StageBit(RenderStage::SKY_AND_MEDIUM);
+        }
         std::optional<RendererError> Validate(const FrameExtensionPayload &) const override
         {
             return {};
         }
-        FrameOperationResult Build(FrameGraphBuildContext &, const SceneRenderStageContext &, const FrameExtensionPayload &) override
+        FrameOperationResult OnBuildStage(RenderStage, FrameGraphBuildContext &, const SceneStageViewContext &, const FrameExtensionPayload &) override
         {
             return FrameOperationComplete{};
         }

@@ -26,7 +26,7 @@
 #include <aurora/pipeline/SceneBloom.h>
 #include <aurora/pipeline/SceneDecal.h>
 #include <aurora/pipeline/SceneGi.h>
-#include <aurora/pipeline/SceneMedium.h>
+#include <aurora/renderer/SceneMedium.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/pipeline/SceneRenderPipeline.h>
 #include <aurora/pipeline/SceneTsaa.h>
@@ -542,15 +542,10 @@ namespace {
         PreparedViewData                  view;
     };
 
-    class ProbeMediumAndStageContributor final : public ISceneRenderExtension, public IRenderStageContributor, public ISceneMediumProvider {
+    class ProbeMediumAndStageContributor final : public IRenderStageContributor, public ISceneMediumProvider {
     public:
         explicit ProbeMediumAndStageContributor(Name inName) : name(inName)
         {
-        }
-
-        IRenderStageContributor *AsStageContributor() noexcept override
-        {
-            return this;
         }
 
         const void *QueryExtensionInterface(SceneExtensionTypeId interfaceId) const noexcept override
@@ -593,11 +588,6 @@ namespace {
             return activeMedium;
         }
 
-        FrameOperationResult Build(FrameGraphBuildContext &, const SceneRenderStageContext &, const FrameExtensionPayload &) override
-        {
-            return FrameOperationComplete{};
-        }
-
         FrameOperationResult
         OnBuildStage(RenderStage stage, FrameGraphBuildContext &, const SceneStageViewContext &stageView, const FrameExtensionPayload &) override
         {
@@ -606,11 +596,6 @@ namespace {
                 observedPreExposure      = stageView.preExposure;
                 observedInvPreExposure   = stageView.invPreExposure;
                 observedMediumPassActive = stageView.sceneMediumPassActive;
-                if (const auto *bb = BlackboardFromStageContext(stageView)) {
-                    observedBlackboardHdrFormat  = bb->hdrFormat;
-                    observedBlackboardExposure   = bb->frameExposure;
-                    observedBlackboardMediumFlag = bb->sceneMediumPassActive;
-                }
                 ++opaqueCalls;
             }
             return FrameOperationComplete{};
@@ -619,24 +604,26 @@ namespace {
         Name                          name;
         std::optional<SceneHeightFog> activeMedium;
         GraphImageHandle              observedOpaqueColor{};
-        float                         observedPreExposure         = 0.f;
-        float                         observedInvPreExposure      = 0.f;
-        bool                          observedMediumPassActive    = false;
-        PixelFormat                   observedBlackboardHdrFormat = PixelFormat::UNDEFINED;
-        SceneFrameExposure            observedBlackboardExposure{};
-        bool                          observedBlackboardMediumFlag = false;
-        uint32_t                      opaqueCalls                  = 0u;
+        float                         observedPreExposure      = 0.f;
+        float                         observedInvPreExposure   = 0.f;
+        bool                          observedMediumPassActive = false;
+        uint32_t                      opaqueCalls              = 0u;
     };
 
-    class ProbeLegacyExtension final : public ISceneRenderExtension {
+    class ProbeMeasureContributor final : public IRenderStageContributor {
     public:
-        explicit ProbeLegacyExtension(Name inName) : name(inName)
+        explicit ProbeMeasureContributor(Name inName) : name(inName)
         {
         }
 
         Name GetName() const override
         {
             return name;
+        }
+
+        RenderStageMask GetStageMask() const override
+        {
+            return StageBit(RenderStage::SKY_AND_MEDIUM);
         }
 
         bool RequiresDepth() const override
@@ -659,23 +646,27 @@ namespace {
             return {};
         }
 
-        FrameOperationResult Build(FrameGraphBuildContext &, const SceneRenderStageContext &stage, const FrameExtensionPayload &) override
+        FrameOperationResult
+        OnBuildStage(RenderStage stage, FrameGraphBuildContext &, const SceneStageViewContext &stageView, const FrameExtensionPayload &) override
         {
-            ++buildCalls;
-            buildPreExposure      = stage.preExposure;
-            buildInvPreExposure   = stage.invPreExposure;
-            buildMediumPassActive = stage.sceneMediumPassActive;
-            buildColor            = stage.color;
+            if (stage == RenderStage::SKY_AND_MEDIUM) {
+                ++buildCalls;
+                buildPreExposure      = stageView.preExposure;
+                buildInvPreExposure   = stageView.invPreExposure;
+                buildMediumPassActive = stageView.sceneMediumPassActive;
+                buildColor            = stageView.color;
+            }
             return FrameOperationComplete{};
         }
 
-        FrameOperationResult MeasureSceneColor(FrameGraphBuildContext &, const SceneRenderStageContext &stage, const FrameExtensionPayload &) override
+        FrameOperationResult
+        OnMeasureSceneColor(FrameGraphBuildContext &, const SceneStageViewContext &stageView, const FrameExtensionPayload &) override
         {
             ++measureCalls;
-            measurePreExposure      = stage.preExposure;
-            measureInvPreExposure   = stage.invPreExposure;
-            measureMediumPassActive = stage.sceneMediumPassActive;
-            measureColor            = stage.color;
+            measurePreExposure      = stageView.preExposure;
+            measureInvPreExposure   = stageView.invPreExposure;
+            measureMediumPassActive = stageView.sceneMediumPassActive;
+            measureColor            = stageView.color;
             return FrameOperationComplete{};
         }
 
@@ -932,11 +923,6 @@ TEST_F(PipelinePreExposureHdrBlindTest, SceneBlackboardPropagatesFrameExposureAn
     EXPECT_FLOAT_EQ(defaultStageView.invPreExposure, 1.f);
     EXPECT_FALSE(defaultStageView.sceneMediumPassActive);
 
-    const SceneRenderStageContext defaultLegacyStage{.view = view};
-    EXPECT_FLOAT_EQ(defaultLegacyStage.preExposure, 1.f);
-    EXPECT_FLOAT_EQ(defaultLegacyStage.invPreExposure, 1.f);
-    EXPECT_FALSE(defaultLegacyStage.sceneMediumPassActive);
-
     SceneViewSettings ev15{.hdr = 1, .exposure = 15.f, .exposureMode = RenderExposureMode::EV100};
     bb.frameExposure         = ComputeSceneFrameExposure(ev15, true);
     bb.sceneMediumPassActive = true;
@@ -954,9 +940,9 @@ TEST_F(PipelinePreExposureHdrBlindTest, SceneRenderPipelineBuildViewAllocatesRgb
     ASSERT_NE(pipeline, nullptr);
 
     auto mediumAndStage = std::make_shared<ProbeMediumAndStageContributor>(Name("blind.medium"));
-    auto legacyExt      = std::make_shared<ProbeLegacyExtension>(Name("blind.legacy"));
+    auto measureExt     = std::make_shared<ProbeMeasureContributor>(Name("blind.legacy"));
     ctx.inputs.sceneExtensions.push_back({sceneName, mediumAndStage});
-    ctx.inputs.sceneExtensions.push_back({sceneName, legacyExt});
+    ctx.inputs.sceneExtensions.push_back({sceneName, measureExt});
 
     // Case 1: EV100 + active physical volumetric medium must still allocate RGBA16_SFLOAT (never RGBA32_SFLOAT).
     {
@@ -986,23 +972,20 @@ TEST_F(PipelinePreExposureHdrBlindTest, SceneRenderPipelineBuildViewAllocatesRgb
         const auto hdrColorDesc = ctx.GetImageDescriptor(mediumAndStage->observedOpaqueColor);
         ASSERT_TRUE(hdrColorDesc.has_value());
         EXPECT_EQ(hdrColorDesc->format, PixelFormat::RGBA16_SFLOAT);
-        EXPECT_EQ(mediumAndStage->observedBlackboardHdrFormat, PixelFormat::RGBA16_SFLOAT);
         EXPECT_FLOAT_EQ(mediumAndStage->observedPreExposure, expectedFe.preExposure);
         EXPECT_FLOAT_EQ(mediumAndStage->observedInvPreExposure, expectedFe.invPreExposure);
         EXPECT_TRUE(mediumAndStage->observedMediumPassActive);
-        EXPECT_TRUE(mediumAndStage->observedBlackboardMediumFlag);
-        EXPECT_FLOAT_EQ(mediumAndStage->observedBlackboardExposure.preExposure, expectedFe.preExposure);
 
-        ASSERT_EQ(legacyExt->buildCalls, 1u);
-        EXPECT_FLOAT_EQ(legacyExt->buildPreExposure, expectedFe.preExposure);
-        EXPECT_FLOAT_EQ(legacyExt->buildInvPreExposure, expectedFe.invPreExposure);
-        EXPECT_TRUE(legacyExt->buildMediumPassActive);
-        EXPECT_EQ(ctx.GetImageDescriptor(legacyExt->buildColor)->format, PixelFormat::RGBA16_SFLOAT);
+        ASSERT_EQ(measureExt->buildCalls, 1u);
+        EXPECT_FLOAT_EQ(measureExt->buildPreExposure, expectedFe.preExposure);
+        EXPECT_FLOAT_EQ(measureExt->buildInvPreExposure, expectedFe.invPreExposure);
+        EXPECT_TRUE(measureExt->buildMediumPassActive);
+        EXPECT_EQ(ctx.GetImageDescriptor(measureExt->buildColor)->format, PixelFormat::RGBA16_SFLOAT);
 
-        ASSERT_EQ(legacyExt->measureCalls, 1u);
-        EXPECT_FLOAT_EQ(legacyExt->measurePreExposure, expectedFe.preExposure);
-        EXPECT_FLOAT_EQ(legacyExt->measureInvPreExposure, expectedFe.invPreExposure);
-        EXPECT_TRUE(legacyExt->measureMediumPassActive);
+        ASSERT_EQ(measureExt->measureCalls, 1u);
+        EXPECT_FLOAT_EQ(measureExt->measurePreExposure, expectedFe.preExposure);
+        EXPECT_FLOAT_EQ(measureExt->measureInvPreExposure, expectedFe.invPreExposure);
+        EXPECT_TRUE(measureExt->measureMediumPassActive);
     }
 
     // Case 2: RELATIVE_STOPS -16 with no active medium sets sceneMediumPassActive = false and clamped preExposure.
@@ -1015,8 +998,8 @@ TEST_F(PipelinePreExposureHdrBlindTest, SceneRenderPipelineBuildViewAllocatesRgb
 
         mediumAndStage->activeMedium = std::nullopt;
         mediumAndStage->opaqueCalls  = 0u;
-        legacyExt->buildCalls        = 0u;
-        legacyExt->measureCalls      = 0u;
+        measureExt->buildCalls       = 0u;
+        measureExt->measureCalls     = 0u;
         ctx.frame->packetSequence    = 2u;
         ctx.graphId                  = 2u;
         ctx.frame->extensions        = {
@@ -1034,10 +1017,10 @@ TEST_F(PipelinePreExposureHdrBlindTest, SceneRenderPipelineBuildViewAllocatesRgb
         EXPECT_FLOAT_EQ(mediumAndStage->observedPreExposure, expectedFe.preExposure);
         EXPECT_FLOAT_EQ(mediumAndStage->observedInvPreExposure, expectedFe.invPreExposure);
         EXPECT_FALSE(mediumAndStage->observedMediumPassActive);
-        EXPECT_FALSE(legacyExt->buildMediumPassActive);
-        EXPECT_FALSE(legacyExt->measureMediumPassActive);
-        EXPECT_FLOAT_EQ(legacyExt->measurePreExposure, std::exp2(-12.f));
-        EXPECT_FLOAT_EQ(legacyExt->measureInvPreExposure, std::exp2(12.f));
+        EXPECT_FALSE(measureExt->buildMediumPassActive);
+        EXPECT_FALSE(measureExt->measureMediumPassActive);
+        EXPECT_FLOAT_EQ(measureExt->measurePreExposure, std::exp2(-12.f));
+        EXPECT_FLOAT_EQ(measureExt->measureInvPreExposure, std::exp2(12.f));
     }
 
     // Case 3: LDR (!hdr) propagates identity exposure {1, 1}.

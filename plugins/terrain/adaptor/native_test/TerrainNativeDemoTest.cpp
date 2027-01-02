@@ -19,6 +19,7 @@
 #include <framework/world/World.h>
 #include <terrain/TerrainSystem.h>
 #include <terrain/adaptor/TerrainRenderFeature.h>
+#include <terrain/adaptor/TerrainRenderSource.h>
 
 #include <algorithm>
 #include <array>
@@ -419,9 +420,8 @@ namespace {
     TerrainNativeTestEnvironment *TerrainNativeTestEnvironment::active = nullptr;
 
     // Minimal test-only upstream sky backdrop (order 5 < terrain order 20) verifying LoadOp::LOAD composition.
-    class AlpineSkyBackdropExtension final : public ISceneRenderExtension, public IRenderStageContributor {
+    class AlpineSkyBackdropExtension final : public IRenderStageContributor {
     public:
-        IRenderStageContributor     *AsStageContributor() noexcept override { return this; }
         Name                         GetName() const override { return Name("test.terrain.alpine_sky"); }
         uint32_t                     GetOrder() const override { return 5u; }
         RenderStageMask              GetStageMask() const override { return StageBit(RenderStage::OPAQUE); }
@@ -429,7 +429,6 @@ namespace {
         bool                         SupportsReverseDepth() const override { return true; }
         std::optional<RendererError> Validate(const FrameExtensionPayload &) const override { return {}; }
 
-        FrameOperationResult Prepare(FrameFeaturePrepareContext &context) override { return OnPrepare(context); }
         FrameOperationResult OnPrepare(FrameFeaturePrepareContext &context) override
         {
             if (shader.IsValid()) {
@@ -471,21 +470,12 @@ float4 FSMain(VSOut i) : SV_Target {
             return FrameOperationComplete{};
         }
 
-        FrameOperationResult Build(FrameGraphBuildContext        &context,
-                                   const SceneRenderStageContext &stage,
-                                   const FrameExtensionPayload   &payload) override
-        {
-            return OnBuildStage(RenderStage::OPAQUE, context,
-                                SceneStageViewContext{.view = stage.view, .color = stage.color, .depth = stage.depth, .extent = stage.extent},
-                                payload);
-        }
-
-        FrameOperationResult OnBuildStage(RenderStage,
+        FrameOperationResult OnBuildStage(RenderStage                  stageKind,
                                           FrameGraphBuildContext      &context,
                                           const SceneStageViewContext &stage,
                                           const FrameExtensionPayload &) override
         {
-            if (!shader.IsValid()) {
+            if (stageKind != RenderStage::OPAQUE || !shader.IsValid()) {
                 return FrameOperationComplete{};
             }
             RasterDraw draw;

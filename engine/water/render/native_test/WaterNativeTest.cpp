@@ -878,7 +878,7 @@ TEST(WaterNative, RendersMultiBodyOpticalWaterAndAllDebugViewsOnGpu)
     wfParams.modelMatrix  = wfTrs.ToMatrix();
 
     HostResourceSet          retain;
-    const WaterMeshPatch     customRiverMesh = MakeCustomRiverMesh();
+    const auto customRiverMesh = std::make_shared<const WaterMeshPatch>(MakeCustomRiverMesh());
     const RenderResourceKey  flowKey         = PublishFlowMapTexture(*renderer, retain);
 
     auto oceanFeature = std::make_shared<WaterRenderFeature>(resources);
@@ -945,7 +945,7 @@ TEST(WaterNative, RendersMultiBodyOpticalWaterAndAllDebugViewsOnGpu)
         for (uint32_t d = 0; d < waterFrame.drawCount; ++d) {
             if (waterFrame.draws[d].bodyType == WaterBodyType::RIVER) {
                 extras[d].flowResourceIndex = 0u;
-                extras[d].customMesh        = &customRiverMesh;
+                extras[d].customMesh        = customRiverMesh;
             }
         }
         auto waterPayloadRes = EncodeWaterFrame(waterFrame, {0, 1}, std::span<const WaterEncodedDrawExtras>(extras.data(), waterFrame.drawCount));
@@ -1393,7 +1393,7 @@ TEST(WaterNative, PerScenarioIsolatedWaterBodiesOnGpu)
     sunLight.color     = {1.f, 0.95f, 0.86f};
     sunLight.intensity = 3.2f;
 
-    const WaterMeshPatch    customRiverMesh = MakeCustomRiverMesh();
+    const auto              customRiverMesh = std::make_shared<const WaterMeshPatch>(MakeCustomRiverMesh());
     const RenderResourceKey flowKey         = PublishFlowMapTexture(*host.renderer, host.retain);
 
     OceanBodyParams oceanParams;
@@ -1448,7 +1448,7 @@ TEST(WaterNative, PerScenarioIsolatedWaterBodiesOnGpu)
         std::array<WaterEncodedDrawExtras, 2> extras{};
         if (s == 1) {
             extras[0].flowResourceIndex = 0u;
-            extras[0].customMesh        = &customRiverMesh;
+            extras[0].customMesh        = customRiverMesh;
         }
         auto waterPayloadRes =
             EncodeWaterFrame(waterFrame, {0, 1}, std::span<const WaterEncodedDrawExtras>(extras.data(), waterFrame.drawCount));

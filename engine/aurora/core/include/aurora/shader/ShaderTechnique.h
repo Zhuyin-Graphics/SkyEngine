@@ -1,15 +1,19 @@
 #pragma once
 
+#include <aurora/backend/BackendTypes.h>
 #include <aurora/renderer/RenderRasterData.h>
 #include <aurora/renderer/RendererTypes.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <aurora/shader/ShaderRef.h>
 #include <aurora/shader/ShaderVariant.h>
 
+#include <span>
+
 namespace sky {
     class IFileSystem;
 }
 namespace sky::aurora {
+    class FrameFeaturePrepareContext;
     class ShaderFileSystem;
     struct ShaderCompilerLease;
     struct ShaderTechnique {
@@ -38,4 +42,14 @@ namespace sky::aurora {
                                                                             sky::IFileSystem                          *products = nullptr,
                                                                             const ShaderTechniqueVariant              *resolved = nullptr,
                                                                             std::shared_ptr<const ShaderCompilerLease> compiler = {});
+
+    struct ShaderBatchEntry {
+        ShaderTechnique technique;
+        ShaderHandle   *target   = nullptr;
+        bool            required = true;
+    };
+
+    FrameOperationResult PrepareShaderBatch(FrameFeaturePrepareContext       &context,
+                                            const ShaderResources            &resources,
+                                            std::span<const ShaderBatchEntry> entries);
 } // namespace sky::aurora

@@ -1,5 +1,5 @@
-// Generated from aurora/pipeline/SceneMediumLayout.h; do not edit.
-// Inputs: 43b80fdffd89f4249c4aac323595c0e1be04bbfa8d5be728bc67ac8c2e056df6; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+// Generated from aurora/renderer/SceneMediumLayout.h; do not edit.
+// Inputs: 17225ca43a5b57a5c3f3bba351156b115df7664812d7c5828dc7be88295832f4; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
 #pragma once
 
 static const uint SCENE_MEDIUM_RAYLEIGH_SLOT = 0;

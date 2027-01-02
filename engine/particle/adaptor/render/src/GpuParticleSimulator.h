@@ -1,6 +1,7 @@
 #pragma once
 
 #include <aurora/renderer/IRenderFeature.h>
+#include <aurora/renderer/StagedPersistentBuffer.h>
 #include <core/util/Uuid.h>
 #include <particle/render/ParticleRenderPayload.h>
 
@@ -152,7 +153,7 @@ namespace sky::particle {
                                                        uint32_t                            minSegments,
                                                        uint32_t                            minDrawSlots);
         aurora::FrameOperationResult EnsureMeshIndirectPool(aurora::FrameFeaturePrepareContext &context, uint32_t minDrawSlots);
-        aurora::FrameOperationResult EnsureProgramEntry(aurora::FrameFeaturePrepareContext &context, const DecodedGpuEmitterRecord &rec);
+        aurora::FrameOperationResult EnsureProgramEntry(const DecodedGpuEmitterRecord &rec);
         void                         CompactProgramAtlasIfNeeded();
         aurora::FrameOperationResult EnsureInstanceAlloc(aurora::FrameFeaturePrepareContext &context, const DecodedGpuEmitterRecord &rec);
         void                         ReleaseInstanceAlloc(InstancePoolAlloc &inst);
@@ -210,20 +211,10 @@ namespace sky::particle {
         std::vector<std::byte>                          opAtlasCpu;
         std::vector<std::byte>                          paramAtlasCpu;
         std::vector<std::byte>                          lutAtlasCpu;
-        aurora::BufferHandle                            opAtlasBuf;
-        aurora::BufferHandle                            paramAtlasBuf;
-        aurora::BufferHandle                            lutAtlasBuf;
-        uint64_t                                        opAtlasBufCap            = 0u;
-        uint64_t                                        paramAtlasBufCap         = 0u;
-        uint64_t                                        lutAtlasBufCap           = 0u;
-        uint64_t                                        opAtlasCommittedBytes    = 0u;
-        uint64_t                                        paramAtlasCommittedBytes = 0u;
-        uint64_t                                        lutAtlasCommittedBytes   = 0u;
-        uint64_t                                        pendingOpBytes           = 0u;
-        uint64_t                                        pendingParamBytes        = 0u;
-        uint64_t                                        pendingLutBytes          = 0u;
-        bool                                            programAtlasDirty        = false;
-        std::optional<uint64_t>                         programAtlasUploadSeq;
+        aurora::StagedPersistentBuffer                  opAtlasBuf;
+        aurora::StagedPersistentBuffer                  paramAtlasBuf;
+        aurora::StagedPersistentBuffer                  lutAtlasBuf;
+        uint64_t                                        programAtlasGeneration = 1u;
 
         uint64_t                                    frameCounter = 0u;
         std::vector<aurora::BufferHandle>           retiredBuffers;

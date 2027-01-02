@@ -1,6 +1,6 @@
 #pragma once
 
-#include <aurora/pipeline/SceneMediumLayout.h>
+#include <aurora/renderer/SceneMediumLayout.h>
 #include <aurora/shader/SharedShader.h>
 
 #define AURORA_SCENE_ENVIRONMENT_PASS_FIELDS(F, A, T)                                                                                                \

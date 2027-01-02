@@ -1,11 +1,14 @@
 #include <aurora/shader/ShaderTechnique.h>
 
+#include <aurora/renderer/IRenderFeature.h>
 #include <aurora/shader/ShaderCacheService.h>
 #include <aurora/shader/ShaderResolver.h>
 
 #include <algorithm>
 #include <array>
 #include <optional>
+#include <variant>
+#include <vector>
 
 namespace sky::aurora {
     namespace {
@@ -166,5 +169,86 @@ namespace sky::aurora {
         const auto mode       = products != nullptr ? ShaderResourceMode::PRODUCTS : ShaderResourceMode::DEVELOPMENT;
         const auto localCache = mode == ShaderResourceMode::DEVELOPMENT ? ShaderCacheService::Get().GetDefaultLocalCache() : nullptr;
         return CompileShaderTechniqueImpl(files, backend, technique, mode, products, localCache, resolved, std::move(compiler));
+    }
+
+    FrameOperationResult PrepareShaderBatch(FrameFeaturePrepareContext       &context,
+                                            const ShaderResources            &resources,
+                                            std::span<const ShaderBatchEntry> entries)
+    {
+        bool anyPending         = false;
+        bool anyRequiredPending = false;
+        for (const auto &entry : entries) {
+            if (entry.target == nullptr) {
+                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "ShaderBatchEntry target must not be null"};
+            }
+            if (!entry.target->IsValid()) {
+                anyPending = true;
+                if (entry.required) {
+                    anyRequiredPending = true;
+                }
+            }
+        }
+        if (!anyPending) {
+            return FrameOperationComplete{};
+        }
+        if (resources.mode >= ShaderResourceMode::END) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Shader resource mode is invalid"};
+        }
+        const bool resourcesReady = (resources.mode == ShaderResourceMode::DEVELOPMENT) ? (resources.sources != nullptr)
+                                                                                        : (resources.products.Get() != nullptr);
+        if (!resourcesReady) {
+            if (anyRequiredPending) {
+                return FrameError{FrameErrorCode::INVALID_STATE, "Shader resources are unavailable"};
+            }
+            return FrameOperationComplete{};
+        }
+
+        const API                   backend = context.GetRendererInfo().backend;
+        std::vector<ShaderHandle *> newlyCreated;
+        newlyCreated.reserve(entries.size());
+        const auto rollback = [&]() {
+            for (ShaderHandle *slot : newlyCreated) {
+                if (slot != nullptr && slot->IsValid()) {
+                    (void)context.DestroyShader(*slot);
+                    *slot = ShaderHandle{};
+                }
+            }
+        };
+
+        for (const auto &entry : entries) {
+            if (entry.target->IsValid()) {
+                continue;
+            }
+            auto compiled = CompileShaderTechnique(resources, backend, entry.technique);
+            if (const auto *err = std::get_if<RendererError>(&compiled)) {
+                if (entry.required) {
+                    rollback();
+                    return FrameError{FrameErrorCode::COMPILE_FAILED, err->message};
+                }
+                *entry.target = ShaderHandle{};
+                continue;
+            }
+            auto created = context.CreateShader(std::get<RenderTechniqueData>(compiled));
+            if (const auto *err = std::get_if<FrameError>(&created)) {
+                if (entry.required) {
+                    rollback();
+                    return *err;
+                }
+                *entry.target = ShaderHandle{};
+                continue;
+            }
+            const auto handle = std::get<ShaderHandle>(created);
+            if (!handle.IsValid()) {
+                if (entry.required) {
+                    rollback();
+                    return FrameError{FrameErrorCode::INVALID_STATE, "Renderer returned invalid shader handle"};
+                }
+                *entry.target = ShaderHandle{};
+                continue;
+            }
+            *entry.target = handle;
+            newlyCreated.push_back(entry.target);
+        }
+        return FrameOperationComplete{};
     }
 } // namespace sky::aurora

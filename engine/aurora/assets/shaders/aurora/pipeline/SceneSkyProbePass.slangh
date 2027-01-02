@@ -1,5 +1,5 @@
 // Generated from aurora/pipeline/SceneSkyProbePass.h; do not edit.
-// Inputs: 7d3ec45ddc74a92b911954e10eca45281f8efb4942b7005bd32bdd3065fb3b04; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+// Inputs: 9ea4b164975c7a12ed3d726614f60f4d36e7b90184c224214c19dd706da6c91e; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES
@@ -10,7 +10,7 @@ struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owne
 struct AuroraFieldAttribute { string path; };
 #endif
 
-#include <aurora/pipeline/SceneMediumLayout.slangh>
+#include <aurora/renderer/SceneMediumLayout.slangh>
 struct SceneSkyProbeParams
 {
     [AuroraField("camera")] float4 camera;

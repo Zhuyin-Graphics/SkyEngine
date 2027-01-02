@@ -1,6 +1,7 @@
 #pragma once
 
 #include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
+#include <aurora/adaptor/renderer/SceneExtensionSessionHelper.h>
 #include <aurora/renderer/RenderResourceProxies.h>
 #include <particle/ParticleGpuContract.h>
 #include <particle/ParticleRenderTypes.h>
@@ -21,7 +22,7 @@ namespace sky::particle {
                                        public IParticleViewProvider,
                                        public IParticleGpuCapabilityProvider {
     public:
-        explicit ParticleRenderSource(aurora::RenderFeatureId id) : id(id) {}
+        explicit ParticleRenderSource(aurora::RenderFeatureId id) : session(id) {}
         ~ParticleRenderSource() override;
 
         void                                 Submit(std::shared_ptr<const ParticleRenderFrame>) override;
@@ -60,11 +61,7 @@ namespace sky::particle {
         void                                 MergeAdditions(aurora::FramePacket &, aurora::FramePacket &&);
         void                                 ClearMeshCache();
 
-        std::shared_ptr<ParticleRenderFeature>                               feature;
-        aurora::ShaderResources                                              shaders;
-        aurora::RenderFeatureId                                              id;
-        aurora::RenderFeatureId                                              registeredScene;
-        uint64_t                                                             registeredEpoch = 0u;
+        aurora::SceneExtensionSessionHelper<ParticleRenderFeature>           session;
         std::unordered_map<Uuid, std::shared_ptr<const ParticleRenderFrame>> frames;
         std::unordered_map<Uuid, std::unordered_map<Uuid, PendingGpuAccum>>  pendingGpuByWorld;
         std::unordered_map<Uuid, uint64_t>                                   consumedGpuRevisionByWorld;

@@ -19,9 +19,11 @@
 #include <framework/world/World.h>
 #include <terrain/TerrainSystem.h>
 #include <terrain/adaptor/TerrainRenderFeature.h>
+#include <terrain/adaptor/TerrainRenderSource.h>
 #include <vegetation/VegetationRenderAdaptor.h>
 #include <vegetation/VegetationSystem.h>
 #include <vegetation/adaptor/VegetationRenderFeature.h>
+#include <vegetation/adaptor/VegetationRenderSource.h>
 #include <vegetation/terrain/TerrainSurfaceProvider.h>
 
 #include <algorithm>
@@ -178,9 +180,8 @@ namespace {
     }
 
     // Minimal test-only upstream sky backdrop (order 5 < terrain 20 < vegetation 25).
-    class MeadowSkyExtension final : public ISceneRenderExtension, public IRenderStageContributor {
+    class MeadowSkyExtension final : public IRenderStageContributor {
     public:
-        IRenderStageContributor     *AsStageContributor() noexcept override { return this; }
         Name                         GetName() const override { return Name("test.vegetation.sky"); }
         uint32_t                     GetOrder() const override { return 5u; }
         RenderStageMask              GetStageMask() const override { return StageBit(RenderStage::OPAQUE); }
@@ -188,7 +189,6 @@ namespace {
         bool                         SupportsReverseDepth() const override { return true; }
         std::optional<RendererError> Validate(const FrameExtensionPayload &) const override { return {}; }
 
-        FrameOperationResult Prepare(FrameFeaturePrepareContext &context) override { return OnPrepare(context); }
         FrameOperationResult OnPrepare(FrameFeaturePrepareContext &context) override
         {
             if (shader.IsValid()) {
@@ -230,21 +230,12 @@ float4 FSMain(VSOut i) : SV_Target {
             return FrameOperationComplete{};
         }
 
-        FrameOperationResult Build(FrameGraphBuildContext        &context,
-                                   const SceneRenderStageContext &stage,
-                                   const FrameExtensionPayload   &payload) override
-        {
-            return OnBuildStage(RenderStage::OPAQUE, context,
-                                SceneStageViewContext{.view = stage.view, .color = stage.color, .depth = stage.depth, .extent = stage.extent},
-                                payload);
-        }
-
-        FrameOperationResult OnBuildStage(RenderStage,
+        FrameOperationResult OnBuildStage(RenderStage                  stageKind,
                                           FrameGraphBuildContext      &context,
                                           const SceneStageViewContext &stage,
                                           const FrameExtensionPayload &) override
         {
-            if (!shader.IsValid()) {
+            if (stageKind != RenderStage::OPAQUE || !shader.IsValid()) {
                 return FrameOperationComplete{};
             }
             RasterDraw draw;

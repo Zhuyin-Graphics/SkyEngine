@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <aurora/pipeline/SceneRenderFeature.h>
+#include <aurora/renderer/IRenderStageContributor.h>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <aurora/renderer/RendererHost.h>
 #include <aurora/renderer/RendererProvider.h>
@@ -382,7 +383,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
     enum class ResponseWrite : uint8_t { PRESERVE, CLEAR, DISCARD_LOAD, DISCARD_STORE, RESOLVE, COPY, COMPUTE, END };
     enum class ResponseTarget : uint8_t { COLOR, DEPTH, REACTIVE, END };
 
-    class ResponseProbe final : public ISceneRenderExtension {
+    class ResponseProbe final : public IRenderStageContributor {
     public:
         explicit ResponseProbe(bool late) : late(late)
         {
@@ -394,6 +395,10 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
         uint32_t GetOrder() const override
         {
             return late ? 100 : 0;
+        }
+        RenderStageMask GetStageMask() const override
+        {
+            return StageBit(RenderStage::SKY_AND_MEDIUM);
         }
         bool RequiresDepth() const override
         {
@@ -410,7 +415,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
                 return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Unexpected reactive response probe input"};
             return {};
         }
-        FrameOperationResult Prepare(FrameFeaturePrepareContext &context) override
+        FrameOperationResult OnPrepare(FrameFeaturePrepareContext &context) override
         {
             const auto prepared = shaders.Prepare(context);
             if (std::holds_alternative<FrameError>(prepared) || !late || compute.IsValid())
@@ -437,7 +442,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
             return FrameOperationComplete{};
         }
         FrameOperationResult
-        Build(FrameGraphBuildContext &context, const SceneRenderStageContext &stage, const FrameExtensionPayload &payload) override
+        OnBuildStage(RenderStage, FrameGraphBuildContext &context, const SceneStageViewContext &stage, const FrameExtensionPayload &payload) override
         {
             if (!stage.temporalResponse.graph)
                 return FrameError{FrameErrorCode::INVALID_STATE, "Expected reactive response attachment"};
@@ -504,7 +509,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
                         payload.bytes[1] != 0);
         }
         FrameOperationResult
-        MeasureSceneColor(FrameGraphBuildContext &context, const SceneRenderStageContext &stage, const FrameExtensionPayload &) override
+        OnMeasureSceneColor(FrameGraphBuildContext &context, const SceneStageViewContext &stage, const FrameExtensionPayload &) override
         {
             if (!late)
                 return FrameOperationComplete{};
@@ -526,7 +531,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
 
     enum class MeterWrite : uint8_t { NONE, COLOR, DEPTH, REACTIVE, END };
 
-    class MeterProbe final : public ISceneRenderExtension {
+    class MeterProbe final : public IRenderStageContributor {
     public:
         explicit MeterProbe(bool measure) : measure(measure)
         {
@@ -538,6 +543,10 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
         uint32_t GetOrder() const override
         {
             return measure ? 0 : 100;
+        }
+        RenderStageMask GetStageMask() const override
+        {
+            return StageBit(RenderStage::SKY_AND_MEDIUM);
         }
         bool RequiresDepth() const override
         {
@@ -553,18 +562,18 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
                 return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Unexpected meter input"};
             return {};
         }
-        FrameOperationResult Prepare(FrameFeaturePrepareContext &context) override
+        FrameOperationResult OnPrepare(FrameFeaturePrepareContext &context) override
         {
             return shaders.Prepare(context);
         }
-        FrameOperationResult Build(FrameGraphBuildContext &context, const SceneRenderStageContext &stage, const FrameExtensionPayload &) override
+        FrameOperationResult OnBuildStage(RenderStage, FrameGraphBuildContext &context, const SceneStageViewContext &stage, const FrameExtensionPayload &) override
         {
             source            = stage.color;
             const float value = (measure ? .125f : .25f) * stage.preExposure;
             return Fill(context, shaders.fill, stage.color, {value, value, value, 1}, LoadOp::LOAD);
         }
         FrameOperationResult
-        MeasureSceneColor(FrameGraphBuildContext &context, const SceneRenderStageContext &stage, const FrameExtensionPayload &payload) override
+        OnMeasureSceneColor(FrameGraphBuildContext &context, const SceneStageViewContext &stage, const FrameExtensionPayload &payload) override
         {
             if (!measure)
                 return FrameOperationComplete{};

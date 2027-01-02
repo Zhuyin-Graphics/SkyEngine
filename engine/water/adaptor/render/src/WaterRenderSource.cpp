@@ -5,196 +5,112 @@
 #include <water/adaptor/WaterRenderSource.h>
 
 #include <algorithm>
-#include <aurora/adaptor/assets/ImageAsset.h>
-#include <aurora/adaptor/assets/MeshAsset.h>
-#include <aurora/adaptor/renderer/AssetResourceFeeder.h>
-#include <aurora/renderer/SceneExtensionRetirementQueue.h>
-#include <aurora/rhi/VertexSemantic.h>
 #include <cmath>
 #include <core/hash/Fnv1a.h>
 #include <core/logger/Logger.h>
-#include <cstring>
-#include <framework/asset/AssetManager.h>
 #include <iterator>
 #include <limits>
-#include <optional>
-#include <set>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <water/adaptor/WaterFrameEvaluator.h>
-#include <water/render/WaterRenderFeature.h>
 
 static const char *TAG = "Water.Render";
 
 namespace sky::water {
     namespace {
-        constexpr size_t   MAX_WATER_MESH_CACHE_ENTRIES  = 128;
-        constexpr size_t   MAX_WATER_IMAGE_CACHE_ENTRIES = 128;
-        constexpr uint64_t MAX_WATER_MESH_BYTES          = 64ull * 1024ull * 1024ull;
-
-        uint32_t KnownFormatSize(uint32_t format)
-        {
-            switch (static_cast<aurora::Format>(format)) {
-            case aurora::Format::F_R32: return 4u;
-            case aurora::Format::F_RG32: return 8u;
-            case aurora::Format::F_RGB32: return 12u;
-            case aurora::Format::F_RGBA32: return 16u;
-            case aurora::Format::U_RGBA8: return 4u;
-            default: return 0u;
-            }
-        }
-
-        std::variant<aurora::RendererError, std::shared_ptr<const WaterMeshPatch>>
-        ConvertWaterMesh(const Asset<aurora::Mesh> &asset)
-        {
-            const auto &data      = asset.Data();
-            const auto  indexType = static_cast<aurora::IndexType>(data.indexType);
-            if (data.version != aurora::MeshAssetData::CURRENT_VERSION || data.vertexCount == 0u ||
-                data.vertexCount > 16u * 1024u * 1024u || data.vertexStride < 12u || data.vertexStride > 256u ||
-                data.vertexSize > MAX_WATER_MESH_BYTES ||
-                data.vertexSize != uint64_t(data.vertexCount) * data.vertexStride || data.indexCount == 0u ||
-                (data.indexCount % 3u) != 0u ||
-                (indexType != aurora::IndexType::U16 && indexType != aurora::IndexType::U32)) {
-                return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                            "Water custom mesh header ranges are invalid"};
-            }
-
-            const uint32_t indexElemSize = indexType == aurora::IndexType::U16 ? 2u : 4u;
-            if (data.indexSize > MAX_WATER_MESH_BYTES || data.indexSize != uint64_t(data.indexCount) * indexElemSize ||
-                data.attributes.empty() || data.attributes.size() > 16u) {
-                return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                            "Water custom mesh index or attribute layout is invalid"};
-            }
-
-            std::optional<uint32_t> posOffset;
-            std::optional<uint32_t> normalOffset;
-            std::optional<uint32_t> uvOffset;
-            std::set<std::pair<uint8_t, uint8_t>> seenSemantics;
-            for (const auto &attr : data.attributes) {
-                if (attr.offset > data.vertexStride || !seenSemantics.emplace(attr.semantic, attr.semanticIndex).second) {
-                    return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                                "Water custom mesh vertex attributes are invalid"};
-                }
-                if (const uint32_t fmtSize = KnownFormatSize(attr.format);
-                    fmtSize != 0u && fmtSize > data.vertexStride - attr.offset) {
-                    return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                                "Water custom mesh vertex attribute exceeds vertex stride"};
-                }
-
-                const auto semantic = static_cast<aurora::VertexSemantic>(attr.semantic);
-                if (semantic == aurora::VertexSemantic::POSITION && attr.semanticIndex == 0u) {
-                    if (attr.format != static_cast<uint32_t>(aurora::Format::F_RGB32) ||
-                        12u > data.vertexStride - attr.offset) {
-                        return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                                    "Water custom mesh POSITION requires float3 F_RGB32 within stride"};
-                    }
-                    posOffset = attr.offset;
-                } else if (semantic == aurora::VertexSemantic::NORMAL && attr.semanticIndex == 0u) {
-                    if (attr.format != static_cast<uint32_t>(aurora::Format::F_RGB32) ||
-                        12u > data.vertexStride - attr.offset) {
-                        return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                                    "Water custom mesh NORMAL requires float3 F_RGB32 within stride"};
-                    }
-                    normalOffset = attr.offset;
-                } else if (semantic == aurora::VertexSemantic::UV1 && attr.semanticIndex == 0u) {
-                    if (attr.format != static_cast<uint32_t>(aurora::Format::F_RG32) ||
-                        8u > data.vertexStride - attr.offset) {
-                        return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                                    "Water custom mesh UV1 requires float2 F_RG32 within stride"};
-                    }
-                    uvOffset = attr.offset;
-                }
-            }
-            if (!posOffset) {
-                return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                            "Water custom mesh requires float3 POSITION"};
-            }
-
-            if ((data.vertexData.empty() && data.vertexOffset > std::numeric_limits<uint64_t>::max() - data.vertexSize) ||
-                (data.indexData.empty() && data.indexOffset > std::numeric_limits<uint64_t>::max() - data.indexSize)) {
-                return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                            "Water custom mesh bulk offsets overflow"};
-            }
-
-            std::vector<uint8_t> bulkVertices;
-            std::vector<uint8_t> bulkIndices;
-            const auto          &vertexBytes = data.vertexData.empty()
-                                                   ? (bulkVertices = asset.ReadBulk(data.vertexOffset, data.vertexSize))
-                                                   : data.vertexData;
-            const auto          &indexBytes  = data.indexData.empty()
-                                                   ? (bulkIndices = asset.ReadBulk(data.indexOffset, data.indexSize))
-                                                   : data.indexData;
-            if (vertexBytes.size() != data.vertexSize || indexBytes.size() != data.indexSize) {
-                return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                            "Water custom mesh vertex or index data is incomplete"};
-            }
-
-            WaterMeshPatch patch;
-            patch.vertices.resize(data.vertexCount);
-            for (uint32_t v = 0; v < data.vertexCount; ++v) {
-                const uint8_t *src = vertexBytes.data() + static_cast<size_t>(v) * data.vertexStride;
-                float          pos[3]{};
-                float          norm[3]{0.f, 1.f, 0.f};
-                float          uv[2]{0.f, 0.f};
-                std::memcpy(pos, src + *posOffset, sizeof(pos));
-                if (normalOffset)
-                    std::memcpy(norm, src + *normalOffset, sizeof(norm));
-                if (uvOffset)
-                    std::memcpy(uv, src + *uvOffset, sizeof(uv));
-                for (float f : pos) {
-                    if (!std::isfinite(f))
-                        return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                                    "Water custom mesh vertex position is non-finite"};
-                }
-                for (float f : norm) {
-                    if (!std::isfinite(f))
-                        return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                                    "Water custom mesh vertex normal is non-finite"};
-                }
-                for (float f : uv) {
-                    if (!std::isfinite(f))
-                        return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                                    "Water custom mesh vertex UV is non-finite"};
-                }
-                patch.vertices[v].positionAndU = {pos[0], pos[1], pos[2], uv[0]};
-                patch.vertices[v].normalAndV   = {norm[0], norm[1], norm[2], uv[1]};
-            }
-
-            patch.indices.resize(data.indexCount);
-            if (indexType == aurora::IndexType::U16) {
-                for (uint32_t i = 0; i < data.indexCount; ++i) {
-                    uint16_t raw = 0;
-                    std::memcpy(&raw, indexBytes.data() + static_cast<size_t>(i) * sizeof(uint16_t), sizeof(uint16_t));
-                    if (raw >= data.vertexCount) {
-                        return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                                    "Water custom mesh U16 index exceeds vertex range"};
-                    }
-                    patch.indices[i] = static_cast<uint32_t>(raw);
-                }
-            } else {
-                for (uint32_t i = 0; i < data.indexCount; ++i) {
-                    uint32_t raw = 0;
-                    std::memcpy(&raw, indexBytes.data() + static_cast<size_t>(i) * sizeof(uint32_t), sizeof(uint32_t));
-                    if (raw >= data.vertexCount) {
-                        return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                                    "Water custom mesh U32 index exceeds vertex range"};
-                    }
-                    patch.indices[i] = raw;
-                }
-            }
-            return std::make_shared<const WaterMeshPatch>(std::move(patch));
-        }
+        constexpr size_t   MAX_WATER_MESH_CACHE_ENTRIES = 128u;
+        constexpr uint32_t MAX_WATER_MESH_VERTICES      = 16u * 1024u * 1024u;
 
         bool IsValidFlowImageResource(const aurora::SceneImageResources &image)
         {
             return image.resource.product && image.resource.revision != 0u && image.layout.arrayLayers == 1u &&
                    aurora::RenderImageByteSize(image.layout).has_value();
         }
+
+        uint64_t ComputeWaterMeshKey(const Uuid &meshId, uint64_t revision) noexcept
+        {
+            uint64_t key = Fnv1a64(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(&meshId), sizeof(meshId)));
+            key          = Fnv1a64(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(&revision), sizeof(revision)), key);
+            return key == 0u ? 1u : key;
+        }
+
+        std::variant<aurora::RendererError, std::shared_ptr<const WaterMeshPatch>>
+        ConvertCpuGeometryToWaterMesh(const aurora::CpuPickableGeometry &cpu)
+        {
+            if (cpu.positions.empty() || cpu.indices.empty() || (cpu.indices.size() % 3u) != 0u ||
+                cpu.positions.size() > MAX_WATER_MESH_VERTICES ||
+                cpu.positions.size() > std::numeric_limits<uint32_t>::max() ||
+                cpu.indices.size() > std::numeric_limits<uint32_t>::max()) {
+                return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
+                                             "Water custom mesh geometry topology or counts are invalid"};
+            }
+
+            const bool     hasNormals  = cpu.normals.size() == cpu.positions.size();
+            const bool     hasUvs      = cpu.uvs.size() == cpu.positions.size();
+            const uint32_t vertexCount = static_cast<uint32_t>(cpu.positions.size());
+
+            WaterMeshPatch patch;
+            patch.vertices.resize(vertexCount);
+            for (uint32_t v = 0u; v < vertexCount; ++v) {
+                const Vector3 &pos  = cpu.positions[v];
+                const Vector3  norm = hasNormals ? cpu.normals[v] : Vector3{0.f, 1.f, 0.f};
+                const Vector2  uv   = hasUvs ? cpu.uvs[v] : Vector2{0.f, 0.f};
+                if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z)) {
+                    return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
+                                                 "Water custom mesh vertex position is non-finite"};
+                }
+                if (!std::isfinite(norm.x) || !std::isfinite(norm.y) || !std::isfinite(norm.z)) {
+                    return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
+                                                 "Water custom mesh vertex normal is non-finite"};
+                }
+                if (!std::isfinite(uv.x) || !std::isfinite(uv.y)) {
+                    return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
+                                                 "Water custom mesh vertex UV is non-finite"};
+                }
+                patch.vertices[v].positionAndU = {pos.x, pos.y, pos.z, uv.x};
+                patch.vertices[v].normalAndV   = {norm.x, norm.y, norm.z, uv.y};
+            }
+
+            patch.indices.resize(cpu.indices.size());
+            for (size_t i = 0u; i < cpu.indices.size(); ++i) {
+                const uint32_t idx = cpu.indices[i];
+                if (idx >= vertexCount) {
+                    return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
+                                                 "Water custom mesh index exceeds vertex range"};
+                }
+                patch.indices[i] = idx;
+            }
+            return std::make_shared<const WaterMeshPatch>(std::move(patch));
+        }
+
+        aurora::RendererError MapFrameError(const aurora::FrameError &err)
+        {
+            const auto code = (err.code == aurora::FrameErrorCode::INVALID_STATE || err.code == aurora::FrameErrorCode::STALE_LEASE)
+                                  ? aurora::RendererErrorCode::NOT_READY
+                                  : aurora::RendererErrorCode::INVALID_ARGUMENT;
+            return aurora::RendererError{code, err.message};
+        }
     } // namespace
 
     WaterRenderSource::WaterRenderSource(aurora::RenderFeatureId featureId, std::shared_ptr<WaterFrameEvaluator> evaluation)
-        : evaluator(evaluation ? std::move(evaluation) : std::make_shared<WaterFrameEvaluator>()), id(featureId)
+        : evaluator(evaluation ? std::move(evaluation) : std::make_shared<WaterFrameEvaluator>()), session(featureId)
     {
+    }
+
+    WaterRenderSource::~WaterRenderSource()
+    {
+        ClearMeshCache();
+    }
+
+    void WaterRenderSource::ClearMeshCache()
+    {
+        for (auto &[meshId, entry] : meshCache) {
+            (void)meshId;
+            if (entry.mesh.IsValid())
+                (void)entry.mesh.UnsubscribeCpuGeometry();
+        }
+        meshCache.clear();
     }
 
     void WaterRenderSource::ReportIssues(std::vector<WaterBindingIssue> next)
@@ -215,20 +131,12 @@ namespace sky::water {
     std::optional<aurora::RendererError> WaterRenderSource::Append(aurora::FramePacket                       &packet,
                                                                    const aurora::SceneExtensionSourceContext &context)
     {
-        if (!id.IsValid() || !context.scene.IsValid() || !context.hostEpoch)
-            return aurora::RendererError{aurora::RendererErrorCode::NOT_READY, "Water source requires an active renderer"};
-        if (context.shaders.mode >= aurora::ShaderResourceMode::END)
-            return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT, "Water shader resource mode is invalid"};
-        const bool newSession = registeredScene != context.scene || hostEpoch != context.hostEpoch;
-        if (!newSession && shaders.mode != context.shaders.mode)
-            return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT, "Water shader context changed within the host session"};
-        const bool shadersReady = (context.shaders.mode == aurora::ShaderResourceMode::DEVELOPMENT)
-                                      ? (context.shaders.sources != nullptr)
-                                      : (context.shaders.products.Get() != nullptr);
-        if (!shadersReady)
-            return aurora::RendererError{aurora::RendererErrorCode::NOT_READY, "Water host shader resources are unavailable"};
-        if (!newSession && (shaders.sources != context.shaders.sources || shaders.products.Get() != context.shaders.products.Get()))
-            return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT, "Water shader context changed within the host session"};
+        auto beginRes = session.BeginAppend(context, [](const aurora::ShaderResources &res) {
+            return std::make_shared<WaterRenderFeature>(res);
+        });
+        if (const auto *error = std::get_if<aurora::RendererError>(&beginRes))
+            return *error;
+        const auto &activeSession = std::get<aurora::SceneExtensionSessionHelper<WaterRenderFeature>::Session>(beginRes);
 
         struct ResolvedWorld {
             WaterRenderFrame                       frame;
@@ -236,13 +144,11 @@ namespace sky::water {
             std::vector<aurora::RenderResourceKey> resources;
         };
 
-        const auto                                                      candidate = newSession ? std::make_shared<WaterRenderFeature>(context.shaders) : feature;
         std::vector<aurora::FrameExtensionPayload>                      additions;
         std::vector<std::shared_ptr<const aurora::SceneImageResources>> nextRetainedFlowImages;
         std::vector<WaterBindingIssue>                                  nextIssues;
         std::unordered_map<Uuid, ResolvedWorld>                         nextFrames;
         std::unordered_set<Uuid>                                        usedMeshes;
-        std::unordered_set<Uuid>                                        usedFallbackImages;
 
         const auto fail = [&](const Uuid &world, const WaterError &error) -> std::optional<aurora::RendererError> {
             nextIssues.push_back({world, error, false});
@@ -262,111 +168,117 @@ namespace sky::water {
             return error;
         };
 
-        const auto resolveFlowMap =
-            [&](const Uuid &flowId) -> aurora::SceneImageResult {
-            if (context.resources) {
-                auto result = context.resources->ResolveImage(flowId, context.renderer, aurora::SceneImageUsage::MATERIAL);
-                if (const auto *ready = std::get_if<std::shared_ptr<const aurora::SceneImageResources>>(&result);
-                    ready && *ready && !IsValidFlowImageResource(**ready)) {
-                    return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                                 "Water flow map source returned an invalid image version"};
-                }
-                return result;
+        const auto resolveFlowMap = [&](const Uuid &flowId) -> aurora::SceneImageResult {
+            if (!context.resources) {
+                return aurora::RendererError{aurora::RendererErrorCode::NOT_READY,
+                                             "Water flow map requires a scene resource source"};
             }
-            usedFallbackImages.insert(flowId);
-            const auto asset = AssetManager::Get()->LoadAsset(flowId);
-            if (!asset) {
+            auto result = context.resources->ResolveImage(flowId, context.renderer, aurora::SceneImageUsage::MATERIAL);
+            if (const auto *ready = std::get_if<std::shared_ptr<const aurora::SceneImageResources>>(&result);
+                ready && *ready && !IsValidFlowImageResource(**ready)) {
                 return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                             "Water flow map asset could not be loaded"};
+                                             "Water flow map source returned an invalid image version"};
             }
-            if (asset->GetType() != Name(std::string(AssetTraits<aurora::Texture>::ASSET_TYPE).c_str())) {
-                return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                             "Water flow map asset type mismatch"};
-            }
-            if (asset->GetStatus() == AssetBase::Status::FAILED) {
-                return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                             "Water flow map asset load failed"};
-            }
-            if (!asset->IsLoaded()) {
-                return {};
-            }
-
-            const auto texAsset = std::static_pointer_cast<Asset<aurora::Texture>>(asset);
-            const auto cached   = fallbackImageCache.find(flowId);
-            if (cached != fallbackImageCache.end() && cached->second.asset == asset &&
-                cached->second.revision == texAsset->GetRevision() &&
-                cached->second.instanceId == texAsset->GetInstanceId() && cached->second.image) {
-                return cached->second.image;
-            }
-
-            aurora::RenderImageLayout layout;
-            auto converted = aurora::ConvertSceneTextureData(*texAsset, context.renderer, aurora::SceneImageUsage::MATERIAL, &layout);
-            if (const auto *err = std::get_if<aurora::RendererError>(&converted)) {
-                return *err;
-            }
-            aurora::SceneImageResources imageRes;
-            imageRes.resource = {flowId, ++nextFallbackRevision, 0u};
-            imageRes.layout   = layout;
-            if (!IsValidFlowImageResource(imageRes)) {
-                return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                             "Water flow map conversion produced an invalid image version"};
-            }
-            auto shared = std::make_shared<const aurora::SceneImageResources>(std::move(imageRes));
-            if (fallbackImageCache.size() >= MAX_WATER_IMAGE_CACHE_ENTRIES && !fallbackImageCache.contains(flowId)) {
-                std::erase_if(fallbackImageCache, [&](const auto &entry) { return !usedFallbackImages.contains(entry.first); });
-                if (fallbackImageCache.size() >= MAX_WATER_IMAGE_CACHE_ENTRIES && !fallbackImageCache.empty())
-                    fallbackImageCache.erase(fallbackImageCache.begin());
-            }
-            fallbackImageCache[flowId] = {texAsset->GetRevision(), texAsset->GetInstanceId(), asset, shared};
-            return shared;
+            return result;
         };
 
         const auto resolveCustomMesh = [&](const Uuid &meshId)
             -> std::variant<std::monostate, aurora::RendererError, std::pair<uint64_t, std::shared_ptr<const WaterMeshPatch>>> {
+            if (!context.resources) {
+                return aurora::RendererError{aurora::RendererErrorCode::NOT_READY,
+                                             "Water custom mesh requires a scene resource source"};
+            }
             usedMeshes.insert(meshId);
-            const auto asset = AssetManager::Get()->LoadAsset(meshId);
-            if (!asset) {
+
+            auto resolved = context.resources->ResolveMeshGeometry(meshId, context.renderer);
+            if (std::holds_alternative<std::monostate>(resolved))
+                return std::monostate{};
+            if (const auto *err = std::get_if<aurora::RendererError>(&resolved))
+                return *err;
+
+            const auto &handle = std::get<aurora::SceneMeshGeometryHandle>(resolved);
+            if (!handle.mesh.IsValid()) {
                 return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                            "Water custom mesh asset could not be loaded"};
-            }
-            if (asset->GetType() != Name(std::string(AssetTraits<aurora::Mesh>::ASSET_TYPE).c_str())) {
-                return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                            "Water custom mesh asset type mismatch"};
-            }
-            if (asset->GetStatus() == AssetBase::Status::FAILED) {
-                return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                            "Water custom mesh asset load failed"};
-            }
-            if (!asset->IsLoaded()) {
-                return {};
+                                             "Water custom mesh source returned an invalid mesh handle"};
             }
 
-            const auto meshAsset = std::static_pointer_cast<Asset<aurora::Mesh>>(asset);
-            const auto cached    = meshCache.find(meshId);
-            if (cached != meshCache.end() && cached->second.asset == asset &&
-                cached->second.revision == meshAsset->GetRevision() &&
-                cached->second.instanceId == meshAsset->GetInstanceId() && cached->second.patch) {
+            if (const auto cached = meshCache.find(meshId); cached != meshCache.end()) {
+                if (cached->second.mesh == handle.mesh) {
+                    if (cached->second.revision == handle.revision && cached->second.patch) {
+                        return std::pair{cached->second.meshKey, cached->second.patch};
+                    }
+                    const auto cpu = cached->second.mesh.GetCpuGeometry();
+                    if (!cpu) {
+                        cached->second.revision = handle.revision;
+                        cached->second.patch.reset();
+                        return std::monostate{};
+                    }
+                    auto converted = ConvertCpuGeometryToWaterMesh(*cpu);
+                    if (const auto *err = std::get_if<aurora::RendererError>(&converted))
+                        return *err;
+                    cached->second.revision = handle.revision;
+                    cached->second.meshKey  = ComputeWaterMeshKey(meshId, handle.revision);
+                    cached->second.patch    = std::get<std::shared_ptr<const WaterMeshPatch>>(std::move(converted));
+                    return std::pair{cached->second.meshKey, cached->second.patch};
+                }
+
+                // Underlying RenderMesh proxy changed: subscribe new handle before releasing old subscription.
+                aurora::RenderMesh nextMesh = handle.mesh;
+                if (const auto sub = nextMesh.SubscribeCpuGeometry(); std::holds_alternative<aurora::FrameError>(sub))
+                    return MapFrameError(std::get<aurora::FrameError>(sub));
+                if (cached->second.mesh.IsValid())
+                    (void)cached->second.mesh.UnsubscribeCpuGeometry();
+                cached->second.mesh     = std::move(nextMesh);
+                cached->second.revision = handle.revision;
+                cached->second.meshKey  = ComputeWaterMeshKey(meshId, handle.revision);
+                cached->second.patch.reset();
+
+                const auto cpu = cached->second.mesh.GetCpuGeometry();
+                if (!cpu)
+                    return std::monostate{};
+                auto converted = ConvertCpuGeometryToWaterMesh(*cpu);
+                if (const auto *err = std::get_if<aurora::RendererError>(&converted))
+                    return *err;
+                cached->second.patch = std::get<std::shared_ptr<const WaterMeshPatch>>(std::move(converted));
                 return std::pair{cached->second.meshKey, cached->second.patch};
             }
 
-            auto converted = ConvertWaterMesh(*meshAsset);
-            if (const auto *err = std::get_if<aurora::RendererError>(&converted)) {
-                return *err;
+            aurora::RenderMesh nextMesh = handle.mesh;
+            if (const auto sub = nextMesh.SubscribeCpuGeometry(); std::holds_alternative<aurora::FrameError>(sub))
+                return MapFrameError(std::get<aurora::FrameError>(sub));
+
+            std::shared_ptr<const WaterMeshPatch> patch;
+            if (const auto cpu = nextMesh.GetCpuGeometry()) {
+                auto converted = ConvertCpuGeometryToWaterMesh(*cpu);
+                if (const auto *err = std::get_if<aurora::RendererError>(&converted)) {
+                    (void)nextMesh.UnsubscribeCpuGeometry();
+                    return *err;
+                }
+                patch = std::get<std::shared_ptr<const WaterMeshPatch>>(std::move(converted));
             }
-            auto           patch      = std::get<std::shared_ptr<const WaterMeshPatch>>(std::move(converted));
-            const uint64_t rev        = meshAsset->GetRevision();
-            const Uuid     instId     = meshAsset->GetInstanceId();
-            uint64_t       meshKey    = Fnv1a64(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(&meshId), sizeof(meshId)));
-            meshKey = Fnv1a64(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(&rev), sizeof(rev)), meshKey);
-            meshKey = Fnv1a64(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(&instId), sizeof(instId)), meshKey);
-            if (meshKey == 0u)
-                meshKey = 1u;
-            if (meshCache.size() >= MAX_WATER_MESH_CACHE_ENTRIES && !meshCache.contains(meshId)) {
-                std::erase_if(meshCache, [&](const auto &entry) { return !usedMeshes.contains(entry.first); });
-                if (meshCache.size() >= MAX_WATER_MESH_CACHE_ENTRIES && !meshCache.empty())
-                    meshCache.erase(meshCache.begin());
+
+            if (meshCache.size() >= MAX_WATER_MESH_CACHE_ENTRIES) {
+                for (auto it = meshCache.begin(); it != meshCache.end();) {
+                    if (!usedMeshes.contains(it->first)) {
+                        if (it->second.mesh.IsValid())
+                            (void)it->second.mesh.UnsubscribeCpuGeometry();
+                        it = meshCache.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                if (meshCache.size() >= MAX_WATER_MESH_CACHE_ENTRIES && !meshCache.empty()) {
+                    auto victim = meshCache.begin();
+                    if (victim->second.mesh.IsValid())
+                        (void)victim->second.mesh.UnsubscribeCpuGeometry();
+                    meshCache.erase(victim);
+                }
             }
-            meshCache[meshId] = {rev, instId, meshKey, asset, patch};
+
+            const uint64_t meshKey = ComputeWaterMeshKey(meshId, handle.revision);
+            meshCache.emplace(meshId, CachedWaterMesh{handle.revision, meshKey, std::move(nextMesh), patch});
+            if (!patch)
+                return std::monostate{};
             return std::pair{meshKey, patch};
         };
 
@@ -388,7 +300,7 @@ namespace sky::water {
                 resolved.frame = std::move(*evaluated.frame);
                 resolved.extras.resize(resolved.frame.drawCount);
 
-                for (uint32_t i = 0; i < resolved.frame.drawCount; ++i) {
+                for (uint32_t i = 0u; i < resolved.frame.drawCount; ++i) {
                     const auto &draw = resolved.frame.draws[i];
                     if (draw.flowMapAsset) {
                         const auto flowRes = resolveFlowMap(draw.flowMapAsset);
@@ -416,9 +328,8 @@ namespace sky::water {
                             return failRenderer(view.world, *err);
                         if (const auto *entry = std::get_if<std::pair<uint64_t, std::shared_ptr<const WaterMeshPatch>>>(&meshRes);
                             entry && entry->second) {
-                            if (!candidate->HasCustomMesh(entry->first))
-                                candidate->RegisterCustomMesh(entry->first, entry->second);
                             resolved.extras[i].customMeshKey = entry->first;
+                            resolved.extras[i].customMesh    = entry->second;
                         }
                     }
                 }
@@ -427,7 +338,7 @@ namespace sky::water {
             }
 
             const auto duplicate = [&](const auto &payload) {
-                return payload.feature == candidate->GetName() &&
+                return payload.feature == activeSession.feature->GetName() &&
                        std::find(payload.outputs.begin(), payload.outputs.end(), view.output) != payload.outputs.end();
             };
             if (std::any_of(packet.extensions.begin(), packet.extensions.end(), duplicate) ||
@@ -443,39 +354,29 @@ namespace sky::water {
             additions.push_back(std::move(payload));
         }
 
-        if (newSession)
-            packet.featureCommands.push_back(aurora::RegisterSceneExtension{id, context.scene, candidate});
-        packet.extensions.insert(packet.extensions.end(), std::make_move_iterator(additions.begin()), std::make_move_iterator(additions.end()));
+        session.Commit(packet, context, activeSession);
+        packet.extensions.insert(packet.extensions.end(), std::make_move_iterator(additions.begin()),
+                                 std::make_move_iterator(additions.end()));
         ReportIssues(std::move(nextIssues));
 
-        std::erase_if(meshCache, [&](const auto &entry) { return !usedMeshes.contains(entry.first); });
-        std::erase_if(fallbackImageCache, [&](const auto &entry) { return !usedFallbackImages.contains(entry.first); });
-        std::vector<uint64_t> activeMeshKeys;
-        activeMeshKeys.reserve(meshCache.size());
-        for (const auto &[meshId, entry] : meshCache) {
-            (void)meshId;
-            activeMeshKeys.push_back(entry.meshKey);
+        for (auto it = meshCache.begin(); it != meshCache.end();) {
+            if (!usedMeshes.contains(it->first)) {
+                if (it->second.mesh.IsValid())
+                    (void)it->second.mesh.UnsubscribeCpuGeometry();
+                it = meshCache.erase(it);
+            } else {
+                ++it;
+            }
         }
-        candidate->PruneCustomMeshes(activeMeshKeys);
         retainedFlowImages = std::move(nextRetainedFlowImages);
-        if (newSession) {
-            feature = candidate;
-            shaders = context.shaders;
-        }
-        registeredScene = context.scene;
-        hostEpoch       = context.hostEpoch;
         return {};
     }
 
     void WaterRenderSource::RequestRetire()
     {
-        if (registeredScene.IsValid())
-            aurora::SceneExtensionRetirementQueue::Get()->Request(id, registeredScene);
-        registeredScene = {};
-        hostEpoch       = 0;
+        session.RequestRetire();
         retainedFlowImages.clear();
-        meshCache.clear();
-        fallbackImageCache.clear();
+        ClearMeshCache();
         issues.clear();
     }
 } // namespace sky::water

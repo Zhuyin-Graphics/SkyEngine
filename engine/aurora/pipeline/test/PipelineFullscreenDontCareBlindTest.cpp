@@ -22,7 +22,7 @@
 #include <aurora/pipeline/SceneBloom.h>
 #include <aurora/pipeline/SceneGi.h>
 #include <aurora/pipeline/SceneHighlight.h>
-#include <aurora/pipeline/SceneMedium.h>
+#include <aurora/renderer/SceneMedium.h>
 #include <aurora/pipeline/ScenePostProcess.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/pipeline/SceneTsaa.h>

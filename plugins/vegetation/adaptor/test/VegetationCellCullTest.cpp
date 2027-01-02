@@ -10,6 +10,7 @@
 #include <vegetation/adaptor/VegetationCellManager.h>
 #include <vegetation/adaptor/VegetationGeometry.h>
 #include <vegetation/adaptor/VegetationRenderFeature.h>
+#include <vegetation/adaptor/VegetationRenderSource.h>
 
 #include <cmath>
 #include <gtest/gtest.h>

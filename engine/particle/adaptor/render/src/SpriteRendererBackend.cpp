@@ -4,8 +4,8 @@
 #include "ParticleSpritePass.h"
 
 #include <algorithm>
-#include <aurora/pipeline/SceneBlackboard.h>
 #include <aurora/renderer/PassResourceBindings.h>
+#include <aurora/renderer/SceneMedium.h>
 #include <cmath>
 #include <particle/ParticleGpuLayout.h>
 
@@ -13,8 +13,7 @@ namespace sky::particle {
     aurora::FrameOperationResult
     SpriteRendererBackend::Prepare(aurora::FrameFeaturePrepareContext &context, const aurora::ShaderResources &files, bool needReactive)
     {
-        return PrepareParticleShaders(context, files, "particle/ParticleSpriteRender.slang", "Particle shader sources are unavailable", needReactive,
-                                      spriteShader, reactiveShader);
+        return PrepareParticleShaders(context, files, "particle/ParticleSpriteRender.slang", needReactive, spriteShader, reactiveShader);
     }
 
     aurora::FrameOperationResult SpriteRendererBackend::EncodeDraw(aurora::FrameGraphBuildContext      &context,
@@ -63,10 +62,7 @@ namespace sky::particle {
         if (!renderer.paramBlockBytes.empty())
             (void)ReadGpuParamBlock(renderer.paramBlockBytes, 0u, spriteCfg);
 
-        auto sceneToLogical = aurora::RenderIdentityMatrix();
-        sceneToLogical.v[5] = -1.f;
-
-        const Matrix4 clipProj = target->logicalToClip * sceneToLogical * stage.view.view.projection;
+        const Matrix4 clipProj = stage.logicalToClip * stage.sceneToLogical * stage.view.view.projection;
         const Matrix4 invProj  = clipProj.Inverse();
         const bool    invProjOk =
             std::isfinite(invProj.v[10]) && std::isfinite(invProj.v[14]) && std::isfinite(invProj.v[11]) && std::isfinite(invProj.v[15]);
@@ -101,9 +97,8 @@ namespace sky::particle {
         params.cameraUp       = {viewInv.v[4], viewInv.v[5], viewInv.v[6], 0.f};
         params.cameraPosition = {viewInv.v[12], viewInv.v[13], viewInv.v[14], stage.view.view.projection.v[15] != 0.f ? 1.f : 0.f};
 
-        const auto *bb             = aurora::BlackboardFromStageContext(stage);
-        const auto  fog            = (bb && bb->medium) ? *bb->medium : aurora::SceneHeightFog{};
-        const auto  mediumLighting = bb ? bb->mediumLighting : aurora::SceneMediumLightingResources{};
+        const auto  fog            = stage.medium.medium ? *stage.medium.medium : aurora::SceneHeightFog{};
+        const auto &mediumLighting = stage.medium.lighting;
         params.medium              = {fog.extinction, fog.baseHeight, 1.f / fog.scaleHeight, fog.maxDistance};
         params.mediumColor         = {fog.color.x, fog.color.y, fog.color.z,
                               renderer.blend == ParticleBlendMode::ALPHA           ? 0.f
@@ -117,9 +112,7 @@ namespace sky::particle {
         params.softParams  = {invFadeDist, stage.reverseDepth ? 1.f : 0.f, 1.f / static_cast<float>(std::max(1u, stage.extent.width)),
                               1.f / static_cast<float>(std::max(1u, stage.extent.height))};
         params.projParams  = invProjOk ? Vector4{invProj.v[10], invProj.v[14], invProj.v[11], invProj.v[15]} : Vector4{0.f, 0.f, 0.f, 1.f};
-        const float preExp = bb ? bb->frameExposure.preExposure : stage.preExposure;
-        const float invPreExp = bb ? bb->frameExposure.invPreExposure : stage.invPreExposure;
-        params.exposure       = {preExp, invPreExp, 0.f, 0.f};
+        params.exposure       = {stage.preExposure, stage.invPreExposure, 0.f, 0.f};
         const auto volume     = aurora::PackSceneMedium(fog);
         std::copy(volume.begin(), volume.end(), params.volume);
 

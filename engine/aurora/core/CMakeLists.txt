@@ -15,6 +15,7 @@ set(RESOURCE_DATA_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/resource/Skin.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/renderer/SceneBloom.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/renderer/SceneGi.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/renderer/SceneMedium.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/renderer/ScenePostProcessSettings.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/renderer/SceneTsaa.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/renderer/SceneViewSettings.cpp

@@ -3,11 +3,11 @@
 #include <array>
 #include <aurora/pipeline/SceneDecal.h>
 #include <aurora/pipeline/SceneHighlight.h>
-#include <aurora/pipeline/SceneMedium.h>
 #include <aurora/pipeline/SceneOcclusionCuller.h>
 #include <aurora/pipeline/ScenePostProcess.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/renderer/IRenderStageContributor.h>
+#include <aurora/renderer/SceneMedium.h>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -74,6 +74,7 @@ namespace sky::aurora {
         std::optional<SceneHeightFog> medium;
         SceneMediumLightingResources  mediumLighting{};
         SceneMediumRenderQuality      mediumQuality{};
+        ScenePrimaryDirectionalLight  primaryLight{};
         SceneViewSettings             viewSettings{};
         SceneEnvironmentInputs        environmentImages{};
         ScenePostProcessSettings      postSettings{};
@@ -87,31 +88,13 @@ namespace sky::aurora {
         template <class T>
         void SetSlot(SceneExtensionTypeId typeId, std::shared_ptr<T> value)
         {
-            if (typeId == 0) {
-                return;
-            }
-            std::shared_ptr<const void> erased = std::move(value);
-            for (auto &slot : customSlots) {
-                if (slot.typeId == typeId) {
-                    slot.data = std::move(erased);
-                    return;
-                }
-            }
-            customSlots.push_back({typeId, std::move(erased)});
+            stageSlots.Set(typeId, std::move(value));
         }
 
         template <class T>
         std::shared_ptr<const T> GetSlot(SceneExtensionTypeId typeId) const noexcept
         {
-            if (typeId == 0) {
-                return {};
-            }
-            for (const auto &slot : customSlots) {
-                if (slot.typeId == typeId) {
-                    return std::static_pointer_cast<const T>(slot.data);
-                }
-            }
-            return {};
+            return stageSlots.Get<T>(typeId);
         }
 
         SceneStageViewContext MakeStageViewContext(const PreparedViewData &view) noexcept
@@ -126,34 +109,27 @@ namespace sky::aurora {
                 .extent                 = extent,
                 .hiZExtent              = hiZ.extent,
                 .hiZMipCount            = hiZ.mipCount,
+                .sceneToLogical         = sceneToLogical,
+                .logicalToClip          = target.logicalToClip,
                 .jitteredViewProjection = jitteredViewProjection,
                 .stableViewProjection   = stableViewProjection,
                 .reverseDepth           = reverseDepth,
                 .tsaaActive             = tsaaActive,
                 .tbdrSkipDepthPrepass   = tbdrSkipDepthPrepass,
-                .blackboard             = this,
                 .preExposure            = frameExposure.preExposure,
                 .invPreExposure         = frameExposure.invPreExposure,
                 .sceneMediumPassActive  = sceneMediumPassActive,
+                .medium                 = {.medium = medium ? &*medium : nullptr, .lighting = mediumLighting, .quality = mediumQuality},
+                .shadow                 = {.atlas              = shadowAtlas,
+                                           .resolution         = shadowResolution,
+                                           .cascadeCount       = shadowCascadeCount,
+                                           .cascadeProjections = shadowCascadeProjections},
+                .primaryLight           = primaryLight,
+                .slots                  = &stageSlots,
             };
         }
 
-    private:
-        struct CustomSlot {
-            SceneExtensionTypeId        typeId = 0;
-            std::shared_ptr<const void> data;
-        };
-        std::vector<CustomSlot> customSlots;
+        SceneStageSlotTable stageSlots;
     };
-
-    inline SceneBlackboard *BlackboardFromStageContext(const SceneStageViewContext &stage) noexcept
-    {
-        return static_cast<SceneBlackboard *>(stage.blackboard);
-    }
-
-    inline SceneBlackboard *BlackboardFromStageContext(const SceneRenderStageContext &stage) noexcept
-    {
-        return static_cast<SceneBlackboard *>(stage.blackboard);
-    }
 
 } // namespace sky::aurora

@@ -5,6 +5,7 @@
 #include <aurora/resource/MeshBuilder.h>
 #include <aurora/rhi/ShaderParameters.h>
 #include <core/math/Matrix4.h>
+#include <core/math/Vector2.h>
 #include <core/math/Vector3.h>
 #include <core/math/Vector4.h>
 #include <core/name/Name.h>
@@ -32,6 +33,8 @@ namespace sky::aurora {
 
     struct CpuPickableGeometry {
         std::vector<Vector3>         positions;
+        std::vector<Vector3>         normals;
+        std::vector<Vector2>         uvs;
         std::vector<uint32_t>        indices;
         std::vector<CpuSubMeshRange> subMeshes;
         AABB                         bounds;

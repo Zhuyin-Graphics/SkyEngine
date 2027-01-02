@@ -6,6 +6,8 @@
 #include <aurora/adaptor/assets/MeshAsset.h>
 #include <aurora/adaptor/renderer/AssetResourceFeeder.h>
 #include <aurora/adaptor/renderer/SceneRenderExtensionSourceRegistry.h>
+#include <aurora/renderer/IRenderStageContributor.h>
+#include <aurora/renderer/RenderResourceHost.h>
 #include <aurora/renderer/SceneExtensionRetirementQueue.h>
 #include <aurora/rhi/VertexSemantic.h>
 #include <aurora/shader/ShaderFileSystem.h>
@@ -214,10 +216,14 @@ TEST(WaterModules, ProcessMetadataSurvivesManagerReplacementAndLiveSessionShutdo
         ASSERT_FALSE(provider->BuildAuthoredRenderFrame(world->GetRuntimeId(), 0.2, nullptr, authoredFrame));
         EXPECT_EQ(authoredFrame.drawCount, 3u);
 
-        aurora::SceneExtensionSourceView    views[] = {{world->GetRuntimeId(), {0, 1}}};
+        auto                                resourceHost = aurora::RenderResourceHost::Create();
+        auto                                feeder       = std::make_shared<aurora::AssetResourceFeeder>(resourceHost);
+        aurora::SceneExtensionSourceView    views[]      = {{world->GetRuntimeId(), {0, 1}}};
         aurora::SceneExtensionSourceContext extCtx;
         extCtx.scene           = {aurora::BuiltinRenderFeatureIndex::EDITOR_SCENE, 1};
         extCtx.hostEpoch       = 1u;
+        extCtx.renderer        = {.backend = aurora::API::VULKAN};
+        extCtx.resources       = feeder;
         extCtx.shaders.sources = std::make_shared<aurora::ShaderFileSystem>();
         extCtx.views           = views;
 

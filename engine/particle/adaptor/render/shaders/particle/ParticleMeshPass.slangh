@@ -1,5 +1,5 @@
 // Generated from particle/ParticleMeshPass.h; do not edit.
-// Inputs: 51472a4c204a1f16c9daccbe4144248488c3fbb5c95228d79d1667e743d63bfe; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+// Inputs: 1f7f75747aaa71a4c1564b95d770888f0342860e81b415f8df360a44d0a139b5; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES
@@ -10,7 +10,7 @@ struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owne
 struct AuroraFieldAttribute { string path; };
 #endif
 
-#include <aurora/pipeline/SceneMediumLayout.slangh>
+#include <aurora/renderer/SceneMediumLayout.slangh>
 struct ParticleMeshParams
 {
     [AuroraField("viewProjection")] column_major float4x4 viewProjection;

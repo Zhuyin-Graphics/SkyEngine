@@ -7,9 +7,9 @@
 #include <array>
 #include <aurora/pipeline/SceneBloom.h>
 #include <aurora/pipeline/SceneGi.h>
-#include <aurora/pipeline/SceneMedium.h>
 #include <aurora/pipeline/SceneTsaa.h>
 #include <aurora/renderer/IRenderFeature.h>
+#include <aurora/renderer/SceneMedium.h>
 #include <aurora/renderer/SceneViewSettings.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <core/file/FileSystem.h>

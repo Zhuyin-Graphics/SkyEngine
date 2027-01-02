@@ -126,7 +126,7 @@ class ShaderHeaderExportTest(unittest.TestCase):
             self.assertEqual(error, '')
             found.update({name.rsplit('/', 1)[-1]: text for _, name, text in exports})
         for name in ('SceneEnvironmentPass.h', 'SceneSkyProbePass.h', 'EnvironmentPass.h', 'ParticleSpritePass.h'):
-            self.assertIn('#include <aurora/pipeline/SceneMediumLayout.slangh>', found[name])
+            self.assertIn('#include <aurora/renderer/SceneMediumLayout.slangh>', found[name])
             self.assertIn('[SCENE_MEDIUM_VECTOR_COUNT];', found[name])
         self.assertIn('static const uint SCENE_MEDIUM_VECTOR_COUNT = 16;', found['SceneMediumLayout.h'])
 

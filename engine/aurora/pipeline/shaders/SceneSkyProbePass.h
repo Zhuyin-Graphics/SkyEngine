@@ -3,7 +3,7 @@
 //
 #pragma once
 
-#include <aurora/pipeline/SceneMediumLayout.h>
+#include <aurora/renderer/SceneMediumLayout.h>
 #include <aurora/shader/SharedShader.h>
 
 #define AURORA_SCENE_SKY_PROBE_FIELDS(F, A, T)                                                                                                       \

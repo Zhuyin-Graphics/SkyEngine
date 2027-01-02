@@ -14,6 +14,7 @@
 #include <gtest/gtest.h>
 #include <terrain/TerrainRenderSink.h>
 #include <terrain/adaptor/TerrainRenderFeature.h>
+#include <terrain/adaptor/TerrainRenderSource.h>
 
 #include <array>
 #include <cstddef>
@@ -22,6 +23,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <set>
 #include <span>
 #include <string>
 #include <type_traits>
@@ -180,22 +182,6 @@ namespace {
             liveBuffers.erase(handle.index);
             return aurora::FrameOperationComplete{};
         }
-        aurora::FrameOperationResult WritePersistentBuffer(aurora::BufferHandle handle, uint64_t offset, std::span<const std::byte> data) override
-        {
-            const auto it = liveBuffers.find(handle.index);
-            if (it == liveBuffers.end() || offset + data.size() > it->second.second.size()) {
-                return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, "Buffer write out of bounds"};
-            }
-            if (!data.empty()) {
-                std::memcpy(it->second.second.data() + offset, data.data(), data.size());
-            }
-            return aurora::FrameOperationComplete{};
-        }
-        std::optional<aurora::BackendBufferDesc> GetBufferDesc(aurora::BufferHandle handle) const noexcept override
-        {
-            const auto it = liveBuffers.find(handle.index);
-            return it == liveBuffers.end() ? std::nullopt : std::optional<aurora::BackendBufferDesc>{it->second.first};
-        }
 
         std::shared_ptr<aurora::PreparedFrame>                                       frame;
         aurora::FrameBuildInputs                                                     inputs;
@@ -203,6 +189,95 @@ namespace {
         uint32_t                                                                     nextBufferId = 1u;
         std::map<uint32_t, std::shared_ptr<const aurora::ShaderReflection>>          liveShaders;
         std::map<uint32_t, std::pair<aurora::BackendBufferDesc, std::vector<uint8_t>>> liveBuffers;
+    };
+
+    class MockTerrainBuildContext final : public aurora::FrameGraphBuildContext {
+    public:
+        explicit MockTerrainBuildContext(const aurora::FrameBuildInputs &inInputs) : inputs(inInputs) {}
+
+        std::variant<aurora::FrameError, aurora::GraphBufferHandle> CreateBuffer(const aurora::Buffer::Descriptor &) override
+        {
+            return aurora::GraphBufferHandle{1u, nextHandle++};
+        }
+        std::variant<aurora::FrameError, aurora::GraphImageHandle> CreateImage(const aurora::Image::Descriptor &) override
+        {
+            return aurora::GraphImageHandle{1u, nextHandle++};
+        }
+        std::variant<aurora::FrameError, aurora::FramePersistentImage> CreatePersistentImage(const aurora::Image::Descriptor &) override
+        {
+            return aurora::FramePersistentImage{};
+        }
+        std::variant<aurora::FrameError, aurora::FrameImportedImage>
+        ImportPersistentImage(const aurora::FramePersistentImage &, aurora::ImageLayout) override
+        {
+            return aurora::FrameImportedImage{aurora::GraphImageHandle{1u, nextHandle++}, true};
+        }
+        std::variant<aurora::FrameError, aurora::FramePersistentBuffer>
+        CreatePersistentBuffer(const aurora::Buffer::Descriptor &desc) override
+        {
+            const aurora::BufferHandle handle{nextHandle++, 1u};
+            const uint32_t             idx = handle.index;
+            livePersistentBuffers->insert(idx);
+            std::weak_ptr<std::set<uint32_t>> weakLive = livePersistentBuffers;
+            std::shared_ptr<void>             owner(new uint32_t(idx), [weakLive](uint32_t *p) {
+                if (auto live = weakLive.lock()) {
+                    live->erase(*p);
+                }
+                delete p;
+            });
+            return MakePersistentBuffer(handle, desc, std::move(owner));
+        }
+        std::variant<aurora::FrameError, aurora::FrameImportedBuffer>
+        ImportPersistentBuffer(const aurora::FramePersistentBuffer &buffer, aurora::CopyBufferState) override
+        {
+            const uint32_t              ghIdx = nextHandle++;
+            const bool                  init  = initializedBuffers.contains(buffer.GetHandle().index);
+            importedBuffers[ghIdx]            = buffer.GetHandle();
+            return aurora::FrameImportedBuffer{aurora::GraphBufferHandle{1u, ghIdx}, init};
+        }
+        aurora::FrameOperationResult Copy(aurora::BufferCopyPass pass) override
+        {
+            if (const auto it = importedBuffers.find(pass.destination.index); it != importedBuffers.end()) {
+                initializedBuffers.insert(it->second.index);
+            }
+            return aurora::FrameOperationComplete{};
+        }
+        aurora::FrameOperationResult Copy(aurora::BufferImageCopyPass) override { return aurora::FrameOperationComplete{}; }
+        aurora::FrameOperationResult Raster(aurora::FrameRasterPass) override { return aurora::FrameOperationComplete{}; }
+        aurora::FrameOperationResult Compute(aurora::FrameComputePass) override { return aurora::FrameOperationComplete{}; }
+        aurora::FrameOperationResult ClearImage(aurora::ClearImagePass) override { return aurora::FrameOperationComplete{}; }
+        aurora::FrameOperationResult Export(aurora::GraphBufferExport) override { return aurora::FrameOperationComplete{}; }
+        aurora::FrameOperationResult Export(aurora::GraphImageHandle) override { return aurora::FrameOperationComplete{}; }
+
+        const aurora::FrameBuildInputs          &GetInputs() const override { return inputs; }
+        std::optional<aurora::FrameRenderTarget> GetOutput(aurora::ViewportId) const override { return std::nullopt; }
+        std::optional<aurora::GraphImageHandle>  ResolveViewOutput(aurora::ViewOutputRef) const override { return std::nullopt; }
+        std::optional<aurora::GraphImageHandle>  ResolveImage(const aurora::RenderResourceKey &) const override { return std::nullopt; }
+        std::variant<aurora::FrameError, aurora::ShaderHandle> CreateShader(const aurora::RenderTechniqueData &) override
+        {
+            return aurora::FrameError{aurora::FrameErrorCode::UNSUPPORTED, "unused"};
+        }
+        std::variant<aurora::FrameError, aurora::SamplerHandle> CreateSampler(const aurora::Sampler::Descriptor &) override
+        {
+            return aurora::SamplerHandle{nextHandle++, 1u};
+        }
+        std::variant<aurora::FrameError, aurora::RasterBufferRange>
+        Upload(std::span<const std::byte> data, aurora::BufferUsageFlags, uint64_t) override
+        {
+            return aurora::RasterBufferRange{aurora::GraphBufferHandle{1u, nextHandle++}, 0u, static_cast<uint64_t>(data.size())};
+        }
+        std::variant<aurora::FrameError, aurora::RasterUniformBinding>
+        WriteUniform(uint32_t set, uint32_t binding, std::span<const std::byte> data, aurora::ShaderResourceType) override
+        {
+            return aurora::RasterUniformBinding{
+                set, binding, aurora::RasterBufferRange{aurora::GraphBufferHandle{1u, nextHandle++}, 0u, static_cast<uint64_t>(data.size())}, 0u};
+        }
+
+        const aurora::FrameBuildInputs        &inputs;
+        uint32_t                               nextHandle = 1u;
+        std::shared_ptr<std::set<uint32_t>>    livePersistentBuffers = std::make_shared<std::set<uint32_t>>();
+        std::set<uint32_t>                     initializedBuffers;
+        std::map<uint32_t, aurora::BufferHandle> importedBuffers;
     };
 
 } // namespace
@@ -339,10 +414,31 @@ TEST(Stage4TerrainZeroCopyAndLeakTest, OmitsIdleHeartbeatAndFlushesFinalUnloaded
     EXPECT_FALSE(feature->WantsBuildWithoutPayload(vp0));
 
     MockTerrainPrepareContext prepCtx;
+    aurora::PreparedViewData  pvd{};
+    pvd.id                  = {0u, 1u};
+    pvd.view.scene          = {0u, 1u};
+    pvd.view.output         = vp0;
+    pvd.view.view           = aurora::RenderIdentityMatrix();
+    pvd.view.projection     = aurora::RenderIdentityMatrix();
+    pvd.view.cameraPosition = Vector3{16.f, 20.f, 16.f};
+    prepCtx.frame->views.push_back(pvd);
     prepCtx.frame->packetSequence = 1u;
     prepCtx.frame->extensions     = pkt1.extensions;
     ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature->OnPrepare(prepCtx)));
+
+    MockTerrainBuildContext buildCtx(prepCtx.inputs);
+    {
+        aurora::SceneStageSlotTable   slotTable;
+        aurora::SceneStageViewContext viewStage{prepCtx.frame->views.front()};
+        viewStage.color  = aurora::GraphImageHandle{1u, 100u};
+        viewStage.depth  = aurora::GraphImageHandle{1u, 101u};
+        viewStage.extent = aurora::Extent2D{64u, 64u};
+        viewStage.slots  = &slotTable;
+        ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(
+            feature->OnBuildStage(aurora::RenderStage::PRE_VIEW_COMPUTE, buildCtx, viewStage, pkt1.extensions[0])));
+    }
     feature->OnFrameCommitted(1u);
+    EXPECT_GE(buildCtx.livePersistentBuffers->size(), 3u);
     EXPECT_EQ(feature->GetStats().residentTileLods, 2u);
     EXPECT_TRUE(feature->WantsBuildWithoutPayload(vp0));
     EXPECT_FALSE(feature->WantsBuildWithoutPayload(otherVp));
@@ -420,13 +516,15 @@ TEST(Stage4TerrainZeroCopyAndLeakTest, OmitsIdleHeartbeatAndFlushesFinalUnloaded
 
     prepCtx.frame->packetSequence = 5u;
     prepCtx.frame->extensions     = pkt5.extensions;
-    const size_t buffersBeforeFinalUnload = prepCtx.liveBuffers.size();
+    const size_t buffersBeforeFinalUnload = buildCtx.livePersistentBuffers->size();
+    ASSERT_GT(buffersBeforeFinalUnload, 0u);
     ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature->OnPrepare(prepCtx)));
     feature->OnFrameCommitted(5u);
     EXPECT_EQ(feature->GetStats().residentTileLods, 0u);
     EXPECT_FALSE(feature->WantsBuildWithoutPayload(vp0));
-    // Unloading the final tile must destroy the world's persistent tile-table GPU buffer cleanly.
-    EXPECT_LT(prepCtx.liveBuffers.size(), buffersBeforeFinalUnload);
+    // Unloading the final tile must release all of the world's staged persistent GPU buffers cleanly.
+    EXPECT_LT(buildCtx.livePersistentBuffers->size(), buffersBeforeFinalUnload);
+    EXPECT_EQ(buildCtx.livePersistentBuffers->size(), 0u);
 
     // Frames 6..7: subsequent idle frames after all tiles unloaded emit ZERO extensions.
     for (uint64_t seq = 6u; seq <= 7u; ++seq) {

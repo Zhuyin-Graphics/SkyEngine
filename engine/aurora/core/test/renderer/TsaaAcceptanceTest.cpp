@@ -7,6 +7,7 @@
 #include "TextureToScreenPass.h"
 #include "ToneMapPass.h"
 #include "graph/FrameGraphBuilder.h"
+#include <aurora/renderer/IRenderStageContributor.h>
 #include <D3D12Device.h>
 #include <VulkanDevice.h>
 #include <VulkanInstance.h>
@@ -137,11 +138,15 @@ namespace {
         }
     };
 
-    class HdrReference final : public ISceneRenderExtension {
+    class HdrReference final : public IRenderStageContributor {
     public:
         Name GetName() const override
         {
             return Name("test.tsaa.hdr-reference");
+        }
+        RenderStageMask GetStageMask() const override
+        {
+            return StageBit(RenderStage::SKY_AND_MEDIUM);
         }
         bool RequiresDepth() const override
         {
@@ -157,7 +162,7 @@ namespace {
                 return RendererError{RendererErrorCode::INVALID_ARGUMENT, "HDR reference requires only source viewport 2"};
             return {};
         }
-        FrameOperationResult Prepare(FrameFeaturePrepareContext &context) override
+        FrameOperationResult OnPrepare(FrameFeaturePrepareContext &context) override
         {
             if (reduce.IsValid() && toneMap.IsValid())
                 return FrameOperationComplete{};
@@ -190,12 +195,12 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
             }
             return FrameOperationComplete{};
         }
-        FrameOperationResult Build(FrameGraphBuildContext &, const SceneRenderStageContext &, const FrameExtensionPayload &) override
+        FrameOperationResult OnBuildStage(RenderStage, FrameGraphBuildContext &, const SceneStageViewContext &, const FrameExtensionPayload &) override
         {
             return FrameOperationComplete{};
         }
         FrameOperationResult
-        MeasureSceneColor(FrameGraphBuildContext &context, const SceneRenderStageContext &stage, const FrameExtensionPayload &) override
+        OnMeasureSceneColor(FrameGraphBuildContext &context, const SceneStageViewContext &stage, const FrameExtensionPayload &) override
         {
             const auto target = context.GetOutput(referenceViewport);
             if (stage.view.id != ViewId{2, 1} || stage.extent.width != qualityWidth * referenceScale ||

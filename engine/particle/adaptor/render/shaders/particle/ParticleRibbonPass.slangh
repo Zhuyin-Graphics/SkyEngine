@@ -1,5 +1,5 @@
 // Generated from particle/ParticleRibbonPass.h; do not edit.
-// Inputs: 6a1a13030ada4cce1e1fa8d64d8085dcf7a976a95d5d4ceb589815f0bbfa16a1; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+// Inputs: de09b53bdbc929458f7a60a8645aaeb28b2a8084a7469d380b391e2920e6fd92; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES
@@ -10,7 +10,7 @@ struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owne
 struct AuroraFieldAttribute { string path; };
 #endif
 
-#include <aurora/pipeline/SceneMediumLayout.slangh>
+#include <aurora/renderer/SceneMediumLayout.slangh>
 struct ParticleRibbonParams
 {
     [AuroraField("viewProjection")] column_major float4x4 viewProjection;

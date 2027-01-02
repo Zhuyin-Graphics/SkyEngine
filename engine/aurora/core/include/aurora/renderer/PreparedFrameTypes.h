@@ -122,10 +122,10 @@ namespace sky::aurora {
         PixelFormat format = PixelFormat::RGBA8_UNORM;
     };
 
-    class ISceneRenderExtension;
+    class IRenderStageContributor;
     struct SceneRenderExtensionInput {
-        Name                                   scene;
-        std::shared_ptr<ISceneRenderExtension> extension;
+        Name                                     scene;
+        std::shared_ptr<IRenderStageContributor> extension;
     };
 
     // Provider build-context storage owns native outputs/uploads/pins for this frame slot.

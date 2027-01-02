@@ -1,6 +1,6 @@
 file(GLOB_RECURSE TEST_FILES test/*)
 
-# Pure L2/L3 vegetation render feature (zero Framework or Aurora.Adaptor.Static dependency).
+# Pure L2 vegetation render feature (zero Pipeline, Framework, or Aurora.Adaptor.Static dependency).
 sky_add_library(TARGET Vegetation.RenderFeature.Static STATIC
     SOURCES
         src/VegetationCellManager.cpp
@@ -19,7 +19,6 @@ sky_add_library(TARGET Vegetation.RenderFeature.Static STATIC
     LINK_LIBS
         Vegetation
         Aurora.Core.Static
-        Aurora.Pipeline.Static
 )
 
 # World-reading VegetationRenderSource consuming Aurora.WorldBridge.Interface (zero Aurora.Adaptor.Static).
@@ -57,7 +56,6 @@ if (SKY_BUILD_TEST)
             Aurora.Core.Static
             Aurora.FrameBackend.Static
             Aurora.FrameBackend.Mock.Static
-            Aurora.Pipeline.Static
             Aurora.ShaderCompiler.Static
             3rdParty::googletest
         WORKING_DIR
