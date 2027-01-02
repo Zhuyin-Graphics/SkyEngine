@@ -1,6 +1,7 @@
 """Unit and C++ AssetTool --emit-shader-usage tests for shader inventory & target environments (V3)."""
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -322,6 +323,191 @@ class ShaderProjectTest(unittest.TestCase):
             ], cwd=str(tool.parent), capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertTrue((stage / "products/shaders/metal/index.bin").is_file())
+
+    def test_water_resources_dxil_omits_tile_local_read_true_while_spirv_and_msl_keep_all_four(self):
+        tool = find_asset_tool(test_case=self)
+        variant_int = lambda e, k: int((e.get("variant") or {}).get(k, {}).get("value", 0)) if isinstance((e.get("variant") or {}).get(k), dict) else int((e.get("variant") or {}).get(k, 0))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = root / "project"
+            sources = root / "sources"
+            project.mkdir()
+            (project / "Demo.skyproj").write_text(json.dumps({"plugins": []}), encoding="utf-8")
+
+            query, error = pp.query_project(REPO_ROOT, project, asset_tool=tool)
+            self.assertEqual(error, "")
+            configs = [Path(p).resolve() for p in query["resourceConfigs"]]
+            self.assertIn((REPO_ROOT / "engine/water/resources.json").resolve(), configs)
+            self.assertEqual(stage_module_sources(configs, sources), "")
+
+            win_res, win_usage_path = self._emit(project, REPO_ROOT, sources, "windows", ["vulkan", "d3d12"])
+            self.assertEqual(win_res.returncode, 0, win_res.stdout + win_res.stderr)
+            win_usage = json.loads(win_usage_path.read_text(encoding="utf-8"))
+
+            mac_res, mac_usage_path = self._emit(project, REPO_ROOT, sources, "macos", ["metal"])
+            self.assertEqual(mac_res.returncode, 0, mac_res.stdout + mac_res.stderr)
+            mac_usage = json.loads(mac_usage_path.read_text(encoding="utf-8"))
+
+            all_dxil = [e for e in win_usage["entries"] if e["target"] == 2]
+            self.assertGreater(len(all_dxil), 0)
+            for entry in all_dxil:
+                self.assertEqual(variant_int(entry, "AURORA_TILE_LOCAL_READ"), 0, entry)
+                self.assertEqual(variant_int(entry, "AURORA_TILE_DEPTH_LOCAL_READ"), 0, entry)
+
+            vk_water = [e for e in win_usage["entries"] if e["path"] == "water/WaterSurface.slang" and e["target"] == 0]
+            dx_water = [e for e in win_usage["entries"] if e["path"] == "water/WaterSurface.slang" and e["target"] == 2]
+            mtl_water = [e for e in mac_usage["entries"] if e["path"] == "water/WaterSurface.slang" and e["target"] == 1]
+            self.assertEqual(len(vk_water), 16)
+            self.assertEqual(len(mtl_water), 16)
+            self.assertEqual(len(dx_water), 8)
+
+            expected_eps = {("VSMain", 1), ("VSReactive", 1), ("FSMain", 2), ("FSReactive", 2)}
+            for entries, expected_combos in (
+                (vk_water, {(0, 0), (0, 1), (1, 0), (1, 1)}),
+                (mtl_water, {(0, 0), (0, 1), (1, 0), (1, 1)}),
+                (dx_water, {(0, 0), (0, 1)}),
+            ):
+                by_ep = {}
+                for e in entries:
+                    by_ep.setdefault((e["entry"], e["stage"]), set()).add(
+                        (variant_int(e, "AURORA_TILE_LOCAL_READ"), variant_int(e, "WATER_DEBUG_VIEW"))
+                    )
+                self.assertEqual(set(by_ep.keys()), expected_eps)
+                for combos in by_ep.values():
+                    self.assertEqual(combos, expected_combos)
+
+    def test_dxil_filters_tile_depth_local_read_and_material_variants(self):
+        find_asset_tool(test_case=self)
+        variant_int = lambda e, k: int((e.get("variant") or {}).get(k, {}).get("value", 0)) if isinstance((e.get("variant") or {}).get(k), dict) else int((e.get("variant") or {}).get(k, 0))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            engine, project, sources = root / "engine", root / "project", root / "sources"
+            (engine / "engine").mkdir(parents=True)
+            (project / "configs").mkdir(parents=True)
+            (project / "assets").mkdir(parents=True)
+            (project / "Demo.skyproj").write_text(json.dumps({"name": "Demo", "plugins": []}), encoding="utf-8")
+
+            tile_mat_companion = {
+                "entries": ["VSMain", "FSMain"],
+                "sources": [{"name": "shader", "width": 3}],
+                "variants": [
+                    {"key": "AURORA_TILE_LOCAL_READ", "source": "shader", "type": "bool", "default": False},
+                    {"key": "AURORA_TILE_DEPTH_LOCAL_READ", "source": "shader", "type": "bool", "default": False},
+                    {"key": "MAT_FLAG", "source": "shader", "type": "bool", "default": False},
+                ],
+            }
+            self._write_staged_sources(sources, {
+                "custom/TilePass.slang": b"// synthetic pass\n",
+                "custom/TileMat.slang": b"// synthetic material\n",
+                "custom/TileMat.slang.json": json.dumps(tile_mat_companion).encode("utf-8"),
+            }, owner="custom")
+
+            (project / "configs/shader_requirements.json").write_text(json.dumps({
+                "programs": [{
+                    "path": "custom/TilePass.slang",
+                    "entries": [{"stage": "vertex", "name": "VSMain"}, {"stage": "fragment", "name": "FSMain"}],
+                    "variants": [
+                        {},
+                        {"AURORA_TILE_LOCAL_READ": False, "AURORA_TILE_DEPTH_LOCAL_READ": False, "EXTRA_FLAG": True},
+                        {"AURORA_TILE_LOCAL_READ": False, "EXTRA_FLAG": False},
+                        {"AURORA_TILE_LOCAL_READ": True, "AURORA_TILE_DEPTH_LOCAL_READ": False},
+                        {"AURORA_TILE_LOCAL_READ": False, "AURORA_TILE_DEPTH_LOCAL_READ": True},
+                        {"AURORA_TILE_LOCAL_READ": True, "AURORA_TILE_DEPTH_LOCAL_READ": True},
+                        {"AURORA_TILE_LOCAL_READ": 1},
+                        {"AURORA_TILE_DEPTH_LOCAL_READ": 1},
+                    ],
+                }]
+            }), encoding="utf-8")
+
+            for filename, variant_map in (
+                ("mat_tile_off.mat", {"AURORA_TILE_LOCAL_READ": False, "AURORA_TILE_DEPTH_LOCAL_READ": False, "MAT_FLAG": True}),
+                ("mat_tile_on.mat", {"AURORA_TILE_LOCAL_READ": True, "MAT_FLAG": False}),
+                ("mat_depth_on.mat", {"AURORA_TILE_DEPTH_LOCAL_READ": True, "MAT_FLAG": True}),
+                ("mat_both_on.mat", {"AURORA_TILE_LOCAL_READ": True, "AURORA_TILE_DEPTH_LOCAL_READ": True}),
+            ):
+                (project / "assets" / filename).write_text(json.dumps({
+                    "techniques": [{
+                        "tag": "opaque",
+                        "program": {
+                            "vertex": {"relativePath": "custom/TileMat.slang", "entry": "VSMain"},
+                            "fragment": {"relativePath": "custom/TileMat.slang", "entry": "FSMain"},
+                            "variant": variant_map,
+                        },
+                    }],
+                    "properties": [],
+                }), encoding="utf-8")
+
+            win_res, win_usage_path = self._emit(project, engine, sources, "windows", ["vulkan", "d3d12"])
+            self.assertEqual(win_res.returncode, 0, win_res.stdout + win_res.stderr)
+            win_usage = json.loads(win_usage_path.read_text(encoding="utf-8"))
+
+            mac_res, mac_usage_path = self._emit(project, engine, sources, "macos", ["metal"])
+            self.assertEqual(mac_res.returncode, 0, mac_res.stdout + mac_res.stderr)
+            mac_usage = json.loads(mac_usage_path.read_text(encoding="utf-8"))
+
+            self.assertEqual(len([e for e in win_usage["entries"] if e["path"] == "custom/TilePass.slang" and e["target"] == 0]), 16)
+            self.assertEqual(len([e for e in mac_usage["entries"] if e["path"] == "custom/TilePass.slang" and e["target"] == 1]), 16)
+            dx_pass = [e for e in win_usage["entries"] if e["path"] == "custom/TilePass.slang" and e["target"] == 2]
+            self.assertEqual(len(dx_pass), 6)
+            for e in dx_pass:
+                self.assertEqual(variant_int(e, "AURORA_TILE_LOCAL_READ"), 0, e)
+                self.assertEqual(variant_int(e, "AURORA_TILE_DEPTH_LOCAL_READ"), 0, e)
+
+            self.assertEqual(len([e for e in win_usage["entries"] if e["path"] == "custom/TileMat.slang" and e["target"] == 0]), 8)
+            self.assertEqual(len([e for e in mac_usage["entries"] if e["path"] == "custom/TileMat.slang" and e["target"] == 1]), 8)
+            dx_mat = [e for e in win_usage["entries"] if e["path"] == "custom/TileMat.slang" and e["target"] == 2]
+            self.assertEqual(len(dx_mat), 2)
+            for e in dx_mat:
+                self.assertEqual(variant_int(e, "AURORA_TILE_LOCAL_READ"), 0, e)
+                self.assertEqual(variant_int(e, "AURORA_TILE_DEPTH_LOCAL_READ"), 0, e)
+                self.assertEqual(variant_int(e, "MAT_FLAG"), 1, e)
+
+    def test_water_surface_cooks_cleanly_for_host_targets_with_shader_cook_tool(self):
+        asset_tool = find_asset_tool(test_case=self)
+        exe_name = "ShaderCookTool.exe" if os.name == "nt" else "ShaderCookTool"
+        cook_tool = asset_tool.resolve().parent / exe_name
+        if not cook_tool.is_file():
+            candidate = pp.shader_cook_tool(REPO_ROOT)
+            cook_tool = candidate if candidate is not None and candidate.is_file() else None
+        if cook_tool is None:
+            self.skipTest("Build ShaderCookTool alongside AssetTool to run WaterSurface cook test")
+
+        if os.name == "nt":
+            platform, targets = "windows", ["vulkan", "d3d12"]
+        elif sys.platform == "darwin":
+            platform, targets = "macos", ["metal"]
+        else:
+            platform, targets = "linux", ["vulkan"]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project, sources, products, ddc = root / "project", root / "sources", root / "products", root / "ddc"
+            for d in (project, products, ddc):
+                d.mkdir()
+            (project / "Demo.skyproj").write_text(json.dumps({"plugins": []}), encoding="utf-8")
+
+            query, error = pp.query_project(REPO_ROOT, project, asset_tool=asset_tool)
+            self.assertEqual(error, "")
+            configs = [Path(p).resolve() for p in query["resourceConfigs"]]
+            self.assertEqual(stage_module_sources(configs, sources), "")
+
+            emit_res, full_usage_path = self._emit(project, REPO_ROOT, sources, platform, targets, dist_out=products / "distribution.json")
+            self.assertEqual(emit_res.returncode, 0, emit_res.stdout + emit_res.stderr)
+            full_usage = json.loads(full_usage_path.read_text(encoding="utf-8"))
+            water_entries = [e for e in full_usage["entries"] if e["path"] == "water/WaterSurface.slang"]
+            self.assertGreater(len(water_entries), 0)
+
+            filtered_path = root / "water_surface_usage.json"
+            filtered_path.write_text(json.dumps({**full_usage, "entries": water_entries}, indent=2), encoding="utf-8")
+            cook_res = subprocess.run(
+                [str(cook_tool.resolve()), "--ddc", str(ddc), str(filtered_path), str(sources), str(products)],
+                cwd=str(cook_tool.parent), capture_output=True, text=True,
+            )
+            self.assertEqual(cook_res.returncode, 0, cook_res.stdout + cook_res.stderr)
+            for target in targets:
+                idx = products / target / "index.bin"
+                self.assertTrue(idx.is_file(), f"missing {idx}")
+                self.assertGreater(idx.stat().st_size, 8)
 
 
 if __name__ == "__main__":

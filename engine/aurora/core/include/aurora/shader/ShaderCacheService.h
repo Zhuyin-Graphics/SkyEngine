@@ -88,6 +88,7 @@ namespace sky::aurora {
 
         // Decodes and caches a read-only PRODUCTS index once per (root, target), refreshing if disk stamp changes.
         std::shared_ptr<const ShaderCacheIndexLookup> GetOrLoadProductIndex(sky::IFileSystem &root, uint32_t target) const;
+        void                                          InvalidateProductIndex(const sky::IFileSystem &root, uint32_t target);
 
         void RecordMemoryHit()
         {
@@ -186,6 +187,7 @@ namespace sky::aurora {
         mutable uint64_t                                                                  mProductBytes = 0;
         mutable std::unordered_map<uint64_t, MetaEntry>                                   mMetaMap;
         mutable std::unordered_map<std::string, CachedProductIndex>                       mProductIndices;
+        mutable uint64_t                                                                  mProductIndexGeneration = 0;
 
         std::atomic<uint64_t> mMemoryHits{0};
         std::atomic<uint64_t> mOfflineHits{0};

@@ -602,7 +602,6 @@ namespace sky::aurora {
         const auto failOrErase = [&](RendererError err) -> SceneSkeletalResult {
             if (found != skeletalCache.end()) {
                 skeletalCache.erase(found);
-                sourceRevision.fetch_add(1u, std::memory_order_release);
             }
             return err;
         };
@@ -671,11 +670,7 @@ namespace sky::aurora {
         result->referenceModels = std::move(rig.targetLayout.referenceModels);
         result->slotBounds      = data.slotBounds;
         if (found != skeletalCache.end()) {
-            const bool hadPrevious = found->second.value != nullptr;
-            found->second          = CachedSkeletalEntry{.value = result, .dirty = false};
-            if (hadPrevious) {
-                sourceRevision.fetch_add(1u, std::memory_order_release);
-            }
+            found->second = CachedSkeletalEntry{.value = result, .dirty = false};
         } else {
             skeletalCache.emplace(key, CachedSkeletalEntry{.value = result, .dirty = false});
         }
@@ -696,7 +691,6 @@ namespace sky::aurora {
         const auto failOrErase = [&](RendererError err) -> SceneResourceResult {
             if (found != sceneMeshCache.end()) {
                 sceneMeshCache.erase(found);
-                sourceRevision.fetch_add(1u, std::memory_order_release);
             }
             return err;
         };
@@ -770,11 +764,7 @@ namespace sky::aurora {
             });
         }
         if (found != sceneMeshCache.end()) {
-            const bool hadPrevious = found->second.value != nullptr;
-            found->second          = CachedSceneMeshEntry{.value = result, .dirty = false};
-            if (hadPrevious) {
-                sourceRevision.fetch_add(1u, std::memory_order_release);
-            }
+            found->second = CachedSceneMeshEntry{.value = result, .dirty = false};
         } else {
             sceneMeshCache.emplace(key, CachedSceneMeshEntry{.value = result, .dirty = false});
         }

@@ -18,7 +18,7 @@ namespace sky::aurora {
     struct ShaderCompilerLease;
     struct ShaderTechnique {
         ShaderRef     vertex, fragment, compute;
-        ShaderVariant variant; // Shader-local values.
+        ShaderVariant variant; // Pipeline and shader variant values (excluding vertex switches).
     };
     // Fully composed P|V|S selection. Callers own the domain split (pipeline,
     // vertex, material); this type only carries the normalized result.
@@ -30,7 +30,7 @@ namespace sky::aurora {
         ShaderVariantSchema schema; // combined P|S schema used for validation
     };
     // Exactly vertex + fragment or compute; entry names and source paths are explicit.
-    // When `resolved` is null, `technique.variant` supplies S values; V is empty and P uses defaults.
+    // When `resolved` is null, `technique.variant` is split by declared P/S domain; V is empty and omitted P/S keys use defaults.
     std::variant<RendererError, RenderTechniqueData> CompileShaderTechnique(const ShaderResources                     &resources,
                                                                             API                                        backend,
                                                                             const ShaderTechnique                     &technique,

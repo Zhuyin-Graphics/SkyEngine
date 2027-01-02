@@ -1,5 +1,6 @@
 #include <aurora/shader/ShaderCacheStore.h>
 
+#include <aurora/shader/ShaderCacheService.h>
 #include <core/archive/StreamArchive.h>
 #include <core/environment/Singleton.h>
 #include <core/file/FileSystem.h>
@@ -595,6 +596,7 @@ namespace sky::aurora {
         if (!WriteFileAtomic(local, subDir + "/index.bin", EncodeIndex(index))) {
             return Fail(error, "shader index publication failed");
         }
+        ShaderCacheService::Get().InvalidateProductIndex(local, key.target);
         return true;
     }
     ShaderBlobStore::ShaderBlobStore(sky::IFileSystem *readRoot, sky::IFileSystem *writeRoot, uint64_t, uint64_t)

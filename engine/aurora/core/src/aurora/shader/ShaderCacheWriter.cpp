@@ -1,5 +1,6 @@
 #include <aurora/shader/ShaderCacheWriter.h>
 
+#include <aurora/shader/ShaderCacheService.h>
 #include <core/file/FileSystem.h>
 
 #include <array>
@@ -181,6 +182,7 @@ namespace sky::aurora {
             error = "shader index publication failed";
             return false;
         }
+        ShaderCacheService::Get().InvalidateProductIndex(*mLocal, target);
         mMutableIndex[target] = staged;
         Publish(target, std::move(staged));
         return true;
