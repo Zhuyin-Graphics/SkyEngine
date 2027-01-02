@@ -7,12 +7,15 @@
 #include <vegetation/VegetationAsset.h>
 #include <vegetation/VegetationSystem.h>
 
+#include <core/logger/Logger.h>
 #include <framework/asset/AssetManager.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/Actor.h>
 #include <framework/world/ComponentFactory.h>
 #include <framework/world/TransformComponent.h>
 #include <framework/world/World.h>
+
+static const char *TAG = "VegetationComponent";
 
 namespace sky::vegetation {
 
@@ -33,17 +36,33 @@ namespace sky::vegetation {
 
     ComponentPreparation VegetationComponent::PrepareForWorld(World &, std::string &error)
     {
-        return assetSlot.Prepare(data.vegetationAsset, error);
+        const auto prep = assetSlot.Prepare(data.vegetationAsset, error);
+        if (prep == ComponentPreparation::Failed) {
+            lastLoadError = error;
+        } else if (!data.vegetationAsset) {
+            lastLoadError.clear();
+            loggedSlotFailure = false;
+        }
+        return prep;
     }
 
     ComponentPreparation VegetationComponent::PollWorldPreparation(std::string &error)
     {
-        return assetSlot.Poll(data.vegetationAsset, error);
+        const auto prep = assetSlot.Poll(data.vegetationAsset, error);
+        if (prep == ComponentPreparation::Failed) {
+            lastLoadError = error;
+        } else if (!data.vegetationAsset) {
+            lastLoadError.clear();
+            loggedSlotFailure = false;
+        }
+        return prep;
     }
 
     void VegetationComponent::CancelPreparation()
     {
         assetSlot.Reset();
+        lastLoadError.clear();
+        loggedSlotFailure = false;
     }
 
     void VegetationComponent::PollVegetationAsset()
@@ -52,16 +71,41 @@ namespace sky::vegetation {
         if (system == nullptr) {
             return;
         }
-        assetSlot.ConsumeIfReady([system](const VegetationAssetPtr &loaded) {
-            system->SetPalette(loaded->Data().palette);
-            system->SetPlacementConfig(loaded->Data().config);
-            std::vector<VegetationInstance> instances;
-            if (loaded->Data().instanceCount > 0 && ReadVegetationInstances(*loaded, loaded->Data(), instances)) {
-                system->SetInstances(instances);
-            } else {
-                system->SetInstances(loaded->Data().instances);
+        std::string slotError;
+        assetSlot.ConsumeIfReady(
+            [this, system](const VegetationAssetPtr &loaded) {
+                const auto                            &assetData = loaded->Data();
+                std::vector<VegetationInstance>        bulkInstances;
+                const std::vector<VegetationInstance> *instancesToApply = &assetData.instances;
+                if (assetData.instanceCount > 0u) {
+                    if (ReadVegetationInstances(*loaded, assetData, bulkInstances)) {
+                        instancesToApply = &bulkInstances;
+                    } else if (assetData.instances.empty()) {
+                        lastLoadError = "Failed to read vegetation bulk instances for asset " + loaded->GetUuid().ToString();
+                        LOG_E(TAG, "%s (expected %u instances)", lastLoadError.c_str(), assetData.instanceCount);
+                        return;
+                    }
+                }
+                system->SetPalette(assetData.palette);
+                system->SetPlacementConfig(assetData.config);
+                system->SetInstances(*instancesToApply);
+                lastLoadError.clear();
+                loggedSlotFailure = false;
+            },
+            &slotError);
+        if (assetSlot.HasFailed()) {
+            std::string err = !slotError.empty() ? slotError : assetSlot.GetLastErrorMessage();
+            if (err.empty()) {
+                err = "Vegetation asset failed to load: " + data.vegetationAsset.GetId().ToString();
             }
-        });
+            const uint64_t failedGen = assetSlot.GetBoundGeneration();
+            if (!loggedSlotFailure || lastLoadError != err || lastLoggedFailureGen != failedGen) {
+                LOG_E(TAG, "%s", err.c_str());
+                loggedSlotFailure    = true;
+                lastLoggedFailureGen = failedGen;
+            }
+            lastLoadError = std::move(err);
+        }
     }
 
     void VegetationComponent::OnDataChanged(std::string_view)
@@ -85,6 +129,8 @@ namespace sky::vegetation {
             PollVegetationAsset();
         } else {
             assetSlot.Reset();
+            lastLoadError.clear();
+            loggedSlotFailure = false;
         }
 
         system->SetStreamingRadii(data.loadRadius, data.unloadRadius);
@@ -97,6 +143,8 @@ namespace sky::vegetation {
     void VegetationComponent::OnDetachFromWorld()
     {
         assetSlot.Reset();
+        lastLoadError.clear();
+        loggedSlotFailure = false;
         if (auto *system = GetSystem()) {
             system->SetStreamingEnabled(false);
         }

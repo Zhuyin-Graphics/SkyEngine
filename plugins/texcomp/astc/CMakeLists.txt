@@ -16,7 +16,7 @@ sky_add_library(TARGET TexComp.ASTC.Static STATIC
     PRIVATE_INC
         src
     LINK_LIBS
-        AuroraCook.Static
+        Aurora.Cook.ImageEncoder.Interface
         Core
         3rdParty::astc
     )
@@ -27,6 +27,7 @@ sky_add_module(TARGET TexComp.ASTC
         module/AstcEncoderModule.cpp
     LINK_LIBS
         TexComp.ASTC.Static
+        Framework
     )
 sky_add_dependency(TARGET TexComp.ASTC DEPENDENCIES SandboxEditor AssetTool)
 

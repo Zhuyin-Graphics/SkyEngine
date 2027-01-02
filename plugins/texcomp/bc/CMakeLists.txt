@@ -16,7 +16,7 @@ sky_add_library(TARGET TexComp.BC.Static STATIC
     PRIVATE_INC
         src
     LINK_LIBS
-        AuroraCook.Static
+        Aurora.Cook.ImageEncoder.Interface
         Core
         3rdParty::bc7enc_rdo
     )
@@ -27,6 +27,7 @@ sky_add_module(TARGET TexComp.BC
         module/BcEncoderModule.cpp
     LINK_LIBS
         TexComp.BC.Static
+        Framework
     )
 sky_add_dependency(TARGET TexComp.BC DEPENDENCIES SandboxEditor AssetTool)
 

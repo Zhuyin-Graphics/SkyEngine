@@ -22,6 +22,7 @@ namespace sky {
         std::filesystem::path    outputUsagePath;
         std::filesystem::path    outputDistributionPath;
         std::filesystem::path    modulesManifest;
+        std::string              target;
         std::string              platform;
         std::string              presetName;
         std::vector<std::string> shaderTargets;

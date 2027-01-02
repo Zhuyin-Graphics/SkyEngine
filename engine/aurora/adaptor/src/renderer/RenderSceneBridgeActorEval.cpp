@@ -287,25 +287,24 @@ namespace sky::aurora {
                 const auto &lodComp = static_cast<const LodGroupComponent &>(*component);
                 const auto &lodData = lodComp.GetData();
                 if (!lodData.lodGroup) {
-                    (void)lodComp.GetLodGroupAsset();
+                    (void)lodComp.PollLodGroupNonBlocking();
                     continue;
                 }
-                if (lodComp.HasLodGroupFailed()) {
+                std::string lodError;
+                const auto  prep = lodComp.PollLodGroupNonBlocking(&lodError);
+                if (prep == ComponentPreparation::Failed) {
                     issues.push_back({.code    = RendererErrorCode::INVALID_ARGUMENT,
                                       .message = std::string("LodGroup asset failed to load: ") +
-                                                 AssetLoadErrorToString(lodComp.GetLodGroupLoadError())});
+                                                 AssetLoadErrorToString(lodComp.GetLodGroupLoadErrorNonBlocking())});
                     continue;
                 }
                 const AssetBindingTuple lodBinding{lodData.lodGroup.GetId(), Uuid{}};
-                if (lodComp.IsLodGroupReloadPending()) {
-                    out.keepDirty = true;
-                }
-                if (!lodComp.IsLodGroupLoaded()) {
+                if (prep == ComponentPreparation::Preparing) {
                     out.keepDirty = true;
                     PreservePendingComponent(packet, scene, actorId, type, lodBinding, matrix, prevResources, out);
                     continue;
                 }
-                const auto *asset = lodComp.GetLodGroupAsset();
+                const auto *asset = lodComp.TryGetLodGroupAssetNonBlocking();
                 if (!asset || asset->Data().levels.empty()) {
                     continue;
                 }

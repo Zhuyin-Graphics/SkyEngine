@@ -11,5 +11,5 @@ sky_add_module(TARGET SoftBody.World
 if (SKY_BUILD_TEST AND TARGET JoltPhysics.Adaptor.Static)
     file(GLOB SOFTBODY_WORLD_TESTS test/*.cpp)
     sky_add_test(TARGET SoftBody.WorldTest SOURCES ${SOFTBODY_WORLD_TESTS}
-        LIBS SoftBody.World.Static JoltPhysics.Adaptor.Static 3rdParty::googletest)
+        LIBS SoftBody.World.Static SoftBody.Recipe.Static JoltPhysics.Adaptor.Static 3rdParty::googletest)
 endif ()

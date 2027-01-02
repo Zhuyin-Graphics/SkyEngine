@@ -10,7 +10,8 @@ sky_add_library(TARGET TerrainBuilder.Static STATIC
     PUBLIC_INC
         include
     LINK_LIBS
-        Terrain.Static
+        Terrain.Core.Static
+        Terrain.Assets.Static
         Navigation
         Framework
 )

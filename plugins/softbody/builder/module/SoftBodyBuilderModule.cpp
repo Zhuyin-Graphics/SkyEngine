@@ -1,6 +1,7 @@
 #include <framework/asset/AssetBuilderManager.h>
 #include <framework/interface/IModule.h>
 #include <physics/softbody/IMeshAuthoringCompiler.h>
+#include <softbody/assets/SoftBodyRecipe.h>
 #include <softbody/builder/SoftBodyBuilder.h>
 
 namespace sky::softbody {
@@ -8,6 +9,7 @@ namespace sky::softbody {
     public:
         void RegisterMeta() override
         {
+            RegisterSoftBodyRecipeTypes();
             AssetBuilderManager::Get()->RegisterBuilder(new SoftBodyBuilder());
         }
         bool Init(const StartArguments &) override

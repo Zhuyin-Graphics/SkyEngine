@@ -62,6 +62,24 @@ namespace sky {
             return 1;
         }
 
+        // Settings-scoped builder version; overrides may scope DDC invalidation to active settings.
+        virtual uint32_t GetVersionForSettings(const Any &resolvedSettings) const
+        {
+            (void)resolvedSettings;
+            return GetVersion();
+        }
+
+        // Appends cross-domain cook config inputs to the DDC CookKey; returning false fails the source.
+        virtual bool
+        AppendExtraCookKeyBytes(const CookConfig &config, const std::string &target, const Any &resolvedSettings, std::vector<uint8_t> &out) const
+        {
+            (void)config;
+            (void)target;
+            (void)resolvedSettings;
+            (void)out;
+            return true;
+        }
+
         // Whether outputs vary by target platform beyond reflected settings (e.g. target-specific encoding).
         // Platform-independent builders share `<portable>` CookKey scope across targets.
         virtual bool IsPlatformDependent() const

@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <set>
 #include <sstream>
@@ -707,7 +708,7 @@ namespace sky {
 
     bool ExportPresets::Load(const std::string &path)
     {
-        std::ifstream in(path, std::ios::binary);
+        std::ifstream in(ToNativeFsPath(std::filesystem::path(path)), std::ios::binary);
         if (!in.is_open()) {
             return false;
         }

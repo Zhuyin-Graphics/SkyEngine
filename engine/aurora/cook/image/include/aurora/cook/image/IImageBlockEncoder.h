@@ -138,6 +138,30 @@ namespace sky::aurora::cook {
             return hash == 0u ? 1u : hash;
         }
 
+        uint32_t ComputeFingerprintFor(ImageEncode encode, uint32_t baseVersion) const
+        {
+            if (!IsValidCompressedEncode(encode)) {
+                return baseVersion;
+            }
+            std::shared_ptr<IImageBlockEncoder> encoder;
+            {
+                const std::lock_guard lock(mutex);
+                encoder = encoders[static_cast<size_t>(encode)];
+            }
+            if (!encoder) {
+                return baseVersion;
+            }
+            const std::string_view id      = encoder->GetEncoderId();
+            const uint32_t         version = encoder->GetEncoderVersion();
+            uint32_t               hash    = 2166136261u;
+            hash                           = MixU32(hash, baseVersion);
+            hash                           = MixU32(hash, static_cast<uint32_t>(encode));
+            hash                           = MixU32(hash, static_cast<uint32_t>(id.size()));
+            hash                           = MixBytes(hash, id.data(), id.size());
+            hash                           = MixU32(hash, version);
+            return hash == 0u ? 1u : hash;
+        }
+
     private:
         static bool IsValidCompressedEncode(ImageEncode encode)
         {

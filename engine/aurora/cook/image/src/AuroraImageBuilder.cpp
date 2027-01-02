@@ -174,6 +174,14 @@ namespace sky::aurora {
         return cook::ImageBlockEncoderRegistry::Get()->ComputeFingerprint(2u);
     }
 
+    uint32_t AuroraImageBuilder::GetVersionForSettings(const Any &resolvedSettings) const
+    {
+        if (const auto *cfg = resolvedSettings.GetAsConst<cook::ImageCookSettings>(); cfg != nullptr) {
+            return cook::ImageBlockEncoderRegistry::Get()->ComputeFingerprintFor(cfg->encode, 2u);
+        }
+        return GetVersion();
+    }
+
     const TypeInfoRT *AuroraImageBuilder::GetSettingsType() const
     {
         return TypeInfoObj<cook::ImageCookSettings>::Get()->RtInfo();

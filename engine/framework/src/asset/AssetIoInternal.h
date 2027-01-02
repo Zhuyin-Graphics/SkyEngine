@@ -229,31 +229,30 @@ namespace sky::asset_io {
         if (!rootStr.empty()) {
             const std::filesystem::path root = ToNativeFsPath(std::filesystem::path(rootStr));
             std::error_code             ec;
-            if (!std::filesystem::is_directory(root, ec) || ec) {
-                return;
-            }
-            for (std::filesystem::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-                std::error_code entryEc;
-                if (it->is_directory(entryEc) && !entryEc) {
-                    if (it->path().filename() == ".bulk_gen") {
-                        it.disable_recursion_pending();
+            if (std::filesystem::is_directory(root, ec) && !ec) {
+                for (std::filesystem::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+                    std::error_code entryEc;
+                    if (it->is_directory(entryEc) && !entryEc) {
+                        if (it->path().filename() == ".bulk_gen") {
+                            it.disable_recursion_pending();
+                            continue;
+                        }
+                        if (outVisitedDirs != nullptr) {
+                            outVisitedDirs->push_back(it->path());
+                        }
                         continue;
                     }
-                    if (outVisitedDirs != nullptr) {
-                        outVisitedDirs->push_back(it->path());
+                    if (!it->is_regular_file(entryEc) || entryEc) {
+                        continue;
                     }
-                    continue;
+                    std::error_code relEc;
+                    const auto      rel = std::filesystem::relative(it->path(), root, relEc);
+                    if (!relEc && !rel.empty() && !invoke(FilePath(rel.generic_string()))) {
+                        return;
+                    }
                 }
-                if (!it->is_regular_file(entryEc) || entryEc) {
-                    continue;
-                }
-                std::error_code relEc;
-                const auto      rel = std::filesystem::relative(it->path(), root, relEc);
-                if (!relEc && !rel.empty() && !invoke(FilePath(rel.generic_string()))) {
-                    return;
-                }
+                return;
             }
-            return;
         }
         std::vector<std::string> files;
         if (fs->ListFiles(files)) {
@@ -263,7 +262,8 @@ namespace sky::asset_io {
                 while (!norm.empty() && norm.front() == '/') {
                     norm.erase(norm.begin());
                 }
-                if (norm.empty() || norm == ".bulk_gen" || norm.starts_with(".bulk_gen/") || norm.find("/.bulk_gen/") != std::string::npos) {
+                if (norm.empty() || norm == ".bulk_gen" || norm.starts_with(".bulk_gen/") || norm.ends_with("/.bulk_gen") ||
+                    norm.find("/.bulk_gen/") != std::string::npos) {
                     continue;
                 }
                 if (!invoke(FilePath(norm))) {

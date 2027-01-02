@@ -1,6 +1,5 @@
 #include <framework/interface/IModule.h>
 #include <softbody/assets/SoftBodyAsset.h>
-#include <softbody/assets/SoftBodyRecipe.h>
 
 namespace sky::softbody {
     class SoftBodyAssetsModule final : public IModule {
@@ -8,7 +7,6 @@ namespace sky::softbody {
         void RegisterMeta() override
         {
             RegisterSoftBodyAssets();
-            RegisterSoftBodyRecipeTypes();
         }
         bool Init(const StartArguments &) override
         {

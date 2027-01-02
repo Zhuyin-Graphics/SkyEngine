@@ -7,7 +7,36 @@ file(GLOB_RECURSE TEST_FILES test/*)
 add_subdirectory(metadata)
 add_subdirectory(navigation)
 
-# Terrain feature implementation (field, sub-system, generator, component, ...).
+set(TERRAIN_CORE_SRC_FILES
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/TerrainSource.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/TerrainGenerator.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/TerrainAssetBuilder.cpp
+)
+set(TERRAIN_CORE_INC_FILES
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/include/terrain/TerrainSource.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/include/terrain/TerrainGenerator.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/include/terrain/TerrainAssetBuilder.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/include/terrain/TerrainTileKey.h
+)
+list(REMOVE_ITEM RUNTIME_SRC_FILES ${TERRAIN_CORE_SRC_FILES})
+list(REMOVE_ITEM RUNTIME_INC_FILES ${TERRAIN_CORE_INC_FILES})
+
+# Runtime-free terrain source/generation core shared by Terrain.Static and TerrainBuilder.Static.
+sky_add_library(TARGET Terrain.Core.Static STATIC
+    SOURCES
+        ${TERRAIN_CORE_SRC_FILES}
+        ${TERRAIN_CORE_INC_FILES}
+    PUBLIC_INC
+        runtime/include
+    LINK_LIBS
+        Terrain
+        Terrain.Assets.Static
+        Framework
+        Core
+)
+set_target_properties(Terrain.Core.Static PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# Terrain feature implementation (field, sub-system, component, ...).
 # Engine interfaces/data live in engine/terrain (target Terrain).
 sky_add_library(TARGET Terrain.Static STATIC
     SOURCES
@@ -18,6 +47,7 @@ sky_add_library(TARGET Terrain.Static STATIC
     PUBLIC_INC
         runtime/include
     LINK_LIBS
+        Terrain.Core.Static
         Terrain
         Terrain.Assets.Static
         NavigationTerrain

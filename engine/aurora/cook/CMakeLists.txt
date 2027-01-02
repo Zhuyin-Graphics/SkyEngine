@@ -16,6 +16,17 @@ sky_add_library(TARGET AuroraProcedural.Static STATIC
     )
 set_target_properties(AuroraProcedural.Static PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+# Header-only image block encoder contract shared with TexComp plugins (Core-only, zero Assimp/stb/meshoptimizer).
+add_library(Aurora.Cook.ImageEncoder.Interface INTERFACE)
+target_include_directories(Aurora.Cook.ImageEncoder.Interface
+    INTERFACE
+        ${CMAKE_CURRENT_SOURCE_DIR}/image/include
+    )
+target_link_libraries(Aurora.Cook.ImageEncoder.Interface
+    INTERFACE
+        Core
+    )
+
 # one AuroraCook.Static for all cookers; each cooker contributes its sources
 # under <name>/src + <name>/include and its own third-party deps
 file(GLOB_RECURSE SRC_FILES image/src/* mesh/src/* material/src/* lodgroup/src/*)
@@ -43,6 +54,7 @@ sky_add_library(TARGET AuroraCook.Static STATIC
         material/include
         lodgroup/include
     LINK_LIBS
+        Aurora.Cook.ImageEncoder.Interface
         AuroraProcedural.Static
         Aurora.Assets.Static
         Aurora.RHI.Data.Static

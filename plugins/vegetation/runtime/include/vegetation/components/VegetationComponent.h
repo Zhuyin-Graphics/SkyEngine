@@ -31,6 +31,10 @@ namespace sky::vegetation {
         ComponentPreparation PollWorldPreparation(std::string &error) override;
         void                 CancelPreparation() override;
         void                 OnDataChanged(std::string_view fieldName) override;
+        const std::string   &GetLastLoadError() const noexcept
+        {
+            return lastLoadError;
+        }
 
     private:
         void OnAttachToWorld() override;
@@ -44,6 +48,9 @@ namespace sky::vegetation {
         VegetationSystem               *GetSystem() const;
         void                            PollVegetationAsset();
         AsyncAssetSlot<VegetationAsset> assetSlot;
+        std::string                     lastLoadError;
+        bool                            loggedSlotFailure    = false;
+        uint64_t                        lastLoggedFailureGen = 0;
     };
 
 } // namespace sky::vegetation
