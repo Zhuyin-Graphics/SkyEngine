@@ -9,7 +9,9 @@
 #include <aurora/MediumTransport.slang>
 #include <aurora/materials/SurfaceLighting.slang>
 #include <aurora/materials/ShadowSampling.slang>
+#if !AURORA_MOBILE_PROFILE
 #include <aurora/pipeline/SceneGiCommon.slang>
+#endif
 #include <aurora/materials/LitShading.slang>
 #if SKINNED
 #include <aurora/materials/Skinning.slangh>

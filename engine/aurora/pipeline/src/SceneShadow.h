@@ -65,10 +65,17 @@ namespace sky::aurora {
         float                                         normalBiasTexels   = 1.5f;
     };
 
-    DirectionalShadowConfig SanitizeDirectionalShadowConfig(const RenderLightDesc &light) noexcept;
+    struct ShadowCascadeLimits {
+        uint32_t maxCascades   = ShadowCascadePlan::MAX_CASCADES;
+        uint32_t maxResolution = 4096u;
+    };
 
-    std::variant<FrameError, ShadowCascadePlan>
-    BuildDirectionalShadowCascades(const PreparedViewData &view, const RenderLightDesc &light, bool hasExternalShadowCasters = false);
+    DirectionalShadowConfig SanitizeDirectionalShadowConfig(const RenderLightDesc &light, ShadowCascadeLimits limits = {}) noexcept;
+
+    std::variant<FrameError, ShadowCascadePlan> BuildDirectionalShadowCascades(const PreparedViewData &view,
+                                                                               const RenderLightDesc  &light,
+                                                                               bool                    hasExternalShadowCasters = false,
+                                                                               ShadowCascadeLimits     limits                   = {});
 
     // Light-space SAT test: true iff caster overlaps cascade XY ortho prism and is not strictly downstream of cascade receivers.
     bool CasterIntersectsShadowCascade(const ShadowCascadePlan &plan, uint32_t cascadeIndex, const AABB &worldBounds) noexcept;

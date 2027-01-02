@@ -52,6 +52,7 @@ namespace sky::aurora {
         uint64_t                   maxPendingResourceBytes = 64ull * 1024 * 1024;
         IFrameContext             *externalFrameContext    = nullptr;
         RenderResourceBudgetConfig resourceBudget;
+        ScenePipelineProfile       pipelineProfile = ScenePipelineProfile::AUTO;
     };
 
     struct FrameOrchestratorTelemetry {
@@ -65,8 +66,8 @@ namespace sky::aurora {
     // Single unified event-driven two-thread-domain Reactor over IRenderBackend.
     class FrameOrchestrator final {
     public:
-        static std::variant<RendererError, std::unique_ptr<FrameOrchestrator>>
-        Create(IRenderBackend &backend, const FrameOrchestratorInit &init = {});
+        static std::variant<RendererError, std::unique_ptr<FrameOrchestrator>> Create(IRenderBackend              &backend,
+                                                                                      const FrameOrchestratorInit &init = {});
 
         ~FrameOrchestrator();
 

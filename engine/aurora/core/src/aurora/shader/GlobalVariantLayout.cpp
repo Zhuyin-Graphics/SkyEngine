@@ -13,6 +13,7 @@
 
 #include <set>
 #include <string_view>
+#include <vector>
 
 namespace sky::aurora {
 
@@ -24,8 +25,7 @@ namespace sky::aurora {
             if (value.IsObject()) {
                 std::set<std::string> names;
                 for (const auto &member : value.GetObject()) {
-                    if (!names.emplace(member.name.GetString(), member.name.GetStringLength()).second ||
-                        !ValidateJsonTree(member.value, depth + 1)) {
+                    if (!names.emplace(member.name.GetString(), member.name.GetStringLength()).second || !ValidateJsonTree(member.value, depth + 1)) {
                         return false;
                     }
                 }
@@ -288,6 +288,29 @@ namespace sky::aurora {
         };
         setKey(Name("AURORA_TILE_LOCAL_READ"), caps.supportsTileLocalRead ? 1u : 0u);
         setKey(Name("AURORA_TILE_DEPTH_LOCAL_READ"), caps.supportsDepthTileLocalRead ? 1u : 0u);
+    }
+
+    void AppendPipelineProfileVariants(ScenePipelineProfile profile, const GlobalVariantLayout &layout, ShaderVariant &pipelineValues)
+    {
+        const Name  key("AURORA_MOBILE_PROFILE");
+        const auto *entry = layout.Find(key);
+        if (!entry) {
+            return;
+        }
+        const ScenePipelineProfile resolved = ResolveScenePipelineProfile(profile);
+        const uint32_t             value    = resolved == ScenePipelineProfile::MOBILE ? 1u : 0u;
+        if (value == entry->defaultValue) {
+            std::erase_if(pipelineValues.entries, [&](const ShaderVariantEntry &existing) { return existing.key == key; });
+            return;
+        }
+        for (auto &existing : pipelineValues.entries) {
+            if (existing.key == key) {
+                existing.value = value;
+                existing.type  = entry->type;
+                return;
+            }
+        }
+        pipelineValues.entries.push_back({key, value, entry->type});
     }
 
 } // namespace sky::aurora

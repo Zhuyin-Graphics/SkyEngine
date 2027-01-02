@@ -12,14 +12,21 @@ namespace sky::aurora {
         struct BloomParams;
     } // namespace shared
 
+    struct SceneBloomApplyOptions {
+        uint32_t    maxMips         = 5u;
+        bool        allowAnamorphic = true;
+        PixelFormat format          = PixelFormat::RGBA16_SFLOAT;
+    };
+
     class SceneBloomRenderer {
     public:
-        FrameOperationResult                       Prepare(FrameFeaturePrepareContext &context, const ShaderResources &shaders);
-        std::variant<FrameError, GraphImageHandle> Apply(FrameGraphBuildContext   &context,
-                                                         GraphImageHandle          hdrColor,
-                                                         Extent2D                  extent,
-                                                         const SceneBloomSettings &settings,
-                                                         float                     residualExposureLog2);
+        FrameOperationResult Prepare(FrameFeaturePrepareContext &context, const ShaderResources &shaders, bool prepareAnamorphic = true);
+        std::variant<FrameError, GraphImageHandle> Apply(FrameGraphBuildContext       &context,
+                                                         GraphImageHandle              hdrColor,
+                                                         Extent2D                      extent,
+                                                         const SceneBloomSettings     &settings,
+                                                         float                         residualExposureLog2,
+                                                         const SceneBloomApplyOptions &options = {});
         void                                       Reset();
 
     private:

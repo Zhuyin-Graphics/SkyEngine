@@ -27,6 +27,17 @@ namespace sky::aurora {
             return 4096u;
         }
 
+        uint32_t SnapShadowResolutionCap(uint32_t maxResolution) noexcept
+        {
+            if (maxResolution < 1024u)
+                return 512u;
+            if (maxResolution < 2048u)
+                return 1024u;
+            if (maxResolution < 4096u)
+                return 2048u;
+            return 4096u;
+        }
+
         float NextPowerOfTwo(float value) noexcept
         {
             float p = 16.f;
@@ -62,9 +73,8 @@ namespace sky::aurora {
             if (info.perspective) {
                 dirSign = (P.v[11] > 0.5f) ? 1.f : -1.f;
             } else {
-                const bool positiveViewZForward =
-                    (viewDesc.depthMode == RenderDepthMode::FORWARD) ? (P.v[10] > 0.f) : (P.v[10] < 0.f);
-                dirSign = positiveViewZForward ? 1.f : -1.f;
+                const bool positiveViewZForward = (viewDesc.depthMode == RenderDepthMode::FORWARD) ? (P.v[10] > 0.f) : (P.v[10] < 0.f);
+                dirSign                         = positiveViewZForward ? 1.f : -1.f;
             }
 
             // Column-major view matrix: row 0 = right, row 1 = up, row 2 = dirSign * forward.
@@ -122,13 +132,9 @@ namespace sky::aurora {
 
         // Exact analytical minimal bounding sphere for a camera frustum slice [z0, z1]:
         // radius depends only on (z0, z1, fovX, fovY) -> strictly invariant under camera rotation and translation.
-        void ComputeSliceBoundingSphere(const CameraFrustumInfo &cam,
-                                        float                    z0,
-                                        float                    z1,
-                                        Vector3                 &outCenterWorld,
-                                        float                   &outRadius) noexcept
+        void ComputeSliceBoundingSphere(const CameraFrustumInfo &cam, float z0, float z1, Vector3 &outCenterWorld, float &outRadius) noexcept
         {
-            const float dz = std::max(z1 - z0, 0.05f);
+            const float dz      = std::max(z1 - z0, 0.05f);
             float       centerZ = 0.5f * (z0 + z1);
             float       radius  = 1.f;
             if (cam.perspective) {
@@ -142,7 +148,7 @@ namespace sky::aurora {
                     centerZ = z1;
                     radius  = std::sqrt(r1Sq);
                 } else {
-                    centerZ = 0.5f * (z0 + z1) + (r1Sq - r0Sq) / (2.f * dz);
+                    centerZ        = 0.5f * (z0 + z1) + (r1Sq - r0Sq) / (2.f * dz);
                     const float df = z1 - centerZ;
                     radius         = std::sqrt(df * df + r1Sq);
                 }
@@ -168,34 +174,40 @@ namespace sky::aurora {
         {
             const Vector3 center  = (bounds.min + bounds.max) * 0.5f;
             const Vector3 extents = (bounds.max - bounds.min) * 0.5f;
-            cx = right.Dot(center);
-            ex = std::abs(right.x) * extents.x + std::abs(right.y) * extents.y + std::abs(right.z) * extents.z;
-            cy = up.Dot(center);
-            ey = std::abs(up.x) * extents.x + std::abs(up.y) * extents.y + std::abs(up.z) * extents.z;
-            cz = forward.Dot(center);
-            ez = std::abs(forward.x) * extents.x + std::abs(forward.y) * extents.y + std::abs(forward.z) * extents.z;
+            cx                    = right.Dot(center);
+            ex                    = std::abs(right.x) * extents.x + std::abs(right.y) * extents.y + std::abs(right.z) * extents.z;
+            cy                    = up.Dot(center);
+            ey                    = std::abs(up.x) * extents.x + std::abs(up.y) * extents.y + std::abs(up.z) * extents.z;
+            cz                    = forward.Dot(center);
+            ez                    = std::abs(forward.x) * extents.x + std::abs(forward.y) * extents.y + std::abs(forward.z) * extents.z;
         }
     } // namespace
 
-    DirectionalShadowConfig SanitizeDirectionalShadowConfig(const RenderLightDesc &light) noexcept
+    DirectionalShadowConfig SanitizeDirectionalShadowConfig(const RenderLightDesc &light, ShadowCascadeLimits limits) noexcept
     {
+        const uint32_t          maxCascades   = std::clamp(limits.maxCascades, 1u, ShadowCascadePlan::MAX_CASCADES);
+        const uint32_t          maxResolution = SnapShadowResolutionCap(limits.maxResolution);
         DirectionalShadowConfig cfg;
-        cfg.maxDistance        = (std::isfinite(light.shadowDistance) && light.shadowDistance > 0.f) ? std::clamp(light.shadowDistance, 10.f, 4000.f) : 600.f;
-        cfg.cascadeCount       = std::clamp(light.shadowCascadeCount, 1u, ShadowCascadePlan::MAX_CASCADES);
-        cfg.resolution         = SnapShadowResolution(light.shadowResolution);
+        cfg.maxDistance =
+            (std::isfinite(light.shadowDistance) && light.shadowDistance > 0.f) ? std::clamp(light.shadowDistance, 10.f, 4000.f) : 600.f;
+        cfg.cascadeCount       = std::clamp(light.shadowCascadeCount, 1u, maxCascades);
+        cfg.resolution         = std::min(SnapShadowResolution(light.shadowResolution), maxResolution);
         cfg.splitLambda        = std::isfinite(light.shadowSplitLambda) ? std::clamp(light.shadowSplitLambda, 0.f, 1.f) : 0.75f;
         cfg.transitionFraction = std::isfinite(light.shadowTransitionFraction) ? std::clamp(light.shadowTransitionFraction, 0.f, 0.35f) : 0.10f;
         cfg.fadeFraction       = std::isfinite(light.shadowFadeFraction) ? std::clamp(light.shadowFadeFraction, 0.f, 0.5f) : 0.15f;
-        cfg.depthBiasTexels    = (std::isfinite(light.shadowDepthBias) && light.shadowDepthBias >= 0.f) ? std::min(light.shadowDepthBias, 16.f) : 0.5f;
-        cfg.slopeBiasScale     = (std::isfinite(light.shadowSlopeBias) && light.shadowSlopeBias >= 0.f) ? std::min(light.shadowSlopeBias, 16.f) : 1.5f;
-        cfg.normalBiasTexels   = (std::isfinite(light.shadowNormalBias) && light.shadowNormalBias >= 0.f) ? std::min(light.shadowNormalBias, 16.f) : 1.5f;
+        cfg.depthBiasTexels = (std::isfinite(light.shadowDepthBias) && light.shadowDepthBias >= 0.f) ? std::min(light.shadowDepthBias, 16.f) : 0.5f;
+        cfg.slopeBiasScale  = (std::isfinite(light.shadowSlopeBias) && light.shadowSlopeBias >= 0.f) ? std::min(light.shadowSlopeBias, 16.f) : 1.5f;
+        cfg.normalBiasTexels =
+            (std::isfinite(light.shadowNormalBias) && light.shadowNormalBias >= 0.f) ? std::min(light.shadowNormalBias, 16.f) : 1.5f;
         return cfg;
     }
 
-    std::variant<FrameError, ShadowCascadePlan>
-    BuildDirectionalShadowCascades(const PreparedViewData &view, const RenderLightDesc &light, bool hasExternalShadowCasters)
+    std::variant<FrameError, ShadowCascadePlan> BuildDirectionalShadowCascades(const PreparedViewData &view,
+                                                                               const RenderLightDesc  &light,
+                                                                               bool                    hasExternalShadowCasters,
+                                                                               ShadowCascadeLimits     limits)
     {
-        const DirectionalShadowConfig cfg = SanitizeDirectionalShadowConfig(light);
+        const DirectionalShadowConfig cfg = SanitizeDirectionalShadowConfig(light, limits);
         const CameraFrustumInfo       cam = ExtractCameraFrustum(view.view);
 
         const Vector3 forward = SafeNormalize(light.direction, {0.f, -1.f, 0.f});
@@ -317,14 +329,14 @@ namespace sky::aurora {
             const float snappedX = std::floor(cx / texelSize) * texelSize;
             const float snappedY = std::floor(cy / texelSize) * texelSize;
 
-            auto &cascade      = plan.cascades[c];
-            cascade.splitNear  = z0;
-            cascade.splitFar   = z1;
-            cascade.minX       = snappedX - sphereRadius;
-            cascade.maxX       = snappedX + sphereRadius;
-            cascade.minY       = snappedY - sphereRadius;
-            cascade.maxY       = snappedY + sphereRadius;
-            cascade.texelSize  = texelSize;
+            auto &cascade     = plan.cascades[c];
+            cascade.splitNear = z0;
+            cascade.splitFar  = z1;
+            cascade.minX      = snappedX - sphereRadius;
+            cascade.maxX      = snappedX + sphereRadius;
+            cascade.minY      = snappedY - sphereRadius;
+            cascade.maxY      = snappedY + sphereRadius;
+            cascade.texelSize = texelSize;
 
             // Compute exact receiver light-space Z span from the 8 frustum slice corners.
             float sliceMinZ = cz - sphereRadius;

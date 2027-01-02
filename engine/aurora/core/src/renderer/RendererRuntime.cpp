@@ -13,7 +13,7 @@ namespace sky::aurora {
 
         RendererError MapBackendInitError(const FrameError &error)
         {
-            const auto code = IsDeviceLostError(error) ? RendererErrorCode::DEVICE_LOST
+            const auto code = IsDeviceLostError(error)                      ? RendererErrorCode::DEVICE_LOST
                               : error.code == FrameErrorCode::OUT_OF_MEMORY ? RendererErrorCode::OUT_OF_MEMORY
                                                                             : RendererErrorCode::UNSUPPORTED;
             return {code, error.message.empty() ? "Backend initialization failed" : error.message};
@@ -23,16 +23,20 @@ namespace sky::aurora {
         public:
             std::optional<RendererError> Init(const RendererInitInfo &info)
             {
-                owner         = std::this_thread::get_id();
-                auto acquired = Instance::Get()->Acquire({"Aurora Renderer",
-                                                          "SkyEngine",
-                                                          info.enableValidation,
-                                                          info.backend,
-                                                          info.vulkan,
-                                                          {.transientPoolBytes    = info.transientPoolBytes,
-                                                           .transientAliasingMode = info.transientAliasingMode}});
+                if (!IsValidScenePipelineProfile(info.pipelineProfile)) {
+                    return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Renderer pipelineProfile is out of range"};
+                }
+                owner = std::this_thread::get_id();
+                auto acquired =
+                    Instance::Get()->Acquire({"Aurora Renderer",
+                                              "SkyEngine",
+                                              info.enableValidation,
+                                              info.backend,
+                                              info.vulkan,
+                                              {.transientPoolBytes = info.transientPoolBytes, .transientAliasingMode = info.transientAliasingMode}});
                 if (const auto *error = std::get_if<GpuError>(&acquired)) {
-                    return RendererError{error->code == GpuErrorCode::INVALID_ARGUMENT ? RendererErrorCode::NOT_READY : RendererErrorCode::UNSUPPORTED,
+                    return RendererError{error->code == GpuErrorCode::INVALID_ARGUMENT ? RendererErrorCode::NOT_READY
+                                                                                       : RendererErrorCode::UNSUPPORTED,
                                          "Renderer requires an available, exclusive backend device"};
                 }
                 deviceSession  = std::move(std::get<std::unique_ptr<Instance::DeviceSession>>(acquired));
@@ -74,19 +78,20 @@ namespace sky::aurora {
                 }
 
                 FrameOrchestratorInit orchInit{};
-                orchInit.inflightFrames          = info.inflightFrames;
-                orchInit.maxInflightEncodes      = info.inflightFrames;
-                orchInit.maxPendingPackets       = info.maxPendingPackets;
-                orchInit.maxOutstandingPackets   = info.maxPendingPackets + 1u;
-                orchInit.frameWorkers            = std::max<uint32_t>({1u, info.prepareWorkers, info.encodeWorkers});
-                orchInit.prepareWorkers          = info.prepareWorkers;
-                orchInit.encodeWorkers           = info.encodeWorkers;
-                orchInit.maxPendingResourceBytes = info.maxPendingResourceBytes;
-                orchInit.externalFrameContext    = frameContext.get();
+                orchInit.inflightFrames                        = info.inflightFrames;
+                orchInit.maxInflightEncodes                    = info.inflightFrames;
+                orchInit.maxPendingPackets                     = info.maxPendingPackets;
+                orchInit.maxOutstandingPackets                 = info.maxPendingPackets + 1u;
+                orchInit.frameWorkers                          = std::max<uint32_t>({1u, info.prepareWorkers, info.encodeWorkers});
+                orchInit.prepareWorkers                        = info.prepareWorkers;
+                orchInit.encodeWorkers                         = info.encodeWorkers;
+                orchInit.maxPendingResourceBytes               = info.maxPendingResourceBytes;
+                orchInit.externalFrameContext                  = frameContext.get();
                 orchInit.resourceBudget.maxUploadBytesPerFrame = std::max<uint64_t>(info.maxUploadBytesPerFrame, 16ull * 1024 * 1024);
                 orchInit.resourceBudget.maxInflightUploadBytes =
                     std::max<uint64_t>(info.maxUploadBytesPerFrame * info.inflightFrames, 64ull * 1024 * 1024);
                 orchInit.resourceBudget.maxCpuDecodeBytes = std::max<uint64_t>(info.maxPendingResourceBytes, 128ull * 1024 * 1024);
+                orchInit.pipelineProfile                  = info.pipelineProfile;
 
                 auto createdOrch = FrameOrchestrator::Create(*backend, orchInit);
                 if (const auto *error = std::get_if<RendererError>(&createdOrch)) {
@@ -130,14 +135,10 @@ namespace sky::aurora {
                     return RendererState::STOPPED;
                 }
                 switch (orchestrator->GetState()) {
-                case OrchestratorState::STOPPED:
-                    return RendererState::STOPPED;
-                case OrchestratorState::DRAINING:
-                    return RendererState::STOPPING;
-                case OrchestratorState::FAILED:
-                    return RendererState::FAILED;
-                default:
-                    return RendererState::RUNNING;
+                case OrchestratorState::STOPPED: return RendererState::STOPPED;
+                case OrchestratorState::DRAINING: return RendererState::STOPPING;
+                case OrchestratorState::FAILED: return RendererState::FAILED;
+                default: return RendererState::RUNNING;
                 }
             }
 

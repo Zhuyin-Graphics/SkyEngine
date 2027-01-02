@@ -9,7 +9,9 @@
 #include <aurora/MediumTransport.slang>
 #include <aurora/materials/SurfaceLighting.slang>
 #include <aurora/materials/ShadowSampling.slang>
+#if !AURORA_MOBILE_PROFILE
 #include <aurora/pipeline/SceneGiCommon.slang>
+#endif
 #if SKINNED
 #include <aurora/materials/Skinning.slangh>
 #endif
@@ -170,12 +172,14 @@ float4 FSMain(PbrVarying input) : SV_Target
     float3 diffuseEnv = gDiffuseIrradiance.SampleLevel(gEnvironmentSampler, PbrEnvironmentUv(N), 0).rgb * environmentIntensity;
     float incidentDiffuseTransmission = dynamicEnvironment ? 1.0 : SURFACE_DIFFUSE_AVERAGE_TRANSMISSION;
     float3 radiance = diffuseEnv * baseColor * (1.0 - metallic) * SurfaceDiffuseTransmission(NoV) * incidentDiffuseTransmission * ao;
+    float preExp = gGlobal.exposureParams.x > 0.0 ? gGlobal.exposureParams.x : 1.0;
+#if !AURORA_MOBILE_PROFILE
     float3 indirect = SampleSceneGi(input.worldPosition, N) * baseColor * (1.0 - metallic) * SurfaceDiffuseTransmission(NoV)
         * SURFACE_DIFFUSE_AVERAGE_TRANSMISSION * ao;
-    float preExp = gGlobal.exposureParams.x > 0.0 ? gGlobal.exposureParams.x : 1.0;
     if (gSceneGi.controls.w > 0.5)
         return float4(min(max(indirect * preExp, 0.0), 65000.0), alpha);
     radiance += indirect;
+#endif
 
     if (gSceneLighting.lightCount.y > 0.5) {
         uint dirCount = (uint)gSceneLighting.clusterGrid.w;

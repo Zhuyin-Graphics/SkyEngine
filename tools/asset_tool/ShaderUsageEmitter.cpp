@@ -66,17 +66,14 @@ namespace sky {
         bool IsTargetCompatible(aurora::ShaderTarget target, aurora::ShaderPlatform platform)
         {
             switch (target) {
-            case aurora::ShaderTarget::MSL:
-                return platform == aurora::ShaderPlatform::MACOS || platform == aurora::ShaderPlatform::IOS;
-            case aurora::ShaderTarget::DXIL:
-                return platform == aurora::ShaderPlatform::WINDOWS;
+            case aurora::ShaderTarget::MSL: return platform == aurora::ShaderPlatform::MACOS || platform == aurora::ShaderPlatform::IOS;
+            case aurora::ShaderTarget::DXIL: return platform == aurora::ShaderPlatform::WINDOWS;
             case aurora::ShaderTarget::SPIRV:
                 return platform == aurora::ShaderPlatform::WINDOWS || platform == aurora::ShaderPlatform::MACOS ||
                        platform == aurora::ShaderPlatform::ANDROID_OS || platform == aurora::ShaderPlatform::LINUX ||
                        platform == aurora::ShaderPlatform::HARMONYOS;
             case aurora::ShaderTarget::END:
-            default:
-                return false;
+            default: return false;
             }
         }
 
@@ -163,8 +160,8 @@ namespace sky {
                     }
                     entry.type  = aurora::ShaderVariantType::UINT32;
                     entry.value = static_cast<uint32_t>(v);
-                } else if (val.IsObject() && val.HasMember("type") && val.HasMember("value") && val.MemberCount() == 2u &&
-                           val["type"].IsUint() && val["value"].IsUint()) {
+                } else if (val.IsObject() && val.HasMember("type") && val.HasMember("value") && val.MemberCount() == 2u && val["type"].IsUint() &&
+                           val["value"].IsUint()) {
                     const uint32_t t = val["type"].GetUint();
                     const uint32_t v = val["value"].GetUint();
                     if (t >= static_cast<uint32_t>(aurora::ShaderVariantType::END)) {
@@ -291,7 +288,7 @@ namespace sky {
         {
             std::vector<aurora::ShaderVariantSchema::Entry> vertexSwitches;
             std::unordered_set<std::string>                 seenVertexKeys;
-            const auto collect = [&](const aurora::ShaderVariantSchema &schema) {
+            const auto                                      collect = [&](const aurora::ShaderVariantSchema &schema) {
                 for (const auto &e : schema.entries) {
                     if (e.domain == aurora::ShaderVariantDomain::VERTEX && seenVertexKeys.emplace(e.key.GetStr()).second) {
                         vertexSwitches.push_back(e);
@@ -358,7 +355,7 @@ namespace sky {
                 return false;
             }
 
-            const std::vector<aurora::ShaderVariant> defaultPipeList{{}};
+            const std::vector<aurora::ShaderVariant>  defaultPipeList{{}};
             const std::vector<aurora::ShaderVariant> &pipeList = pipelineRequests.empty() ? defaultPipeList : pipelineRequests;
 
             for (const auto &technique : material.techniques) {
@@ -599,7 +596,7 @@ namespace sky {
                 if (!AssetCatalog::Load(cookedFs, catalog, &existed) || !existed) {
                     return asset_tool::Invalid("missing or corrupt SCAT v2 catalog.bin in cooked directory: " + options.cookedDir.string());
                 }
-                scannedCookedMaterials = true;
+                scannedCookedMaterials      = true;
                 const std::string bundleKey = "__shader_usage_cooked__";
                 AssetManager::Get()->MountOrReplaceProductBundle(cookedFs, bundleKey);
                 for (const auto &entry : catalog.ToEntries()) {
@@ -697,7 +694,11 @@ namespace sky {
             if (!globalLayout.Load(sources, "aurora/config/pipeline_variants.json", &err)) {
                 return asset_tool::Invalid("failed to parse pipeline_variants.json: " + err);
             }
-            pipelineRequests = aurora::ScenePipelineRequests(globalLayout.schema);
+            const bool isMobilePlatform = platform == aurora::ShaderPlatform::ANDROID_OS || platform == aurora::ShaderPlatform::IOS ||
+                                          platform == aurora::ShaderPlatform::HARMONYOS;
+            const aurora::ScenePipelineProfile targetProfile =
+                isMobilePlatform ? aurora::ScenePipelineProfile::MOBILE : aurora::ScenePipelineProfile::DESKTOP;
+            pipelineRequests = aurora::ScenePipelineRequests(globalLayout.schema, targetProfile);
         }
 
         std::vector<asset_tool::LoadedResourceConfig> resourceConfigs;

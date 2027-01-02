@@ -8,13 +8,18 @@
 #include <aurora/renderer/RenderCommands.h>
 
 namespace sky::aurora {
-    std::vector<ShaderVariant> ScenePipelineRequests(const ShaderVariantSchema &)
+    std::vector<ShaderVariant> ScenePipelineRequests(const ShaderVariantSchema &schema, ScenePipelineProfile profile)
     {
+        if (ResolveScenePipelineProfile(profile) == ScenePipelineProfile::MOBILE) {
+            const Name key("AURORA_MOBILE_PROFILE");
+            if (const auto *entry = schema.FindEntry(key); entry && entry->domain == ShaderVariantDomain::PIPELINE) {
+                return {ShaderVariant{{{key, 1u, entry->type}}}};
+            }
+        }
         return {ShaderVariant{}};
     }
 
-    std::shared_ptr<IFrameGraphFeature>
-    CreateSceneRenderFeature(Name name, ShaderResources shaders, const SceneEnvironmentQuality &quality)
+    std::shared_ptr<IFrameGraphFeature> CreateSceneRenderFeature(Name name, ShaderResources shaders, const SceneEnvironmentQuality &quality)
     {
         return CreateSceneRenderPipeline(name, std::move(shaders), SceneRenderPipelineConfig{.environment = quality});
     }
@@ -30,34 +35,36 @@ namespace sky::aurora {
     }
 
     std::optional<RendererError>
-    RegisterScenePass(FramePacket &packet, RenderFeatureId id, ShaderResources shaders, const SceneEnvironmentQuality &quality)
+    RegisterScenePass(FramePacket &packet, RenderFeatureId id, ShaderResources shaders, const SceneRenderPipelineConfig &config)
     {
         if (!id.IsValid())
             return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Scene pass registration requires a feature ID"};
-        if (const auto error = ValidateSceneEnvironmentQuality(quality))
+        if (!IsValidScenePipelineProfile(config.profile))
+            return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Scene pass pipeline profile is out of range"};
+        if (const auto error = ValidateSceneEnvironmentQuality(config.environment))
             return error;
         const Name name("aurora.scene");
-        packet.featureCommands.push_back(RegisterRenderFeature{id, name, CreateSceneRenderFeature(name, std::move(shaders), quality)});
+        packet.featureCommands.push_back(RegisterRenderFeature{id, name, CreateSceneRenderPipeline(name, std::move(shaders), config)});
         return {};
     }
 
     std::optional<RendererError>
     RegisterScenePass(FramePacket &packet, RenderFeatureId id, std::shared_ptr<ShaderFileSystem> sources, FileSystemPtr products)
     {
-        return RegisterScenePass(packet, id, std::move(sources), std::move(products), {});
+        return RegisterScenePass(packet, id, std::move(sources), std::move(products), SceneRenderPipelineConfig{});
     }
 
     std::optional<RendererError> RegisterScenePass(FramePacket                      &packet,
                                                    RenderFeatureId                   id,
                                                    std::shared_ptr<ShaderFileSystem> sources,
                                                    FileSystemPtr                     products,
-                                                   const SceneEnvironmentQuality    &quality)
+                                                   const SceneRenderPipelineConfig  &config)
     {
         ShaderResources resources;
         resources.mode     = products ? ShaderResourceMode::PRODUCTS : ShaderResourceMode::DEVELOPMENT;
         resources.sources  = std::move(sources);
         resources.products = std::move(products);
-        return RegisterScenePass(packet, id, std::move(resources), quality);
+        return RegisterScenePass(packet, id, std::move(resources), config);
     }
 
     FrameExtensionPayload

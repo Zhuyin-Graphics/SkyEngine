@@ -13,10 +13,11 @@ namespace sky::aurora {
     class PostProcessStage {
     public:
         struct Requirements {
-            bool hdr   = false;
-            bool bloom = false;
-            bool gtao  = false;
-            bool ssr   = false;
+            bool hdr             = false;
+            bool bloom           = false;
+            bool anamorphicBloom = true;
+            bool gtao            = false;
+            bool ssr             = false;
         };
 
         FrameOperationResult Prepare(FrameFeaturePrepareContext &context, const ShaderResources &shaders, const Requirements &req);

@@ -10,7 +10,7 @@ namespace sky::aurora {
     {
         const API backend = context.GetRendererInfo().backend;
         if (req.bloom) {
-            if (const auto result = bloomRenderer.Prepare(context, shaders); std::holds_alternative<FrameError>(result)) {
+            if (const auto result = bloomRenderer.Prepare(context, shaders, req.anamorphicBloom); std::holds_alternative<FrameError>(result)) {
                 return result;
             }
         }
@@ -43,7 +43,7 @@ namespace sky::aurora {
 
     FrameOperationResult PostProcessStage::BuildGtao(FrameGraphBuildContext &context, const PreparedViewData &view, SceneBlackboard &blackboard)
     {
-        if (!blackboard.hdr || !blackboard.postSettings.gtao.enabled || blackboard.sceneDepth.graph == 0) {
+        if (!blackboard.hdr || !blackboard.budgets.enableGtao || !blackboard.postSettings.gtao.enabled || blackboard.sceneDepth.graph == 0) {
             return FrameOperationComplete{};
         }
         // Account for surface orientation/logicalToClip so ReconstructViewPos matches sceneDepth exactly.
@@ -66,7 +66,7 @@ namespace sky::aurora {
         if (!blackboard.hdr) {
             return FrameOperationComplete{};
         }
-        if (blackboard.postSettings.ssr.enabled) {
+        if (blackboard.budgets.enableSsr && blackboard.postSettings.ssr.enabled) {
             const GraphImageHandle activeDepth =
                 blackboard.tsaaActive && blackboard.stableDepth.graph != 0 ? blackboard.stableDepth : blackboard.sceneDepth;
             const auto out = postProcessRenderer.RenderSsr(context, occlusionSystem, blackboard, blackboard.color, activeDepth, blackboard.extent,
@@ -79,8 +79,13 @@ namespace sky::aurora {
         }
         GraphImageHandle bloomImage{};
         if (blackboard.viewSettings.bloom.enabled && blackboard.viewSettings.bloom.intensity > 0.f) {
+            const SceneBloomApplyOptions bloomOptions{
+                .maxMips         = blackboard.budgets.maxBloomMips,
+                .allowAnamorphic = blackboard.budgets.enableAnamorphicBloom,
+                .format          = blackboard.hdrFormat,
+            };
             const auto bloomed = bloomRenderer.Apply(context, blackboard.color, blackboard.extent, blackboard.viewSettings.bloom,
-                                                     blackboard.frameExposure.residualExposureLog2);
+                                                     blackboard.frameExposure.residualExposureLog2, bloomOptions);
             if (const auto *error = std::get_if<FrameError>(&bloomed)) {
                 return *error;
             }
@@ -120,7 +125,7 @@ namespace sky::aurora {
         GraphImageHandle boundBloomImage = bloomImage;
         if (!hasBloom) {
             Image::Descriptor desc;
-            desc.format        = PixelFormat::RGBA16_SFLOAT;
+            desc.format        = blackboard.hdrFormat;
             desc.extent        = {1u, 1u, 1u};
             desc.usage         = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
             const auto created = context.CreateImage(desc);

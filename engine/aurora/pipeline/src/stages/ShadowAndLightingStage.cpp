@@ -2,6 +2,7 @@
 
 #include "SceneLightingPass.h"
 #include "SceneShadow.h"
+#include <algorithm>
 
 namespace sky::aurora {
 
@@ -46,8 +47,9 @@ namespace sky::aurora {
         params.shadowCascadeSplits      = {25.f, 80.f, 250.f, 600.f};
         params.shadowCascadeTexelSizes  = {0.05f, 0.15f, 0.4f, 1.0f};
         params.shadowCascadeDepthRanges = {50.f, 100.f, 200.f, 400.f};
+        const uint32_t maxAtlasLayers   = std::clamp(blackboard.budgets.maxShadowCascades, 1u, ShadowCascadePlan::MAX_CASCADES);
         params.shadowControl            = {0.f, 0.5f, -1.f, 1.5f};
-        params.shadowParams             = {1.5f, 0.10f, 0.15f, 4.f};
+        params.shadowParams             = {1.5f, 0.10f, 0.15f, static_cast<float>(maxAtlasLayers)};
         params.shadowCameraForward      = {0.f, 0.f, -1.f, 600.f};
 
         const ClusteredLightGridConfig clusterConfig = DeriveClusteredLightGridConfig(view.view);
@@ -57,9 +59,13 @@ namespace sky::aurora {
             return FrameError{.code = FrameErrorCode::INVALID_ARGUMENT, .message = std::move(clusterError)};
         }
 
+        const ShadowCascadeLimits shadowLimits{
+            .maxCascades   = blackboard.budgets.maxShadowCascades,
+            .maxResolution = blackboard.budgets.maxShadowResolution,
+        };
         std::optional<ShadowCascadePlan> shadowPlan;
         if (clusterBuffers.shadowLightIndex != 0) {
-            const auto cascades = BuildDirectionalShadowCascades(view, clusterBuffers.shadowLight, hasExternalShadowCasters);
+            const auto cascades = BuildDirectionalShadowCascades(view, clusterBuffers.shadowLight, hasExternalShadowCasters, shadowLimits);
             if (const auto *error = std::get_if<FrameError>(&cascades)) {
                 return *error;
             }
@@ -77,23 +83,23 @@ namespace sky::aurora {
             params.shadowViewProjection3    = csm.cascades[3].projection;
         }
 
-        constexpr uint32_t kCascadeCount = ShadowCascadePlan::MAX_CASCADES;
-        const uint32_t     resolution    = shadowPlan ? shadowPlan->resolution : 1u;
-        Image::Descriptor  desc;
+        const uint32_t    atlasLayers = shadowPlan ? std::clamp(shadowPlan->cascadeCount, 1u, maxAtlasLayers) : maxAtlasLayers;
+        const uint32_t    resolution  = shadowPlan ? shadowPlan->resolution : 1u;
+        Image::Descriptor desc;
         desc.format      = PixelFormat::D32;
         desc.extent      = {.width = resolution, .height = resolution, .depth = 1};
-        desc.arrayLayers = kCascadeCount;
+        desc.arrayLayers = atlasLayers;
         desc.usage       = ImageUsageFlagBit::DEPTH_STENCIL | ImageUsageFlagBit::SAMPLED;
         const auto image = context.CreateImage(desc);
         if (const auto *error = std::get_if<FrameError>(&image)) {
             return *error;
         }
-        const auto shadowHandle = std::get<GraphImageHandle>(image);
-        blackboard.shadowAtlas  = shadowHandle;
-        blackboard.shadowResolution = resolution;
+        const auto shadowHandle       = std::get<GraphImageHandle>(image);
+        blackboard.shadowAtlas        = shadowHandle;
+        blackboard.shadowResolution   = resolution;
         blackboard.shadowCascadeCount = shadowPlan ? shadowPlan->cascadeCount : 0u;
         if (shadowPlan) {
-            for (uint32_t c = 0; c < kCascadeCount; ++c) {
+            for (uint32_t c = 0; c < ShadowCascadePlan::MAX_CASCADES; ++c) {
                 blackboard.shadowCascadeProjections[c] = shadowPlan->cascades[c].projection;
             }
         }
@@ -108,16 +114,16 @@ namespace sky::aurora {
         };
 
         if (shadowPlan) {
-            auto resolved = drawBindings.ResolveDraws(context, view, PreparedDrawList::SHADOW_CASTERS, Name("shadow"),
-                                                      {.offset = {.x = 0, .y = 0}, .extent = {.width = resolution, .height = resolution}},
-                                                      &pipelineValues);
+            auto resolved =
+                drawBindings.ResolveDraws(context, view, PreparedDrawList::SHADOW_CASTERS, Name("shadow"),
+                                          {.offset = {.x = 0, .y = 0}, .extent = {.width = resolution, .height = resolution}}, &pipelineValues);
             if (const auto *error = std::get_if<FrameError>(&resolved)) {
                 return *error;
             }
             const auto           &baseCasters = std::get<std::vector<PipelineSceneDraw>>(resolved);
             std::vector<uint32_t> cascadeIndices;
             cascadeIndices.reserve(baseCasters.size());
-            for (uint32_t c = 0; c < kCascadeCount; ++c) {
+            for (uint32_t c = 0; c < atlasLayers; ++c) {
                 cascadeIndices.clear();
                 if (c < shadowPlan->cascadeCount && shadowPlan->cascades[c].hasCasters) {
                     for (uint32_t idx = 0; idx < static_cast<uint32_t>(baseCasters.size()); ++idx) {
@@ -146,7 +152,7 @@ namespace sky::aurora {
                 }
             }
         } else {
-            for (uint32_t c = 0; c < kCascadeCount; ++c) {
+            for (uint32_t c = 0; c < atlasLayers; ++c) {
                 if (const auto cleared = clearCascade(c); std::holds_alternative<FrameError>(cleared)) {
                     return cleared;
                 }
@@ -170,7 +176,7 @@ namespace sky::aurora {
         }
         if (const auto bound = lightingBindings.Image(
                 shared::SceneLightingPassBindings::gShadowImage, shadowHandle,
-                RasterImageView{.type = ImageViewType::VIEW_2D_ARRAY, .baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = kCascadeCount});
+                RasterImageView{.type = ImageViewType::VIEW_2D_ARRAY, .baseMip = 0, .mipCount = 1, .baseLayer = 0, .layerCount = atlasLayers});
             std::holds_alternative<FrameError>(bound)) {
             return bound;
         }

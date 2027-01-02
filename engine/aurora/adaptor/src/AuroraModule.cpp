@@ -150,7 +150,7 @@ namespace sky::aurora {
         shaderCacheConfig                          = {};
         ParseShaderCacheHostArgs(args, shaderCacheConfig);
         struct IntArgSpec {
-            std::string_view            flag;
+            std::string_view flag;
             uint32_t RendererInitInfo::*member;
             uint32_t                    maxValue;
             const char                 *rangeText;
@@ -162,8 +162,9 @@ namespace sky::aurora {
             {"--aurora-prepare-workers", &RendererInitInfo::prepareWorkers, 64u, "[1, 64]"},
             {"--aurora-encode-workers", &RendererInitInfo::encodeWorkers, 64u, "[1, 64]"},
         }};
-        std::array<bool, budgets.size()> seen{};
-        bool                             seenAliasing = false;
+        std::array<bool, budgets.size()>    seen{};
+        bool                                seenAliasing = false;
+        bool                                seenPipeline = false;
         for (size_t i = 1; i < args.args.size(); ++i) {
             if (!args.args[i])
                 return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Renderer argument is null"};
@@ -181,6 +182,22 @@ namespace sky::aurora {
                     rendererConfig.transientAliasingMode = TransientAliasingMode::HEAP;
                 else
                     return RendererError{RendererErrorCode::INVALID_ARGUMENT, "--aurora-transient-aliasing must be 'object' or 'heap'"};
+                continue;
+            }
+            if (name == "--aurora-pipeline") {
+                if (seenPipeline || name != argument || i + 1 == args.args.size() || !args.args[i + 1])
+                    return RendererError{RendererErrorCode::INVALID_ARGUMENT,
+                                         "--aurora-pipeline requires one separate argument (auto|desktop|mobile) without duplicates"};
+                seenPipeline = true;
+                const std::string_view profile(args.args[++i]);
+                if (profile == "auto")
+                    rendererConfig.pipelineProfile = ScenePipelineProfile::AUTO;
+                else if (profile == "desktop")
+                    rendererConfig.pipelineProfile = ScenePipelineProfile::DESKTOP;
+                else if (profile == "mobile")
+                    rendererConfig.pipelineProfile = ScenePipelineProfile::MOBILE;
+                else
+                    return RendererError{RendererErrorCode::INVALID_ARGUMENT, "--aurora-pipeline must be 'auto', 'desktop', or 'mobile'"};
                 continue;
             }
             for (size_t index = 0; index < budgets.size(); ++index) {
@@ -256,9 +273,9 @@ namespace sky::aurora {
         if (const auto *error = std::get_if<std::string>(&resources))
             return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Default World shader resources are unavailable: " + *error};
         auto &shaders = std::get<ShaderResources>(resources);
-        auto  source  = std::make_shared<AssetResourceFeeder>(
-            host.Get()->GetResourceHost(), std::move(shaders),
-            [](const Uuid &id) { return AssetManager::Get()->LoadAsset(id, AssetLoadPolicy::ProductsOnly); });
+        auto  source  = std::make_shared<AssetResourceFeeder>(host.Get()->GetResourceHost(), std::move(shaders), [](const Uuid &id) {
+            return AssetManager::Get()->LoadAsset(id, AssetLoadPolicy::ProductsOnly);
+        });
         if (!source)
             return RendererError{RendererErrorCode::NOT_READY, "Default World asset source is unavailable"};
         const auto registered = RegisterSceneProducer(std::make_shared<DefaultWorldProducer>(world, host.Get()->GetInfo(), source));
@@ -310,8 +327,9 @@ namespace sky::aurora {
             return false;
         }
         const auto active = host.Get()->GetInfo();
-        LOG_I(TAG, "Renderer host ready: backend=%u workers=%u/%u aliasing=%s", static_cast<unsigned>(active.backend), active.prepareWorkers,
-              active.encodeWorkers, active.transientAliasingMode == TransientAliasingMode::HEAP ? "heap" : "object");
+        LOG_I(TAG, "Renderer host ready: backend=%u workers=%u/%u aliasing=%s pipeline=%s", static_cast<unsigned>(active.backend),
+              active.prepareWorkers, active.encodeWorkers, active.transientAliasingMode == TransientAliasingMode::HEAP ? "heap" : "object",
+              active.pipelineProfile == ScenePipelineProfile::MOBILE ? "mobile" : "desktop");
         service->Register(*provider);
         sceneThread = std::this_thread::get_id();
         sceneService->Register(*this);
@@ -360,7 +378,8 @@ namespace sky::aurora {
             return;
         }
         shaderResources = std::move(std::get<ShaderResources>(resources));
-        if (const auto error = RegisterScenePass(*pending, RUNTIME_SCENE_FEATURE_ID, shaderResources)) {
+        const SceneRenderPipelineConfig pipelineConfig{.profile = host.Get()->GetInfo().pipelineProfile};
+        if (const auto error = RegisterScenePass(*pending, RUNTIME_SCENE_FEATURE_ID, shaderResources, pipelineConfig)) {
             Fail(*error);
             return;
         }
@@ -523,7 +542,7 @@ namespace sky::aurora {
                 return;
             }
         }
-        pending = driver.CreateFramePacket();
+        pending         = driver.CreateFramePacket();
         auto extraction = RenderHostDriver::BeginLightInputExtraction(pending->timeSeconds);
         if (const auto *error = std::get_if<RendererError>(&extraction)) {
             Fail(*error);

@@ -12,8 +12,11 @@
 #include <aurora/renderer/SceneMedium.h>
 #include <aurora/renderer/SceneViewSettings.h>
 #include <aurora/shader/ShaderFileSystem.h>
+#include <concepts>
 #include <core/file/FileSystem.h>
 #include <core/math/Vector3.h>
+#include <type_traits>
+#include <utility>
 
 namespace sky::aurora {
     class ShaderFileSystem;
@@ -42,21 +45,40 @@ namespace sky::aurora {
         SceneMediumRenderQuality  medium{.resolutionDivisor = 4};
     };
     std::optional<RendererError> ValidateSceneEnvironmentQuality(const SceneEnvironmentQuality &);
+    struct SceneRenderPipelineConfig {
+        SceneEnvironmentQuality environment{};
+        // Desktop optional depth prepass; mobile and TBDR memoryless devices always skip it.
+        bool                 enableDepthPrepass = false;
+        ScenePipelineProfile profile            = ScenePipelineProfile::AUTO;
+    };
     // Diffuse irradiance, roughness-prefiltered specular, then BRDF integration; all are linear 2D images.
     using SceneEnvironmentInputs = std::array<std::optional<RenderResourceKey>, 3>;
-    std::vector<ShaderVariant> ScenePipelineRequests(const ShaderVariantSchema &schema);
+    std::vector<ShaderVariant> ScenePipelineRequests(const ShaderVariantSchema &schema, ScenePipelineProfile profile = ScenePipelineProfile::DESKTOP);
     FrameExtensionPayload
     SceneViewInput(Name feature, ViewportId output, const SceneViewSettings &settings, const SceneEnvironmentInputs &environment = {});
-    std::shared_ptr<IFrameGraphFeature> CreateSceneRenderFeature(Name                           name,
-                                                                 ShaderResources                shaders,
-                                                                 const SceneEnvironmentQuality &quality = {});
+    std::shared_ptr<IFrameGraphFeature> CreateSceneRenderFeature(Name name, ShaderResources shaders, const SceneEnvironmentQuality &quality = {});
     std::shared_ptr<IFrameGraphFeature> CreateSceneRenderFeature(Name                              name,
                                                                  std::shared_ptr<ShaderFileSystem> sources  = {},
                                                                  FileSystemPtr                     products = {},
                                                                  const SceneEnvironmentQuality    &quality  = {});
-    std::optional<RendererError> RegisterScenePass(FramePacket &, RenderFeatureId, ShaderResources shaders, const SceneEnvironmentQuality &quality = {});
+    std::optional<RendererError>
+    RegisterScenePass(FramePacket &, RenderFeatureId, ShaderResources shaders, const SceneRenderPipelineConfig &config = {});
+    template <typename Quality>
+        requires std::same_as<std::remove_cvref_t<Quality>, SceneEnvironmentQuality>
+    std::optional<RendererError> RegisterScenePass(FramePacket &packet, RenderFeatureId id, ShaderResources shaders, Quality &&quality)
+    {
+        return RegisterScenePass(packet, id, std::move(shaders), SceneRenderPipelineConfig{.environment = std::forward<Quality>(quality)});
+    }
     std::optional<RendererError>
     RegisterScenePass(FramePacket &, RenderFeatureId, std::shared_ptr<ShaderFileSystem> sources = {}, FileSystemPtr products = {});
     std::optional<RendererError> RegisterScenePass(
-        FramePacket &, RenderFeatureId, std::shared_ptr<ShaderFileSystem> sources, FileSystemPtr products, const SceneEnvironmentQuality &quality);
+        FramePacket &, RenderFeatureId, std::shared_ptr<ShaderFileSystem> sources, FileSystemPtr products, const SceneRenderPipelineConfig &config);
+    template <typename Quality>
+        requires std::same_as<std::remove_cvref_t<Quality>, SceneEnvironmentQuality>
+    std::optional<RendererError>
+    RegisterScenePass(FramePacket &packet, RenderFeatureId id, std::shared_ptr<ShaderFileSystem> sources, FileSystemPtr products, Quality &&quality)
+    {
+        return RegisterScenePass(packet, id, std::move(sources), std::move(products),
+                                 SceneRenderPipelineConfig{.environment = std::forward<Quality>(quality)});
+    }
 } // namespace sky::aurora

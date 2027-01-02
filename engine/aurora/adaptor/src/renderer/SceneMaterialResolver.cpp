@@ -17,12 +17,11 @@
 
 namespace sky::aurora {
 
-    SceneSurfaceFacts
-    AssetResourceFeeder::Impl::ResolveSurfaceFacts(const Uuid &id, const MaterialAssetData &material, uint64_t revision) const
+    SceneSurfaceFacts AssetResourceFeeder::Impl::ResolveSurfaceFacts(const Uuid &id, const MaterialAssetData &material, uint64_t revision) const
     {
         SceneSurfaceFacts surface = capabilities && capabilities->resolve ? capabilities->resolve(id, material, revision) : SceneSurfaceFacts{};
-        const auto        opaque  = std::find_if(material.techniques.begin(), material.techniques.end(),
-                                                 [](const auto &technique) { return technique.tag == "opaque"; });
+        const auto        opaque =
+            std::find_if(material.techniques.begin(), material.techniques.end(), [](const auto &technique) { return technique.tag == "opaque"; });
         if (opaque == material.techniques.end() || !opaque->renderState.depthStencil.depthTest || !opaque->renderState.depthStencil.depthWrite ||
             (opaque->renderState.depthStencil.compareOp != CompareOp::LESS &&
              opaque->renderState.depthStencil.compareOp != CompareOp::LESS_OR_EQUAL) ||
@@ -43,9 +42,13 @@ namespace sky::aurora {
         if (!host || host->IsClosed()) {
             return RendererError{RendererErrorCode::NOT_READY, "RenderResourceHost is unavailable or closed"};
         }
+        if (!IsValidScenePipelineProfile(info.pipelineProfile)) {
+            return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Material resolution pipelineProfile is out of range"};
+        }
 
-        const CompiledMaterialKey key{id, info.backend, vertexMask.mask, skeletal};
-        const auto                existingIt = compiledMaterials.find(key);
+        const ScenePipelineProfile resolvedProfile = ResolveScenePipelineProfile(info.pipelineProfile);
+        const CompiledMaterialKey  key{id, info.backend, vertexMask.mask, skeletal, resolvedProfile};
+        const auto                 existingIt = compiledMaterials.find(key);
         if (existingIt != compiledMaterials.end() && !existingIt->second.dirty) {
             if (const auto assetIt = assets.find(id); assetIt != assets.end() && assetIt->second && assetIt->second->IsLoaded() &&
                                                       assetIt->second->GetRevision() != existingIt->second.assetRevision) {
@@ -119,7 +122,8 @@ namespace sky::aurora {
                 const auto property = std::ranges::find(instanceMaterial.properties, value.name, &MaterialPropertyData::name);
                 if (property == instanceMaterial.properties.end() || !overrides.insert(value.name).second || property->type != value.type ||
                     !MaterialPropertyValueMatches(value.type, value.value) || IsTextureProperty(value.type)) {
-                    return failReload(detail::InvalidSceneAsset("Material instance value override has an unknown name or incompatible semantic type"));
+                    return failReload(
+                        detail::InvalidSceneAsset("Material instance value override has an unknown name or incompatible semantic type"));
                 }
                 property->value = value.value;
             }
@@ -154,8 +158,8 @@ namespace sky::aurora {
         std::unordered_set<Uuid>   depTextureUuids;
         bool                       pending = false;
         RenderMaterialData         compiledData;
-        uint64_t                   layoutFp = 0u;
-        const auto recordPartialTextureDeps = [&]() {
+        uint64_t                   layoutFp                 = 0u;
+        const auto                 recordPartialTextureDeps = [&]() {
             if (!depTextureUuids.empty()) {
                 materialTextureDeps[id] = depTextureUuids;
             }
@@ -238,7 +242,7 @@ namespace sky::aurora {
             materialTextureDeps.erase(id);
         }
 
-        const bool isHotReload = existingIt != compiledMaterials.end() && existingIt->second.value != nullptr;
+        const bool isHotReload  = existingIt != compiledMaterials.end() && existingIt->second.value != nullptr;
         uint64_t   effectiveRev = assetRevision;
         if (isHotReload) {
             effectiveRev = (assetRevision > existingIt->second.revision) ? assetRevision : (existingIt->second.revision + 1u);
@@ -250,9 +254,9 @@ namespace sky::aurora {
         result->materialData       = matDataPtr;
         result->surface            = ResolveSurfaceFacts(id, *material, effectiveRev);
 
-        const bool canHotReload = isHotReload && existingIt->second.usageVariant == usageVariant && existingIt->second.isInstance == isInstance &&
-                                  (!isInstance || (existingIt->second.parentId == parentId &&
-                                                   existingIt->second.value->materialProxy == parentResolved->materialProxy));
+        const bool canHotReload =
+            isHotReload && existingIt->second.usageVariant == usageVariant && existingIt->second.isInstance == isInstance &&
+            (!isInstance || (existingIt->second.parentId == parentId && existingIt->second.value->materialProxy == parentResolved->materialProxy));
         if (canHotReload) {
             result->materialProxy = existingIt->second.value->materialProxy;
             result->instanceProxy = existingIt->second.value->instanceProxy;
@@ -472,12 +476,12 @@ namespace sky::aurora {
                     return RendererError{.code    = RendererErrorCode::UNSUPPORTED,
                                          .message = "Material images currently require ordinary 2D sampled textures"};
                 }
-                const bool required = std::ranges::any_of(technique.variants, [&](const auto &variant) {
+                const bool  required = std::ranges::any_of(technique.variants, [&](const auto &variant) {
                     return std::ranges::any_of(variant.program.reflection.resources, [&](const auto &resource) {
                         return resource.set == entry->set && resource.binding == entry->binding;
                     });
                 });
-                const auto *texId = std::get_if<Uuid>(&property->value);
+                const auto *texId    = std::get_if<Uuid>(&property->value);
                 if (!texId) {
                     return detail::InvalidSceneAsset("Material texture value has the wrong type");
                 }
@@ -562,8 +566,7 @@ namespace sky::aurora {
         programs.emplace(key, job);
         compilerPool->Schedule([input = std::move(input), completionSerial = asyncCompletionSerial](ThreadContext &) {
             if (const auto destination = input->destination.lock()) {
-                destination->result =
-                    CompileShaderTechnique(input->shaders, input->backend, input->technique, &input->variant, input->compiler);
+                destination->result = CompileShaderTechnique(input->shaders, input->backend, input->technique, &input->variant, input->compiler);
                 destination->ready.store(true, std::memory_order_release);
                 completionSerial->fetch_add(1u, std::memory_order_release);
             }
@@ -589,13 +592,14 @@ namespace sky::aurora {
         if (!ValidateMaterialAssetData(*data, validation)) {
             return detail::InvalidSceneAsset(std::move(validation));
         }
-        RenderMaterialData material;
-        uint64_t           layoutFp = HashMixU64(0xcbf29ce484222325ull, vertexMask.mask);
+        RenderMaterialData         material;
+        const ScenePipelineProfile resolvedProfile = ResolveScenePipelineProfile(info.pipelineProfile);
+        uint64_t                   layoutFp = HashMixU64(HashMixU64(0xcbf29ce484222325ull, vertexMask.mask), static_cast<uint64_t>(resolvedProfile));
         PipelineLayout();
         if (!pipelineLayoutReady) {
             return detail::InvalidSceneAsset(pipelineError);
         }
-        const auto pipelineVariants = ScenePipelineRequests(PipelineLayout().schema);
+        const auto pipelineVariants = ScenePipelineRequests(PipelineLayout().schema, resolvedProfile);
         if (pipelineVariants.empty()) {
             return RendererError{.code = RendererErrorCode::UNSUPPORTED, .message = "Pipeline variant space exceeds the supported budget"};
         }
@@ -628,12 +632,11 @@ namespace sky::aurora {
                 const auto &state     = authored.renderState;
                 const auto &raster    = state.rasterState;
                 const bool  validCull = raster.cullMode == CullModeFlagBits::NONE || raster.cullMode == CullModeFlagBits::BACK ||
-                                        raster.cullMode == CullModeFlagBits::FRONT;
-                if (state.alphaToCoverage || state.depthStencil.stencilTest || state.depthStencil.minDepth != 0 ||
-                    state.depthStencil.maxDepth != 1 || raster.depthClampEnable || raster.rasterizerDiscardEnable || raster.depthBiasEnable ||
-                    raster.depthClipEnable || raster.lineWidth != 1 || !validCull || raster.polygonMode != PolygonMode::FILL) {
-                    return RendererError{.code    = RendererErrorCode::UNSUPPORTED,
-                                         .message = "Scene material raster/stencil state is unsupported"};
+                                       raster.cullMode == CullModeFlagBits::FRONT;
+                if (state.alphaToCoverage || state.depthStencil.stencilTest || state.depthStencil.minDepth != 0 || state.depthStencil.maxDepth != 1 ||
+                    raster.depthClampEnable || raster.rasterizerDiscardEnable || raster.depthBiasEnable || raster.depthClipEnable ||
+                    raster.lineWidth != 1 || !validCull || raster.polygonMode != PolygonMode::FILL) {
+                    return RendererError{.code = RendererErrorCode::UNSUPPORTED, .message = "Scene material raster/stencil state is unsupported"};
                 }
                 program.cullMode = raster.cullMode;
                 program.depth    = {.test    = bool(state.depthStencil.depthTest),

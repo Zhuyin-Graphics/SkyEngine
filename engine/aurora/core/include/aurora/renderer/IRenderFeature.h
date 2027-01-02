@@ -550,8 +550,12 @@ namespace sky::aurora {
     // Coordinator preparation precedes graph declarations and output acquisition.
     class FrameFeaturePrepareContext {
     public:
-        virtual ~FrameFeaturePrepareContext()                                                    = default;
-        virtual RendererInfo                           GetRendererInfo() const                   = 0;
+        virtual ~FrameFeaturePrepareContext()               = default;
+        virtual RendererInfo        GetRendererInfo() const = 0;
+        virtual BackendCapabilities GetBackendCapabilities() const noexcept
+        {
+            return {};
+        }
         virtual const FrameBuildInputs                &GetInputs() const                         = 0;
         virtual std::variant<FrameError, ShaderHandle> CreateShader(const RenderTechniqueData &) = 0;
         virtual FrameOperationResult                   DestroyShader(ShaderHandle)

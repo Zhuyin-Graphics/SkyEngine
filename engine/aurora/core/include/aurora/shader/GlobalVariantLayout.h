@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <aurora/renderer/RendererTypes.h>
 #include <aurora/rhi/VertexSemantic.h>
 #include <aurora/shader/ShaderVariant.h>
 
@@ -41,5 +42,6 @@ namespace sky::aurora {
     };
 
     void AppendTileLocalReadVariants(const DeviceCapability &caps, const GlobalVariantLayout &layout, ShaderVariant &pipelineValues);
+    void AppendPipelineProfileVariants(ScenePipelineProfile profile, const GlobalVariantLayout &layout, ShaderVariant &pipelineValues);
 
 } // namespace sky::aurora
