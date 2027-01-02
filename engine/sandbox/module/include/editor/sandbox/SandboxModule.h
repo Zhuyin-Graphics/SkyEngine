@@ -57,6 +57,8 @@ namespace sky::editor {
         void Shutdown() override;
         void SetGizmoVisualProvider(std::shared_ptr<const IGizmoVisualProvider> provider);
 
+        static bool StageProjectShaderBundle(const ProjectDescriptor &project, FileSystemPtr &bundle, std::string &error);
+
         // Platform input (framework broadcasts these); forwarded to the shell/hub.
         void OnMouseButtonDown(const sky::MouseButtonEvent &event) override;
         void OnMouseButtonUp(const sky::MouseButtonEvent &event) override;

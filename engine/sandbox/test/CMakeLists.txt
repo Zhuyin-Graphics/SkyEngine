@@ -160,6 +160,7 @@ if (SKY_BUILD_SANDBOX AND SKY_BUILD_TEST)
     sky_add_test(TARGET SandboxProjectTest
         SOURCES
             SandboxProjectTest.cpp
+            StageBSandboxStagingBlindTest.cpp
             WorldEditorStateTest.cpp
             main.cpp
         WORKING_DIR ${CMAKE_SOURCE_DIR}

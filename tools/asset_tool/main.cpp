@@ -5,10 +5,7 @@
 #include "PackageAudit.h"
 #include "PackageCommand.h"
 #include "ProjectQuery.h"
-#include "ShaderUsageEmitter.h"
 #include "ToolCommon.h"
-#include <content/scene/SceneInterchange.h>
-#include <content/scene/SceneStage.h>
 #include <core/cmdline/CmdParser.h>
 #include <core/file/FileIO.h>
 #include <core/hash/Sha256.h>
@@ -21,9 +18,11 @@
 #include <framework/asset/AssetDdc.h>
 #include <framework/asset/AssetManager.h>
 #include <framework/asset/AssetProduct.h>
+#include <framework/asset/AssetToolExtensions.h>
 #include <framework/asset/CookEngine.h>
 #include <framework/asset/SourceGroup.h>
 #include <framework/platform/PlatformBase.h>
+#include <framework/project/ProjectResourceDiscovery.h>
 
 #include <charconv>
 #include <cstdio>
@@ -35,6 +34,8 @@
 #include <rapidjson/writer.h>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -46,32 +47,33 @@ namespace {
 
     void PrintUsage(FILE *stream)
     {
-        std::fprintf(stream, "Usage: AssetTool <mode|subcommand> [options]\n"
+        std::fprintf(stream, "Usage: AssetTool <mode|subcommand|extension> [options]\n"
                              "\n"
-                             "Subcommands & Modes:\n"
+                             "Built-in Subcommands & Modes:\n"
                              "  query                          Query resolved project, target/shaders, and active resource configs (JSON)\n"
+                             "  stage-shaders                  Stage project shader sources and shader-sources.json (metadata-free)\n"
                              "  --cook-all                     Cook all project sources in topological waves (incremental + orphan GC)\n"
                              "  --cook-ids <uuid1,uuid2,...>   Cook specific source UUIDs\n"
-                             "  --emit-shader-usage <path>     Emit canonical ShaderUsageCollector v3 JSON (& optional --distribution-out)\n"
                              "  pack                           Compute SCAT v2 closure, assign chunks, verify payloads, and pack SKYPGK2\n"
                              "  audit --package <dir>          Mount packaged output via CreateBundleFileSystem and verify end-to-end\n"
-                             "  --export-scene <scene.world>   Export a native layered scene via registered export plugin\n"
                              "  --dump-catalog <catalog.bin>   Inspect a binary SCAT v2 catalog.bin file\n"
                              "  -h, --help                     Print this help message\n"
                              "\n"
-                             "Options:\n"
+                             "Module Extension Commands:\n"
+                             "  Commands registered by loaded *.Metadata modules (e.g. --emit-shader-usage, --export-scene)\n"
+                             "  are discovered and dispatched automatically via AssetToolCommandRegistry.\n"
+                             "\n"
+                             "Common Options:\n"
                              "  -p, --project <dir>            Project workspace directory\n"
                              "  -e, --engine <dir>             Engine root directory\n"
                              "  --target <name>                Concrete cook target (alias: --platform)\n"
+                             "  --platform <name>              Target platform name\n"
                              "  --modules-manifest <path>      Override active modules_game.json manifest for resource discovery\n"
                              "  --ddc <dir>                    Override local Asset DDC directory (default: <project>/cache/ddc)\n"
+                             "  -d, --destination <dir>        Destination shader directory for stage-shaders\n"
                              "  --force-recook                 Bypass Asset DDC lookup and rebuild selected sources\n"
                              "  --cooked <dir>                 Cooked target directory containing catalog.bin\n"
-                             "  --shader-sources <dir>         Staged shader sources directory for --emit-shader-usage\n"
                              "  --shaders <dir>                Cooked shader products directory for pack\n"
-                             "  --distribution <name>          Shader distribution name\n"
-                             "  --distribution-out <path>      Optional distribution.json v2 output path for --emit-shader-usage\n"
-                             "  --shader-target <t>            Shader target (vulkan|metal|d3d12; repeatable or comma-separated)\n"
                              "  --preset <name>                Export preset name from <project>/export_presets.json\n"
                              "  --out <dir>                    Output directory for pack\n"
                              "  --package-id <id>              Logical package identifier for SKYPGK2\n"
@@ -83,15 +85,9 @@ namespace {
                              "  --default-scene <path>         Override defaultScene written to staged modules_game.json\n"
                              "  --development                  Keep development configs/loose layout during pack\n"
                              "  --verify-payloads              Decode every product via *.Metadata handlers during pack/audit\n"
-                             "  --shipping                     Enforce zero compiler/builder/shader-source contamination in audit\n"
+                             "  --shipping                     Enforce strict shipping hygiene during audit\n"
                              "  --require-shaders              Require products/shaders/distribution.json during audit\n"
-                             "  --allow-no-shaders             Allow shipping audit without products/shaders/distribution.json\n"
-                             "  --format <id>                  Export format ID (default: usd)\n"
-                             "  --output <path>                Destination path for --export-scene\n"
-                             "  --flatten                      Export a single flattened file instead of preserving layers\n"
-                             "  --no-meshes                    Skip standard geometry export during --export-scene\n"
-                             "  --no-materials                 Skip standard material export during --export-scene\n"
-                             "  --include-custom-components    Also emit engine sky:comp:* attributes during --export-scene\n");
+                             "  --allow-no-shaders             Allow shipping audit without products/shaders/distribution.json\n");
     }
 
     std::vector<std::string> SplitCsv(const std::string &csv)
@@ -125,6 +121,47 @@ namespace {
         }
     }
 
+    std::string_view TriggerTokenOf(std::string_view token)
+    {
+        if (token.starts_with("--")) {
+            const size_t eqPos = token.find('=');
+            if (eqPos != std::string_view::npos) {
+                return token.substr(0, eqPos);
+            }
+        }
+        return token;
+    }
+
+    bool ExtractSharedContextArgs(const std::vector<std::string> &args,
+                                  std::string                    &outProject,
+                                  std::string                    &outEngine,
+                                  std::string                    &outPreset)
+    {
+        outProject.clear();
+        outEngine.clear();
+        outPreset.clear();
+        for (size_t i = 0; i < args.size(); ++i) {
+            const std::string_view tok   = args[i];
+            const size_t           eqPos = tok.find('=');
+            const std::string_view name  = eqPos != std::string_view::npos ? tok.substr(0, eqPos) : tok;
+            const auto             readV = [&](std::string &dest) {
+                if (eqPos != std::string_view::npos) {
+                    dest.assign(tok.substr(eqPos + 1u));
+                } else if (i + 1u < args.size()) {
+                    dest = args[++i];
+                }
+            };
+            if (name == "--project" || name == "-p") {
+                readV(outProject);
+            } else if (name == "--engine" || name == "-e") {
+                readV(outEngine);
+            } else if (name == "--preset") {
+                readV(outPreset);
+            }
+        }
+        return true;
+    }
+
     int DumpAssetCatalogFile(const std::string &pathStr)
     {
         std::vector<uint8_t> bytes;
@@ -156,7 +193,7 @@ namespace {
     bool CollectCookConfigDigests(AssetBuilderManager &builderMgr, std::vector<ConfigDigest> &outDigests)
     {
         outDigests.clear();
-        const auto cfgRel = FilePath("configs") / FilePath(CookConfig::CONFIG_FILENAME);
+        const auto  cfgRel = FilePath("configs") / FilePath(CookConfig::CONFIG_FILENAME);
         std::string cfgLogical;
         if (!NormalizeLogicalPath(cfgRel.GetStr(), cfgLogical)) {
             cfgLogical = cfgRel.GetStr();
@@ -176,223 +213,62 @@ namespace {
         return true;
     }
 
+    enum class HostRunMode {
+        PACK,
+        AUDIT,
+        COOK,
+        EXTENSION_METADATA,
+        EXTENSION_DEVELOP,
+    };
+
     class AssetToolApplication : public Application {
     public:
-        bool CookAllRequested() const { return cookAll; }
+        AssetToolApplication(HostRunMode mode, std::string preProject = {}, std::string preEngine = {})
+            : hostMode(mode)
+            , projectPath(std::move(preProject))
+            , enginePath(std::move(preEngine))
+        {
+        }
+
+        bool                            CookAllRequested() const { return cookAll; }
         const std::vector<std::string> &CookIds() const { return cookIds; }
-        const std::string &CookTargetName() const { return targetName; }
-        const std::string &PresetName() const { return presetName; }
-        const std::string &DdcDir() const { return ddcDir; }
-        bool ForceRecook() const { return forceRecook; }
-        const std::string &CookConfigError() const { return cookConfigError; }
-        const std::string &ParseError() const { return parseError; }
-        const std::string &ProjectPath() const { return projectPath; }
-        const std::string &ExportScenePath() const { return exportScenePath; }
-        const std::string &ExportFormat() const { return exportFormat; }
-        const std::string &ExportOutput() const { return exportOutput; }
-        bool ExportFlatten() const { return exportFlatten; }
-        bool ExportMeshes() const { return !exportNoMeshes; }
-        bool ExportMaterials() const { return !exportNoMaterials; }
-        bool ExportCustomComponents() const { return exportIncludeCustomComponents; }
-        const std::string &StatisticsOutput() const { return statisticsOutput; }
-        const std::string &SourcePrefix() const { return sourcePrefix; }
-        const std::string &EnginePath() const { return enginePath; }
-        bool PackRequested() const { return packMode; }
-        bool AuditPackageRequested() const { return auditPackageMode; }
-        const std::string &EmitShaderUsagePath() const { return emitShaderUsagePath; }
-        const ShaderUsageEmitOptions &ShaderUsageOptions() const { return shaderUsageOptions; }
-        const PackageCommandOptions &PackOptions() const { return packOptions; }
-        const PackageAuditOptions &AuditPackageOptions() const { return auditPackageOptions; }
+        const std::string              &CookTargetName() const { return targetName; }
+        const std::string              &PlatformName() const { return platformName; }
+        const std::string              &PresetName() const { return presetName; }
+        const std::string              &CookConfigError() const { return cookConfigError; }
+        const std::string              &ProjectPath() const { return projectPath; }
+        const std::string              &EnginePath() const { return enginePath; }
+        const std::string              &StatisticsOutput() const { return statisticsOutput; }
+        const std::string              &SourcePrefix() const { return sourcePrefix; }
+        bool                            ForceRecook() const { return forceRecook; }
+        const std::vector<std::string> &UnmatchedArgs() const { return unmatchedArgs; }
+        const PackageCommandOptions    &PackOptions() const { return packOptions; }
+        const PackageAuditOptions      &AuditPackageOptions() const { return auditPackageOptions; }
 
     protected:
         void ParseStartArgs() override
         {
-            CmdOptions options("AssetTool", "SkyEngine stateless batch asset cook, pack & audit CLI");
-            options.add_options()("dump-catalog", "Inspect a binary SCAT v2 catalog.bin file", CmdValue<std::string>())(
-                "mesh-statistics", "Export producer-owned statistics after successful cook", CmdValue<std::string>())(
-                "source-prefix", "Restrict cook-all to a logical source directory", CmdValue<std::string>())(
-                "p,project", "Project Directory", CmdValue<std::string>())("e,engine", "Engine Directory", CmdValue<std::string>())(
-                "modules-manifest", "Override active modules_game.json manifest", CmdValue<std::string>())(
-                "ddc", "Override Asset DDC root directory", CmdValue<std::string>())(
-                "force-recook", "Bypass Asset DDC lookup and force rebuild")(
-                "cook-all", "Cook all project sources in topological waves via CookEngine")(
-                "cook-ids", "Comma-separated source UUIDs to cook", CmdValue<std::string>())(
-                "target", "Concrete cook target name", CmdValue<std::string>())("platform", "Target platform name", CmdValue<std::string>())(
-                "emit-shader-usage", "Emit ShaderUsageCollector v3 JSON", CmdValue<std::string>())(
-                "shader-sources", "Staged shader sources directory", CmdValue<std::string>())(
-                "distribution", "Shader distribution name", CmdValue<std::string>())(
-                "distribution-out", "Output path for shader distribution.json v2", CmdValue<std::string>())(
-                "shader-target", "Shader target (repeatable/CSV)", CmdValue<std::string>())(
-                "cooked", "Cooked target directory", CmdValue<std::string>())(
-                "shaders", "Cooked shader products directory", CmdValue<std::string>())(
-                "preset", "Export preset name", CmdValue<std::string>())("out", "Output directory for pack", CmdValue<std::string>())(
-                "package-id", "Logical package ID for SKYPGK2", CmdValue<std::string>())(
-                "asset-packaging", "Asset packaging mode (loose|pkg)", CmdValue<std::string>())(
-                "shader-packaging", "Shader cache packaging (embedded|separate|none)", CmdValue<std::string>())(
-                "volume-bytes", "Volume byte limit for SKYPGK2", CmdValue<std::string>())(
-                "world", "Primary .world root (repeatable/CSV)", CmdValue<std::string>())(
-                "extra-root", "Additional asset root (repeatable/CSV)", CmdValue<std::string>())(
-                "default-scene", "Override defaultScene written to staged modules_game.json", CmdValue<std::string>())(
-                "package", "Packaged directory for audit", CmdValue<std::string>())("development", "Development packaging mode")(
-                "verify-payloads", "Verify product payload decoding via Metadata handlers")(
-                "shipping", "Enforce strict shipping hygiene during audit")(
-                "require-shaders", "Require products/shaders/distribution.json during audit")(
-                "allow-no-shaders", "Allow shipping audit without products/shaders/distribution.json")(
-                "export-scene", "Native layered .world scene to export", CmdValue<std::string>())(
-                "format", "Export format ID (e.g. usd)", CmdValue<std::string>())("output", "Output path for scene export", CmdValue<std::string>())(
-                "flatten", "Export flattened single-file scene")("no-meshes", "Skip mesh geometry export")("no-materials", "Skip material export")(
-                "include-custom-components", "Include custom sky:comp:* attributes")("h,help", "Print usage");
-
-            const std::vector<std::string> argList(arguments.values.begin(), arguments.values.end());
-            std::vector<const char *>      argv;
-            argv.reserve(argList.size() + 1u);
-            argv.push_back(argList.empty() ? "AssetTool" : argList[0].c_str());
-            for (size_t i = 1; i < argList.size(); ++i) {
-                const std::string &tok = argList[i];
-                if (i == 1 && tok == "pack") {
-                    packMode = true;
-                    continue;
-                }
-                if (i == 1 && tok == "audit") {
-                    auditPackageMode = true;
-                    continue;
-                }
-                argv.push_back(tok.c_str());
-            }
-
-            CmdParseResult result;
-            if (!options.Parse(static_cast<int32_t>(argv.size()), argv.data(), result)) {
-                parseError = result.GetError();
+            if (hostMode == HostRunMode::EXTENSION_METADATA || hostMode == HostRunMode::EXTENSION_DEVELOP) {
                 return;
             }
-            CollectCsvOption(result, "shader-target", shaderUsageOptions.shaderTargets);
-            CollectCsvOption(result, "world", packOptions.worlds);
-            CollectCsvOption(result, "extra-root", packOptions.extraRoots);
-
-            if (result.count("project") != 0u) {
-                projectPath = result["project"].as<std::string>();
+            const std::vector<std::string> argList(arguments.values.begin(), arguments.values.end());
+            if (hostMode == HostRunMode::COOK) {
+                ParseCookArgs(argList);
+                return;
             }
-            if (result.count("engine") != 0u) {
-                enginePath = result["engine"].as<std::string>();
+            if (hostMode == HostRunMode::PACK) {
+                ParsePackArgs(argList);
+                return;
             }
-            if (result.count("ddc") != 0u) {
-                ddcDir = result["ddc"].as<std::string>();
-            }
-            forceRecook = result.count("force-recook") != 0u;
-            if (result.count("target") != 0u) {
-                targetName = result["target"].as<std::string>();
-            } else if (result.count("platform") != 0u) {
-                targetName = result["platform"].as<std::string>();
-            }
-            if (result.count("platform") != 0u) {
-                platformName = result["platform"].as<std::string>();
-            }
-            if (result.count("cook-ids") != 0u) {
-                cookIds = SplitCsv(result["cook-ids"].as<std::string>());
-            }
-            cookAll = result.count("cook-all") != 0u;
-            if (result.count("emit-shader-usage") != 0u) {
-                emitShaderUsagePath = result["emit-shader-usage"].as<std::string>();
-            }
-            if (result.count("export-scene") != 0u) {
-                exportScenePath = result["export-scene"].as<std::string>();
-            }
-            if (result.count("format") != 0u) {
-                exportFormat = result["format"].as<std::string>();
-            }
-            if (result.count("output") != 0u) {
-                exportOutput = result["output"].as<std::string>();
-            }
-            exportFlatten                 = result.count("flatten") != 0u;
-            exportNoMeshes                = result.count("no-meshes") != 0u;
-            exportNoMaterials             = result.count("no-materials") != 0u;
-            exportIncludeCustomComponents = result.count("include-custom-components") != 0u;
-            if (result.count("mesh-statistics") != 0u) {
-                statisticsOutput = result["mesh-statistics"].as<std::string>();
-            }
-            if (result.count("source-prefix") != 0u) {
-                sourcePrefix = result["source-prefix"].as<std::string>();
-            }
-
-            shaderUsageOptions.projectDir      = projectPath;
-            shaderUsageOptions.engineDir       = enginePath;
-            shaderUsageOptions.outputUsagePath = emitShaderUsagePath;
-            shaderUsageOptions.target          = result.count("target") != 0u ? targetName : std::string{};
-            shaderUsageOptions.platform        = platformName;
-            if (result.count("cooked") != 0u) {
-                shaderUsageOptions.cookedDir = result["cooked"].as<std::string>();
-                packOptions.cookedDir        = result["cooked"].as<std::string>();
-            }
-            if (result.count("shader-sources") != 0u) {
-                shaderUsageOptions.shaderSourcesDir = result["shader-sources"].as<std::string>();
-            }
-            if (result.count("distribution-out") != 0u) {
-                shaderUsageOptions.outputDistributionPath = result["distribution-out"].as<std::string>();
-            }
-            if (result.count("modules-manifest") != 0u) {
-                shaderUsageOptions.modulesManifest = result["modules-manifest"].as<std::string>();
-            }
-            if (result.count("preset") != 0u) {
-                presetName                    = result["preset"].as<std::string>();
-                shaderUsageOptions.presetName = presetName;
-                packOptions.presetName        = presetName;
-            }
-
-            packOptions.projectDir     = projectPath;
-            packOptions.engineDir      = enginePath;
-            packOptions.platform       = platformName;
-            packOptions.cookTarget     = targetName;
-            packOptions.development    = result.count("development") != 0u;
-            packOptions.verifyPayloads = result.count("verify-payloads") != 0u;
-            if (result.count("shaders") != 0u) {
-                packOptions.shadersDir = result["shaders"].as<std::string>();
-            }
-            if (result.count("default-scene") != 0u) {
-                packOptions.defaultScene = result["default-scene"].as<std::string>();
-            }
-            if (result.count("out") != 0u) {
-                packOptions.outDir = result["out"].as<std::string>();
-            }
-            if (result.count("package-id") != 0u) {
-                packOptions.packageId = result["package-id"].as<std::string>();
-            }
-            if (result.count("asset-packaging") != 0u) {
-                packOptions.assetPackaging = result["asset-packaging"].as<std::string>();
-            }
-            if (result.count("shader-packaging") != 0u) {
-                packOptions.shaderCachePackaging = result["shader-packaging"].as<std::string>();
-            }
-            if (result.count("volume-bytes") != 0u) {
-                const std::string raw = result["volume-bytes"].as<std::string>();
-                uint64_t          val = 0;
-                const auto [ptr, ec]  = std::from_chars(raw.data(), raw.data() + raw.size(), val, 10);
-                if (ec == std::errc{} && ptr == raw.data() + raw.size()) {
-                    packOptions.volumeLimitBytes = val;
-                    packOptions.hasVolumeLimit   = true;
-                } else {
-                    parseError = "invalid --volume-bytes value: " + raw;
-                }
-            }
-
-            if (result.count("package") != 0u) {
-                auditPackageOptions.packageDir = result["package"].as<std::string>();
-                auditPackageMode               = true;
-            }
-            auditPackageOptions.verifyPayloads = result.count("verify-payloads") != 0u;
-            auditPackageOptions.shipping       = result.count("shipping") != 0u;
-            auditPackageOptions.requireShaders = result.count("require-shaders") != 0u;
-            auditPackageOptions.allowNoShaders = result.count("allow-no-shaders") != 0u;
-            if (auditPackageOptions.requireShaders && auditPackageOptions.allowNoShaders) {
-                parseError = "--require-shaders and --allow-no-shaders are mutually exclusive";
+            if (hostMode == HostRunMode::AUDIT) {
+                ParseAuditArgs(argList);
+                return;
             }
         }
 
         bool IsMetadataOnlyMode() const
         {
-            if (cookAll || !cookIds.empty() || !exportScenePath.empty()) {
-                return false;
-            }
-            return auditPackageMode || packMode || !emitShaderUsagePath.empty();
+            return hostMode == HostRunMode::PACK || hostMode == HostRunMode::AUDIT || hostMode == HostRunMode::EXTENSION_METADATA;
         }
 
         bool LoadConfigs() override
@@ -404,11 +280,12 @@ namespace {
             const bool metadataOnly = IsMetadataOnlyMode();
 #if !SKY_DEVELOP
             if (!metadataOnly) {
-                LOG_E(TAG, "This AssetTool build supports audit/pack/metadata operations only; cook requires SKY_DEVELOP");
+                LOG_E(TAG, "This AssetTool build supports audit/pack/metadata operations only; develop operations require SKY_DEVELOP");
                 return false;
             }
 #endif
-            const std::string root = metadataOnly ? Platform::Get()->GetBundlePath() : enginePath;
+            const std::string root = metadataOnly ? Platform::Get()->GetBundlePath()
+                                                  : (!enginePath.empty() ? enginePath : Platform::Get()->GetBundlePath());
             const std::string path = root + (metadataOnly ? "/configs/modules_asset_audit.json" : "/configs/modules_asset_tool.json");
             std::string       json;
             if (root.empty() || !ReadString(path, json)) {
@@ -433,9 +310,12 @@ namespace {
             if (IsMetadataOnlyMode()) {
                 return true;
             }
-            if (projectPath.empty() || enginePath.empty()) {
+            if (hostMode == HostRunMode::COOK && (projectPath.empty() || enginePath.empty())) {
                 LOG_E(TAG, "AssetTool requires --project and --engine");
                 return false;
+            }
+            if (projectPath.empty() || enginePath.empty()) {
+                return true;
             }
 
             const NativeFileSystemPtr workFs   = NativeFileSystem::Create(projectPath);
@@ -457,12 +337,13 @@ namespace {
                 ddcCfg.rootDir = FilePath(ddcDir);
                 builders->ConfigureAssetDdc(std::move(ddcCfg));
             }
+            workspaceReady = true;
             return true;
         }
 
         void PostInit() override
         {
-            if (IsMetadataOnlyMode()) {
+            if (!workspaceReady) {
                 return;
             }
             cookConfigError.clear();
@@ -472,6 +353,219 @@ namespace {
         }
 
     private:
+        void ParseCookArgs(const std::vector<std::string> &argList)
+        {
+            const auto readOpt = [&](size_t &idx, std::string_view tok, size_t eqPos, std::string &dest) -> bool {
+                if (eqPos != std::string_view::npos) {
+                    dest.assign(tok.substr(eqPos + 1u));
+                    if (dest.empty()) {
+                        parseError = "missing value for option: " + std::string(tok.substr(0, eqPos));
+                        return false;
+                    }
+                    return true;
+                }
+                if (idx + 1u >= argList.size()) {
+                    parseError = "missing value for option: " + std::string(tok);
+                    return false;
+                }
+                dest = argList[++idx];
+                return true;
+            };
+
+            bool hasExplicitTarget = false;
+            for (size_t i = 1; i < argList.size(); ++i) {
+                const std::string_view tok   = argList[i];
+                const size_t           eqPos = tok.find('=');
+                const std::string_view name  = eqPos != std::string_view::npos ? tok.substr(0, eqPos) : tok;
+
+                if (name == "--cook-all") {
+                    if (eqPos != std::string_view::npos) {
+                        parseError = "flag does not take a value: --cook-all";
+                        return;
+                    }
+                    cookAll = true;
+                } else if (name == "--force-recook") {
+                    if (eqPos != std::string_view::npos) {
+                        parseError = "flag does not take a value: --force-recook";
+                        return;
+                    }
+                    forceRecook = true;
+                } else if (name == "--project" || name == "-p") {
+                    if (!readOpt(i, tok, eqPos, projectPath)) {
+                        return;
+                    }
+                } else if (name == "--engine" || name == "-e") {
+                    if (!readOpt(i, tok, eqPos, enginePath)) {
+                        return;
+                    }
+                } else if (name == "--ddc") {
+                    if (!readOpt(i, tok, eqPos, ddcDir)) {
+                        return;
+                    }
+                } else if (name == "--target") {
+                    if (!readOpt(i, tok, eqPos, targetName)) {
+                        return;
+                    }
+                    hasExplicitTarget = true;
+                } else if (name == "--platform") {
+                    if (!readOpt(i, tok, eqPos, platformName)) {
+                        return;
+                    }
+                    if (!hasExplicitTarget) {
+                        targetName = platformName;
+                    }
+                } else if (name == "--preset") {
+                    if (!readOpt(i, tok, eqPos, presetName)) {
+                        return;
+                    }
+                } else if (name == "--cook-ids") {
+                    std::string raw;
+                    if (!readOpt(i, tok, eqPos, raw)) {
+                        return;
+                    }
+                    for (auto &id : SplitCsv(raw)) {
+                        cookIds.push_back(std::move(id));
+                    }
+                } else if (name == "--mesh-statistics") {
+                    if (!readOpt(i, tok, eqPos, statisticsOutput)) {
+                        return;
+                    }
+                } else if (name == "--source-prefix") {
+                    if (!readOpt(i, tok, eqPos, sourcePrefix)) {
+                        return;
+                    }
+                } else {
+                    unmatchedArgs.push_back(argList[i]);
+                }
+            }
+        }
+
+        void ParsePackArgs(const std::vector<std::string> &argList)
+        {
+            CmdOptions options("AssetTool pack", "SkyEngine unified asset packager");
+            options.add_options()("p,project", "Project Directory", CmdValue<std::string>())(
+                "e,engine", "Engine Directory", CmdValue<std::string>())("cooked", "Cooked target directory", CmdValue<std::string>())(
+                "shaders", "Cooked shader products directory", CmdValue<std::string>())("target", "Concrete cook target name", CmdValue<std::string>())(
+                "platform", "Target platform name", CmdValue<std::string>())("preset", "Export preset name", CmdValue<std::string>())(
+                "out", "Output directory for pack", CmdValue<std::string>())("package-id", "Logical package ID for SKYPGK2", CmdValue<std::string>())(
+                "asset-packaging", "Asset packaging mode (loose|pkg)", CmdValue<std::string>())(
+                "shader-packaging", "Shader cache packaging (embedded|separate|none)", CmdValue<std::string>())(
+                "volume-bytes", "Volume byte limit for SKYPGK2", CmdValue<std::string>())(
+                "world", "Primary .world root (repeatable/CSV)", CmdValue<std::string>())(
+                "extra-root", "Additional asset root (repeatable/CSV)", CmdValue<std::string>())(
+                "default-scene", "Override defaultScene written to staged modules_game.json", CmdValue<std::string>())(
+                "development", "Development packaging mode")("verify-payloads", "Verify product payload decoding via Metadata handlers");
+
+            std::vector<const char *> argv;
+            argv.reserve(argList.size() + 1u);
+            argv.push_back(argList.empty() ? "AssetTool" : argList[0].c_str());
+            for (size_t i = 1; i < argList.size(); ++i) {
+                if (i == 1 && argList[i] == "pack") {
+                    continue;
+                }
+                argv.push_back(argList[i].c_str());
+            }
+
+            CmdParseResult result;
+            if (!options.Parse(static_cast<int32_t>(argv.size()), argv.data(), result)) {
+                parseError = result.GetError();
+                return;
+            }
+            CollectCsvOption(result, "world", packOptions.worlds);
+            CollectCsvOption(result, "extra-root", packOptions.extraRoots);
+
+            if (result.count("project") != 0u) {
+                projectPath            = result["project"].as<std::string>();
+                packOptions.projectDir = projectPath;
+            }
+            if (result.count("engine") != 0u) {
+                enginePath            = result["engine"].as<std::string>();
+                packOptions.engineDir = enginePath;
+            }
+            if (result.count("cooked") != 0u) {
+                packOptions.cookedDir = result["cooked"].as<std::string>();
+            }
+            if (result.count("shaders") != 0u) {
+                packOptions.shadersDir = result["shaders"].as<std::string>();
+            }
+            if (result.count("target") != 0u) {
+                packOptions.cookTarget = result["target"].as<std::string>();
+            } else if (result.count("platform") != 0u) {
+                packOptions.cookTarget = result["platform"].as<std::string>();
+            }
+            if (result.count("platform") != 0u) {
+                packOptions.platform = result["platform"].as<std::string>();
+            }
+            if (result.count("preset") != 0u) {
+                packOptions.presetName = result["preset"].as<std::string>();
+            }
+            if (result.count("out") != 0u) {
+                packOptions.outDir = result["out"].as<std::string>();
+            }
+            if (result.count("package-id") != 0u) {
+                packOptions.packageId = result["package-id"].as<std::string>();
+            }
+            if (result.count("asset-packaging") != 0u) {
+                packOptions.assetPackaging = result["asset-packaging"].as<std::string>();
+            }
+            if (result.count("shader-packaging") != 0u) {
+                packOptions.shaderCachePackaging = result["shader-packaging"].as<std::string>();
+            }
+            if (result.count("default-scene") != 0u) {
+                packOptions.defaultScene = result["default-scene"].as<std::string>();
+            }
+            packOptions.development    = result.count("development") != 0u;
+            packOptions.verifyPayloads = result.count("verify-payloads") != 0u;
+            if (result.count("volume-bytes") != 0u) {
+                const std::string raw = result["volume-bytes"].as<std::string>();
+                uint64_t          val = 0;
+                const auto [ptr, ec]  = std::from_chars(raw.data(), raw.data() + raw.size(), val, 10);
+                if (ec == std::errc{} && ptr == raw.data() + raw.size()) {
+                    packOptions.volumeLimitBytes = val;
+                    packOptions.hasVolumeLimit   = true;
+                } else {
+                    parseError = "invalid --volume-bytes value: " + raw;
+                }
+            }
+        }
+
+        void ParseAuditArgs(const std::vector<std::string> &argList)
+        {
+            CmdOptions options("AssetTool audit", "SkyEngine packaged bundle auditor");
+            options.add_options()("package", "Packaged directory for audit", CmdValue<std::string>())(
+                "verify-payloads", "Verify product payload decoding via Metadata handlers")(
+                "shipping", "Enforce strict shipping hygiene during audit")(
+                "require-shaders", "Require products/shaders/distribution.json during audit")(
+                "allow-no-shaders", "Allow shipping audit without products/shaders/distribution.json");
+
+            std::vector<const char *> argv;
+            argv.reserve(argList.size() + 1u);
+            argv.push_back(argList.empty() ? "AssetTool" : argList[0].c_str());
+            for (size_t i = 1; i < argList.size(); ++i) {
+                if (i == 1 && argList[i] == "audit") {
+                    continue;
+                }
+                argv.push_back(argList[i].c_str());
+            }
+
+            CmdParseResult result;
+            if (!options.Parse(static_cast<int32_t>(argv.size()), argv.data(), result)) {
+                parseError = result.GetError();
+                return;
+            }
+            if (result.count("package") != 0u) {
+                auditPackageOptions.packageDir = result["package"].as<std::string>();
+            }
+            auditPackageOptions.verifyPayloads = result.count("verify-payloads") != 0u;
+            auditPackageOptions.shipping       = result.count("shipping") != 0u;
+            auditPackageOptions.requireShaders = result.count("require-shaders") != 0u;
+            auditPackageOptions.allowNoShaders = result.count("allow-no-shaders") != 0u;
+            if (auditPackageOptions.requireShaders && auditPackageOptions.allowNoShaders) {
+                parseError = "--require-shaders and --allow-no-shaders are mutually exclusive";
+            }
+        }
+
+        HostRunMode              hostMode = HostRunMode::COOK;
         std::string              projectPath;
         std::string              enginePath;
         std::string              ddcDir;
@@ -481,23 +575,14 @@ namespace {
         std::string              cookConfigError;
         std::string              parseError;
         std::vector<std::string> cookIds;
-        std::string              emitShaderUsagePath;
-        std::string              exportScenePath;
-        std::string              exportFormat;
-        std::string              exportOutput;
+        std::vector<std::string> unmatchedArgs;
         std::string              statisticsOutput;
         std::string              sourcePrefix;
-        ShaderUsageEmitOptions   shaderUsageOptions;
         PackageCommandOptions    packOptions;
         PackageAuditOptions      auditPackageOptions;
-        bool                     packMode                      = false;
-        bool                     auditPackageMode              = false;
-        bool                     cookAll                       = false;
-        bool                     forceRecook                   = false;
-        bool                     exportFlatten                 = false;
-        bool                     exportNoMeshes                = false;
-        bool                     exportNoMaterials             = false;
-        bool                     exportIncludeCustomComponents = false;
+        bool                     cookAll        = false;
+        bool                     forceRecook    = false;
+        bool                     workspaceReady = false;
     };
 
     int RunBatchCook(const AssetToolApplication &app, bool isSubset, std::string *outResolvedTarget = nullptr)
@@ -518,7 +603,7 @@ namespace {
             bool              hasProj   = false;
             bool              hasPreset = false;
             std::string       presetErr;
-            if (!asset_tool::LoadProjectAndPreset(app.ProjectPath(), app.PresetName(), proj, hasProj, preset, hasPreset, presetErr)) {
+            if (!LoadProjectAndPreset(app.ProjectPath(), app.PresetName(), proj, hasProj, preset, hasPreset, presetErr)) {
                 LOG_E(TAG, "cook aborted: %s", presetErr.c_str());
                 return 1;
             }
@@ -672,41 +757,18 @@ namespace {
         return failedCount == 0 && !report.hasCycle && report.errors.empty() ? 0 : 1;
     }
 
-    int RunSceneExport(const AssetToolApplication &app)
+    std::vector<std::shared_ptr<IAssetToolCommand>> MatchRegisteredCommands(const std::vector<std::string> &args)
     {
-        const std::string format   = app.ExportFormat().empty() ? std::string("usd") : app.ExportFormat();
-        const auto        exporter = scene::SceneInterchangeRegistry::Get()->FindExporter(format);
-        if (!exporter) {
-            LOG_E(TAG, "export-scene: no scene exporter registered for format '%s' (ensure its export module is enabled)", format.c_str());
-            return 1;
+        std::vector<std::shared_ptr<IAssetToolCommand>> matched;
+        std::unordered_set<std::string>                 seenNames;
+        auto                                           *registry = AssetToolCommandRegistry::Get();
+        for (const auto &tok : args) {
+            const auto cmd = registry->FindByTrigger(TriggerTokenOf(tok));
+            if (cmd && seenNames.emplace(cmd->Name()).second) {
+                matched.push_back(cmd);
+            }
         }
-        if (app.ExportOutput().empty()) {
-            LOG_E(TAG, "export-scene requires --output <path>");
-            return 1;
-        }
-        std::unique_ptr<scene::SceneStage> stage;
-        if (const auto status = scene::SceneStage::Open(app.ExportScenePath(), stage); !status) {
-            LOG_E(TAG, "export-scene: failed to open '%s': %s", app.ExportScenePath().c_str(), status.message.c_str());
-            return 1;
-        }
-        scene::SceneExportOptions options;
-        options.outputPath             = app.ExportOutput();
-        options.mode                   = app.ExportFlatten() ? scene::SceneExportMode::FLATTENED : scene::SceneExportMode::LAYERED;
-        options.exportMeshes           = app.ExportMeshes();
-        options.exportMaterials        = app.ExportMaterials();
-        options.exportCustomComponents = app.ExportCustomComponents();
-        options.projectDirectory       = app.ProjectPath();
-
-        const auto result = exporter->ExportStage(*stage, options);
-        for (const auto &warn : result.warnings) {
-            LOG_W(TAG, "export-scene warning: %s", warn.c_str());
-        }
-        if (!result.ok) {
-            LOG_E(TAG, "export-scene failed: %s", result.error.c_str());
-            return 1;
-        }
-        LOG_I(TAG, "export-scene: exported %zu file(s) to '%s'", result.writtenFiles.size(), options.outputPath.c_str());
-        return 0;
+        return matched;
     }
 
 } // namespace
@@ -769,6 +831,39 @@ int main(int argc, char **argv)
         return asset_tool::RunProjectQueryCommand(qOpts);
     }
 
+    if (argc >= 2 && std::string_view(argv[1]) == "stage-shaders") {
+        CmdOptions stageCmd("AssetTool stage-shaders", "Stage project shader sources and shader-sources.json");
+        stageCmd.add_options()("e,engine", "Engine Directory", CmdValue<std::string>())(
+            "p,project", "Project Directory or .skyproj", CmdValue<std::string>())(
+            "d,destination", "Destination shader directory", CmdValue<std::string>())(
+            "modules-manifest", "Override active modules_game.json manifest", CmdValue<std::string>());
+        std::vector<const char *> stageArgv;
+        stageArgv.reserve(static_cast<size_t>(argc));
+        stageArgv.push_back(argv[0]);
+        for (int i = 2; i < argc; ++i) {
+            stageArgv.push_back(argv[i]);
+        }
+        CmdParseResult parsed;
+        if (!stageCmd.Parse(static_cast<int32_t>(stageArgv.size()), stageArgv.data(), parsed)) {
+            std::fprintf(stderr, "AssetTool stage-shaders: %s\n", parsed.GetError().c_str());
+            return 1;
+        }
+        asset_tool::StageShadersOptions sOpts;
+        if (parsed.count("engine") != 0u) {
+            sOpts.engineDir = parsed["engine"].as<std::string>();
+        }
+        if (parsed.count("project") != 0u) {
+            sOpts.projectDir = parsed["project"].as<std::string>();
+        }
+        if (parsed.count("destination") != 0u) {
+            sOpts.destination = parsed["destination"].as<std::string>();
+        }
+        if (parsed.count("modules-manifest") != 0u) {
+            sOpts.modulesManifestOverride = parsed["modules-manifest"].as<std::string>();
+        }
+        return asset_tool::RunStageShadersCommand(sOpts);
+    }
+
     Logger::SetOutputStream(stderr);
     if (argc >= 2 && (std::string_view(argv[1]) == "--publish-source-group" || std::string_view(argv[1]) == "--recover-source-group")) {
         if (argc != 3) {
@@ -785,17 +880,36 @@ int main(int argc, char **argv)
         return result ? 0 : 1;
     }
 
-    Platform *platform = Platform::Get();
-    if (!platform->Init({})) {
+    if (argc < 2) {
+        PrintUsage(stderr);
         return 1;
     }
 
-    AssetToolApplication app;
-    if (!app.Init(argc, argv)) {
+    const bool isPackMode  = std::string_view(argv[1]) == "pack";
+    bool       isAuditMode = std::string_view(argv[1]) == "audit";
+    bool       isCookMode  = false;
+    bool       hasPkgFlag  = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view tok = TriggerTokenOf(argv[i]);
+        if (tok == "--cook-all" || tok == "--cook-ids") {
+            isCookMode = true;
+        } else if (tok == "--package") {
+            hasPkgFlag = true;
+        }
+    }
+    if (!isPackMode && !isCookMode && hasPkgFlag) {
+        isAuditMode = true;
+    }
+
+    if (!Platform::Get()->Init({})) {
         return 1;
     }
 
-    if (app.AuditPackageRequested()) {
+    if (isAuditMode) {
+        AssetToolApplication app(HostRunMode::AUDIT);
+        if (!app.Init(argc, argv)) {
+            return 1;
+        }
         const auto status = RunPackageAudit(app.AuditPackageOptions());
         if (!status) {
             LOG_E(TAG, "audit failed: %s", status.message.c_str());
@@ -803,7 +917,11 @@ int main(int argc, char **argv)
         return status ? 0 : 1;
     }
 
-    if (app.PackRequested()) {
+    if (isPackMode) {
+        AssetToolApplication app(HostRunMode::PACK);
+        if (!app.Init(argc, argv)) {
+            return 1;
+        }
         const auto status = RunPackageCommand(app.PackOptions());
         if (!status) {
             LOG_E(TAG, "pack failed: %s", status.message.c_str());
@@ -811,56 +929,144 @@ int main(int argc, char **argv)
         return status ? 0 : 1;
     }
 
-    if (!app.EmitShaderUsagePath().empty() && !app.CookAllRequested() && app.CookIds().empty()) {
-        const auto status = EmitShaderUsage(app.ShaderUsageOptions());
-        if (!status) {
-            LOG_E(TAG, "emit-shader-usage failed: %s", status.message.c_str());
-        }
-        return status ? 0 : 1;
-    }
-
-    const bool hasMode = app.CookAllRequested() || !app.CookIds().empty() || !app.ExportScenePath().empty();
-    if (!hasMode) {
-        PrintUsage(stderr);
-        return 1;
-    }
-
-    if (const auto error = AssetDataBase::Get()->RebuildCacheFromScan(); !error.Complete()) {
-        if (!error.errors.empty())
-            LOG_E(TAG, "asset scan failed at '%s': %s", error.errors.front().path.GetStr().c_str(), error.errors.front().code.message().c_str());
-        else
-            LOG_E(TAG, "asset scan skipped %zu blocked directories; resolve pending publication before cook", error.blockedDirs.size());
-        return 1;
-    }
-
-    if (!app.ExportScenePath().empty()) {
-        return RunSceneExport(app);
-    }
-
-    int         cookExit = 0;
-    std::string resolvedCookTarget;
-    if (app.CookAllRequested()) {
-        cookExit = RunBatchCook(app, false, &resolvedCookTarget);
-    } else if (!app.CookIds().empty()) {
-        cookExit = RunBatchCook(app, true, &resolvedCookTarget);
-    } else {
-        PrintUsage(stderr);
-        return 1;
-    }
-    if (cookExit != 0) {
-        return cookExit;
-    }
-    if (!app.EmitShaderUsagePath().empty()) {
-        ShaderUsageEmitOptions emitOpts = app.ShaderUsageOptions();
-        const std::string      effectiveTarget = !resolvedCookTarget.empty() ? resolvedCookTarget : app.CookTargetName();
-        if (emitOpts.cookedDir.empty() && !app.ProjectPath().empty() && !effectiveTarget.empty()) {
-            emitOpts.cookedDir = std::filesystem::path(app.ProjectPath()) / "Intermediate" / "cooked" / effectiveTarget;
-        }
-        const auto status = EmitShaderUsage(emitOpts);
-        if (!status) {
-            LOG_E(TAG, "emit-shader-usage failed: %s", status.message.c_str());
+    if (isCookMode) {
+        AssetToolApplication app(HostRunMode::COOK);
+        if (!app.Init(argc, argv)) {
             return 1;
         }
+
+        std::shared_ptr<IAssetToolCommand> chainedCmd;
+        if (!app.UnmatchedArgs().empty()) {
+            const auto matched = MatchRegisteredCommands(app.UnmatchedArgs());
+            if (matched.empty()) {
+                LOG_E(TAG, "cook: unrecognized option(s): %s", app.UnmatchedArgs().front().c_str());
+                return 1;
+            }
+            if (matched.size() > 1u) {
+                LOG_E(TAG, "cook: multiple chained extension commands cannot be combined");
+                return 1;
+            }
+            chainedCmd = matched.front();
+            if (!chainedCmd->SupportsPostCookChaining()) {
+                LOG_E(TAG, "cook: command '%s' does not support post-cook chaining", std::string(chainedCmd->Name()).c_str());
+                return 1;
+            }
+        }
+
+        if (const auto error = AssetDataBase::Get()->RebuildCacheFromScan(); !error.Complete()) {
+            if (!error.errors.empty())
+                LOG_E(TAG, "asset scan failed at '%s': %s", error.errors.front().path.GetStr().c_str(), error.errors.front().code.message().c_str());
+            else
+                LOG_E(TAG, "asset scan skipped %zu blocked directories; resolve pending publication before cook", error.blockedDirs.size());
+            return 1;
+        }
+
+        std::string resolvedCookTarget;
+        const int   cookExit = RunBatchCook(app, !app.CookAllRequested(), &resolvedCookTarget);
+        if (cookExit != 0) {
+            return cookExit;
+        }
+
+        if (chainedCmd) {
+            AssetToolCommandContext ctx;
+            ctx.args               = app.UnmatchedArgs();
+            ctx.engineDir          = app.EnginePath();
+            ctx.projectDir         = app.ProjectPath();
+            ctx.resolvedCookTarget = !resolvedCookTarget.empty() ? resolvedCookTarget : app.CookTargetName();
+            ctx.presetName         = app.PresetName();
+            if (!app.PlatformName().empty()) {
+                ctx.args.emplace_back("--platform");
+                ctx.args.push_back(app.PlatformName());
+            }
+            const auto status = chainedCmd->Execute(ctx);
+            if (!status) {
+                LOG_E(TAG, "%s failed: %s", std::string(chainedCmd->Name()).c_str(), status.message.c_str());
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    // Standalone extension command dispatch: Phase 1 (METADATA_ONLY) -> optional Phase 2 (FULL_DEVELOP).
+    std::vector<std::string> rawArgs;
+    rawArgs.reserve(static_cast<size_t>(argc - 1));
+    for (int i = 1; i < argc; ++i) {
+        rawArgs.emplace_back(argv[i]);
+    }
+    std::string preProject;
+    std::string preEngine;
+    std::string prePreset;
+    ExtractSharedContextArgs(rawArgs, preProject, preEngine, prePreset);
+
+    std::string developCommandName;
+    {
+        AssetToolApplication auditApp(HostRunMode::EXTENSION_METADATA, preProject, preEngine);
+        if (!auditApp.Init(argc, argv)) {
+            return 1;
+        }
+        const auto matched = MatchRegisteredCommands(rawArgs);
+        if (matched.empty()) {
+            LOG_E(TAG, "unrecognized command or option: %s", rawArgs.front().c_str());
+            return 1;
+        }
+        if (matched.size() > 1u) {
+            LOG_E(TAG, "ambiguous invocation: multiple extension commands matched");
+            return 1;
+        }
+        const auto &cmd = matched.front();
+        if (cmd->Mode() == AssetToolCommandMode::METADATA_ONLY) {
+            AssetToolCommandContext ctx;
+            ctx.args       = rawArgs;
+            ctx.engineDir  = preEngine;
+            ctx.projectDir = preProject;
+            ctx.presetName = prePreset;
+            const auto st  = cmd->Execute(ctx);
+            if (!st) {
+                LOG_E(TAG, "%s failed: %s", std::string(cmd->Name()).c_str(), st.message.c_str());
+            }
+            return st ? 0 : 1;
+        }
+#if !SKY_DEVELOP
+        LOG_E(TAG, "This AssetTool build supports audit/pack/metadata operations only; '%s' requires SKY_DEVELOP",
+              std::string(cmd->Name()).c_str());
+        return 1;
+#else
+        developCommandName.assign(cmd->Name());
+#endif
+    }
+
+    // Re-initialize Platform after Phase 1 Application::~Application() released it.
+    if (!Platform::Get()->Init({})) {
+        return 1;
+    }
+
+    AssetToolApplication devApp(HostRunMode::EXTENSION_DEVELOP, preProject, preEngine);
+    if (!devApp.Init(argc, argv)) {
+        return 1;
+    }
+    if (!preProject.empty() && !preEngine.empty()) {
+        if (const auto error = AssetDataBase::Get()->RebuildCacheFromScan(); !error.Complete()) {
+            if (!error.errors.empty())
+                LOG_E(TAG, "asset scan failed at '%s': %s", error.errors.front().path.GetStr().c_str(), error.errors.front().code.message().c_str());
+            else
+                LOG_E(TAG, "asset scan skipped %zu blocked directories; resolve pending publication before command", error.blockedDirs.size());
+            return 1;
+        }
+    }
+    const auto devCmd = AssetToolCommandRegistry::Get()->FindCommand(developCommandName);
+    if (!devCmd) {
+        LOG_E(TAG, "command '%s' is unavailable in develop mode", developCommandName.c_str());
+        return 1;
+    }
+    AssetToolCommandContext ctx;
+    ctx.args       = rawArgs;
+    ctx.engineDir  = preEngine;
+    ctx.projectDir = preProject;
+    ctx.presetName = prePreset;
+    const auto st  = devCmd->Execute(ctx);
+    if (!st) {
+        LOG_E(TAG, "%s failed: %s", developCommandName.c_str(), st.message.c_str());
+        return 1;
     }
     return 0;
 }

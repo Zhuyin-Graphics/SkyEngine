@@ -1,0 +1,55 @@
+## Context
+
+In SkyEngine's asset pipeline architecture (Stage B of the 4-stage refactoring roadmap):
+- `AssetTool` is meant to be a thin, stateless manifest-driven host whose domain behaviors come from loaded `*.Metadata`, `*.Builder`, and optional `*.Exporter` modules. Today it statically links `Aurora.Pipeline.Static`, `Aurora.Core.Static`, `Aurora.Assets.Static`, and `Content.Assets.Static` (duplicating code already linked into dynamically/statically loaded `Aurora.Metadata` and `Content.Metadata`) and hardcodes `plugins/jolt/LICENSE.txt`.
+- Shipping hygiene rules (forbidden modules, binary stems, tool binaries, dev-only configs, intermediate manifests, and HarmonyOS lib excludes) are manually copied across 4 files in 3 languages (C++, Python, CMake), causing drift whenever new builder/editor/exporter modules (such as `TexComp.BC` / `TexComp.ASTC`) are added to `configs/modules.json`.
+- `SandboxModule` opens projects containing `resourceModules` by spawning Python (`package_project.py stage-shaders`), which spawns `AssetTool query`, which hands config paths back to Python (`module_resources.py`) to copy `.slang` files and write `shader-sources.json`.
+
+All changes must preserve `AGENTS.md` invariants: no exceptions (`throw`/`try/catch`), no `dynamic_cast`, cross-DLL singletons via `sky::Singleton<T>`, ASCII-only C++ sources/headers, single compilation owner per source file, and full compatibility with both `SKY_MODULE_PACKAGING=dynamic` and `static` and both `SKY_DEVELOP=ON` and `OFF`.
+
+## Goals / Non-Goals
+
+**Goals:**
+- Reduce `tools/asset_tool/CMakeLists.txt` link dependencies strictly to `Framework` with zero `<aurora/...>` or `<content/...>` includes anywhere under `tools/asset_tool/`.
+- Keep `Aurora.Metadata` and `Content.Metadata` free of runtime RHI, `Aurora.FrameBackend.Static`, `Aurora.Core.Static`, and `Aurora.Pipeline.Static` dependencies by extracting pure CPU shader schema/codec/distribution/usage sources into `Aurora.ShaderSchema.Static`.
+- Eliminate hardcoded `plugins/jolt/LICENSE.txt` from `AssetTool` in favor of fail-closed `plugin.json` `"licenses"` metadata discovery.
+- Make `configs/modules.json` the single authoritative source of truth for Shipping hygiene policies across C++ (`ShippingHygieneGenerated.h`), CMake (`cmake/shipping_hygiene_generated.cmake`), and Python (`package_gates.py`), parity-enforced by `python/module_manifests.py --check`.
+- Move project resource discovery and shader source staging into shared `Framework` C++ utilities (`ProjectResourceDiscovery`, `ShaderSourceStager`) consumed directly by both `SandboxModule` (zero Python subprocesses) and `AssetTool`.
+
+**Non-Goals:**
+- Splitting `Framework` into Runtime vs `Framework.AssetCook` (deferred to Stage C).
+- Splitting `AuroraCook.Static` into per-domain libraries or consolidating VFS `FileTransaction` primitives (deferred to Stage D).
+- Replacing `python/package_project.py create` template scaffolding or CMake's build-time `ShaderHeaders.Check` C++ macro generator (`python/shader_headers.py`).
+
+## Decisions
+
+### Decision 1: Pure CPU `Aurora.ShaderSchema.Static` target inside `engine/aurora/core`
+- **Choice**: Extract 10 pure CPU shader metadata/schema/distribution/usage/source-bundle translation units (`ShaderRef.cpp`, `ShaderVariant.cpp`, `ShaderSourceBundle.cpp`, `ShaderCompanion.cpp`, `ShaderDistribution.cpp`, `ShaderCacheCodec.cpp`, `ShaderCacheStore.cpp`, `ShaderFileSystem.cpp`, `ShaderUsage.cpp`, `GlobalVariantLayout.cpp`) into `Aurora.ShaderSchema.Static` linking only `Core`, `Aurora.ResourceData.Static`, `Aurora.RHI.Data.Static`, and `3rdParty::rapidjson`. Move the two runtime-coupled free functions (`LoadShaderResources` -> `ShaderCacheService.cpp`; `BuildUsageCache` -> `ShaderResolver.cpp`) to their true runtime owners.
+- **Rationale**: `Aurora.Metadata` runs inside `Launcher`, `SandboxEditor`, and `AssetTool` (`modules_asset_audit.json`, even when `SKY_DEVELOP=OFF`). Linking `Aurora.Core.Static` into `Aurora.Metadata` would violate the metadata role contract by pulling RHI/FrameBackend into a metadata module. `Aurora.ShaderSchema.Static` carries zero GPU/RHI/FrameBackend code, avoids duplicate source compilation (linked by both `Aurora.Core.Static` and `Aurora.Assets.Static`), and preserves exact header paths.
+- **Alternative considered**: Moving shader usage emission into `Aurora.Cook` only. Rejected because `AssetTool --emit-shader-usage`, `pack`, and `audit` all operate in metadata-only mode (`modules_asset_audit.json`, supported even when `SKY_DEVELOP=OFF` and `Aurora.Cook` is absent).
+
+### Decision 2: Two pure domain-agnostic cross-DLL `Singleton` extension registries in `Framework`
+- **Choice**: Define `IAssetToolCommand` / `AssetToolCommandRegistry` and `IPackageContributor` / `PackageContributorRegistry` in `engine/framework/include/framework/asset/AssetToolExtensions.h` with ZERO shader or scene types in `Framework`. Own all shader usage emission (`--emit-shader-usage`) and `products/shaders` distribution validation inside `engine/aurora` (`AuroraAssetToolExtensions.{h,cpp}`, registered by `AuroraMetadataModule::Init()`/`Shutdown()`), and own all scene export (`--export-scene`) and `.world` auxiliary layer filtering inside `engine/content` (`ContentAssetToolExtensions.{h,cpp}`, registered by `ContentMetadata::Init()`/`Shutdown()`). Share `ResolveEffectiveTargetAndShaders` and `CollectProjectResourceConfigs` in `Framework`'s `ProjectResourceDiscovery.h` so `AssetTool`, `Aurora`, and `SandboxModule` share one target/resource resolution path.
+- **Rationale**: Keeps `Framework` strictly domain-agnostic (open for future Audio, Localization, or Physics CLI commands and packaging contributors without modifying `Framework` or `AssetTool`), eliminates `tools/asset_tool/ShaderUsageEmitter.{h,cpp}` and hardcoded scene export logic from `AssetTool`, and keeps both dynamic and static module packaging working cleanly across `ModuleManager` restarts.
+
+### Decision 3: Declarative `"licenses"` array in `plugin.json`
+- **Choice**: Extend `plugin.json` with an optional `"licenses": [{ "source": "<rel>", "target": "<rel>" }]` array. `PackageCommand.cpp` scans `<engine>/plugins/**/plugin.json` and `<project>/plugins/**/plugin.json` (depth <= 2, sorted canonically), skips plugins disabled in `ProjectDescriptor::DisabledPlugins()`, validates that `source` is a canonical non-symlink regular file inside the plugin root and `target` is a canonical relative path under `configs/licenses/`, rejects conflicting duplicate targets fail-closed, and stages them into `configs/licenses/<target>`.
+- **Rationale**: Allows any third-party plugin (starting with `plugins/jolt/plugin.json`) to declare required attribution notices without touching generic packager C++ code.
+
+### Decision 4: `configs/modules.json` `"shippingPolicy"` + generated C++/CMake artifacts + dynamic Python derivation
+- **Choice**: Store non-role Shipping hygiene metadata in a `"shippingPolicy"` section of `configs/modules.json`, and let `python/module_manifests.py` compute the unified forbidden module set (`roles` intersecting `shippingPolicy.forbiddenRoles` union `forbiddenExtraModules`), binary stem rules, dev-only configs, scoped manifests, and HarmonyOS lib excludes.
+  - `--generate` writes `engine/framework/include/framework/application/ShippingHygieneGenerated.h` and `cmake/shipping_hygiene_generated.cmake` alongside the 5 module manifests; `--check` verifies byte-for-byte parity in CI.
+  - `cmake/functions.cmake` includes `${CMAKE_CURRENT_LIST_DIR}/shipping_hygiene_generated.cmake` so both full `engine/templates/game/native/CMakeLists.txt` and isolated CMake contract tests automatically receive `SKY_SHIPPING_FORBIDDEN_MODULE_REGEX` and `SKY_SHIPPING_FORBIDDEN_3RD_TARGETS`.
+  - `python/package_gates.py` imports `compute_shipping_hygiene()` directly from `python/module_manifests.py` so Python gates can never drift from `configs/modules.json`.
+- **Rationale**: Zero runtime JSON parsing overhead in CMake or C++ `AssetTool`, zero drift across all 4 consumers, and automatic coverage of newly added builder/editor/exporter modules like `TexComp.BC` and `TexComp.ASTC`.
+
+### Decision 5: Shared `ProjectResourceDiscovery` and `ShaderSourceStager` in `Framework`
+- **Choice**: Move `CollectProjectResourceConfigs` from `tools/asset_tool/ProjectQuery.cpp` to `engine/framework/include/framework/project/ProjectResourceDiscovery.h`, and implement `ShaderSourceStager` (`CollectShaderSourceInventory`, `StageShaderSourceInventory`, `StageProjectShaderSources`) in `engine/framework/include/framework/project/ShaderSourceStager.h`. Both `AssetTool` and `SandboxModule` call these APIs directly in C++.
+- **Rationale**: Eliminates the 4-hop `SandboxModule -> Python -> AssetTool -> Python` chain, removes `SKY_PYTHON` as a runtime prerequisite for opening shader-bearing projects in the Editor, and guarantees identical discovery/staging semantics between CLI and Editor. `ShaderSourceStager` enforces the same invariants as `python/module_resources.py` (unique owners, single shader root, safe logical paths, allowed extensions `.slang`/`.slangh`/`.json`, CRLF->LF normalization, export marker & orphan detection, dependency acyclicity, dependency-scoped include alias uniqueness, atomic changed-only writes, and manifest-scoped stale-file retirement without touching unrelated destination files).
+
+## Risks / Trade-offs
+
+- **[Risk] Existing Python test `test_platform_package_configs.py::test_jolt_notice_is_staged_with_runtime_configs` creates a synthetic `engine/plugins/jolt/LICENSE.txt` without `plugin.json`** -> **Mitigation**: Update that test in the same Stage B change to declare `plugins/jolt/plugin.json` with `"licenses": [{"source": "LICENSE.txt", "target": "Jolt.txt"}]` so no hardcoded Jolt fallback remains in `AssetTool`.
+- **[Risk] `JoltBuilderConfigurationTest` in `test_develop_configuration.py` slices the static registration block out of `engine/templates/game/native/CMakeLists.txt` and only includes `options.cmake` and `functions.cmake`** -> **Mitigation**: Include `${CMAKE_CURRENT_LIST_DIR}/shipping_hygiene_generated.cmake` inside `cmake/functions.cmake` so sliced template tests inherit the generated variables cleanly.
+- **[Risk] `Aurora.Metadata` or `Content.Metadata` loaded without `Init()` in isolated unit tests that call `RegisterMeta()` only** -> **Mitigation**: Expose public factory functions (`CreateAuroraShaderPackagingHook`, `CreateContentScenePackagingHook`) for isolated unit tests, while production `ModuleManager` sessions always invoke `Init()`/`Shutdown()`.
+- **[Risk] `ShaderFileSystem.cpp` / `ShaderUsage.cpp` function moves could break single-compilation-owner checks or static-init assumptions** -> **Mitigation**: Move function definitions cleanly (no duplicated sources), keep public headers unchanged, and verify with `python/tests/test_cmake_source_ownership.py` and full Debug C++ test suites (`Aurora.CoreTest`, `Aurora.AdaptorTest`, `Aurora.Renderer.ModuleCpuTest`, `FrameworkTest`, `Content.AssetsTest`, `EditorRenderTest`).

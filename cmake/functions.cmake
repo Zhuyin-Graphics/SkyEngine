@@ -1,4 +1,5 @@
 include(${CMAKE_CURRENT_LIST_DIR}/source_ownership.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/shipping_hygiene_generated.cmake)
 
 # Generates a target-unique operator new/delete stub bound to SkyMemory with module attribution.
 function(sky_attach_memory_stub)

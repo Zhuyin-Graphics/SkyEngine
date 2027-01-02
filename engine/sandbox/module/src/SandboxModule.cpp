@@ -38,6 +38,7 @@
 #include <framework/interface/ISystem.h>
 #include <framework/interface/Interface.h>
 #include <framework/platform/PlatformBase.h>
+#include <framework/project/ShaderSourceStager.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/window/NativeWindowManager.h>
 #include <framework/world/WorldStreaming.h>
@@ -345,8 +346,6 @@ namespace sky::editor {
             }
             return (std::filesystem::path(project.AssetsDir()) / worldPath).string();
         }
-
-        bool StageProjectShaderBundle(const ProjectDescriptor &project, FileSystemPtr &bundle, std::string &error);
 
         class HubTarget : public IUiTarget {
         public:
@@ -1056,6 +1055,35 @@ namespace sky::editor {
     }
 
     namespace {
+        std::filesystem::path FindEngineRootForShaders()
+        {
+            std::error_code ec;
+            const char     *envRoot = std::getenv("SKY_ENGINE_ROOT");
+            if (envRoot != nullptr && envRoot[0] != '\0') {
+                const std::filesystem::path candidate(envRoot);
+                if (std::filesystem::is_regular_file(ToNativeFsPath(candidate / "engine" / "aurora" / "resources.json"), ec) ||
+                    std::filesystem::is_directory(ToNativeFsPath(candidate / "engine"), ec)) {
+                    return candidate;
+                }
+            }
+            std::filesystem::path dir;
+            if (Platform::Get() != nullptr) {
+                dir = std::filesystem::path(Platform::Get()->GetBundlePath());
+            }
+            for (int i = 0; i < 6 && !dir.empty(); ++i) {
+                ec.clear();
+                if (std::filesystem::is_regular_file(ToNativeFsPath(dir / "engine" / "aurora" / "resources.json"), ec)) {
+                    return dir;
+                }
+                const auto parent = dir.parent_path();
+                if (parent == dir) {
+                    break;
+                }
+                dir = parent;
+            }
+            return {};
+        }
+
         std::string FindPackagingScript()
         {
             std::error_code error;
@@ -1097,60 +1125,30 @@ namespace sky::editor {
             const auto utf8 = path.u8string();
             return {utf8.begin(), utf8.end()};
         }
-
-        bool StageProjectShaderBundle(const ProjectDescriptor &project, FileSystemPtr &bundle, std::string &error)
-        {
-            const auto script = FindPackagingScript();
-            if (script.empty()) {
-                error = "Cannot locate python/package_project.py (set SKY_ENGINE_ROOT)";
-                return false;
-            }
-            // The per-project staging root is protected by the editor's project lock.
-            const auto  root = std::filesystem::path(project.Dir()) / "Intermediate" / "editor-shaders";
-            ProcessDesc desc;
-            desc.args    = {Utf8Argument(FindPythonCommand()),
-                            "-X",
-                            "utf8",
-                            Utf8Argument(script),
-                            "stage-shaders",
-                            "--project",
-                            Utf8Argument(project.filePath),
-                            "--destination",
-                            Utf8Argument(root / "assets" / "shaders")};
-            auto process = CreateProcess();
-            if (!process || !process->Start(desc)) {
-                error = "Cannot start the shader staging tool (check SKY_PYTHON and PATH)";
-                return false;
-            }
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-            bool       outEof = false, errEof = false;
-            int        exitCode = 0;
-            while (!outEof || !errEof || !process->WaitFor(10, exitCode)) {
-                if (std::chrono::steady_clock::now() >= deadline) {
-                    process->Kill();
-                    process->WaitFor(1000, exitCode);
-                    error = "Shader source staging timed out";
-                    return false;
-                }
-                uint8_t bytes[4096];
-                if (!outEof)
-                    process->ReadStdout(bytes, sizeof(bytes), outEof);
-                if (!errEof) {
-                    const size_t count = process->ReadStderr(bytes, sizeof(bytes), errEof);
-                    error.append(reinterpret_cast<const char *>(bytes), count);
-                    if (error.size() > 8192)
-                        error.erase(0, error.size() - 8192);
-                }
-            }
-            if (exitCode != 0) {
-                if (error.empty())
-                    error = "Shader source staging exited with code " + std::to_string(exitCode);
-                return false;
-            }
-            bundle = new NativeFileSystem(root);
-            return true;
-        }
     } // namespace
+
+    bool SandboxModule::StageProjectShaderBundle(const ProjectDescriptor &project, FileSystemPtr &bundle, std::string &error)
+    {
+        bundle = nullptr;
+        error.clear();
+        const auto engineRoot = FindEngineRootForShaders();
+        if (engineRoot.empty()) {
+            error = "Cannot locate SkyEngine root containing engine/aurora/resources.json (set SKY_ENGINE_ROOT)";
+            return false;
+        }
+        const std::string projectDir = project.Dir();
+        if (projectDir.empty()) {
+            error = "Project descriptor has no resolved project directory";
+            return false;
+        }
+        // The per-project staging root is protected by the editor's project lock.
+        const auto root = std::filesystem::path(projectDir) / "Intermediate" / "editor-shaders";
+        if (!sky::StageProjectShaderSources(engineRoot, project, root / "assets" / "shaders", error)) {
+            return false;
+        }
+        bundle = new NativeFileSystem(root);
+        return true;
+    }
 
     void SandboxModule::CreateProjectFromResult(const FileBrowserResult &result)
     {
