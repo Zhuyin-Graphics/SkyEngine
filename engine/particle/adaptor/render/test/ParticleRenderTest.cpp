@@ -11,6 +11,7 @@
 #include <particle/ParticleSystemDesc.h>
 #include <particle/render/ParticleRenderFeature.h>
 #include <particle/render/ParticleRenderPayload.h>
+#include <particle/render/ParticleRenderSource.h>
 
 #include <array>
 #include <cstring>
@@ -231,9 +232,11 @@ TEST(ParticleRender, EncodesAndValidatesMixedCpuAndGpuPayloads)
     auto encoded = EncodeParticleRenderFrame(*frame, {0, 1}, textures);
     ASSERT_TRUE(std::holds_alternative<FrameExtensionPayload>(encoded));
     auto payload = std::get<FrameExtensionPayload>(encoded);
+    EXPECT_TRUE(payload.bytes.empty());
+    ASSERT_NE(payload.snapshot, nullptr);
     EXPECT_FALSE(feature.Validate(payload));
 
-    ParticleRenderPayloadReader reader(std::as_bytes(std::span{payload.bytes}));
+    ParticleRenderPayloadReader reader(payload);
     EXPECT_EQ(reader.CpuCount(), 1u);
     EXPECT_EQ(reader.GpuCount(), 1u);
     DecodedCpuEmitterRecord cpuOut;
@@ -252,9 +255,16 @@ TEST(ParticleRender, EncodesAndValidatesMixedCpuAndGpuPayloads)
     EXPECT_EQ(gpuOut.dynamicArenaBytes.size(), sizeof(Vector4));
     EXPECT_FALSE(reader.NextGpu(gpuOut));
 
-    // Truncated payload must be rejected.
-    payload.bytes.pop_back();
-    EXPECT_TRUE(feature.Validate(payload));
+    // Trailing wire bytes and missing/foreign snapshot must be rejected.
+    {
+        auto trailing = payload;
+        trailing.bytes.push_back(0u);
+        EXPECT_TRUE(feature.Validate(trailing));
+
+        auto missing = payload;
+        missing.snapshot.reset();
+        EXPECT_TRUE(feature.Validate(missing));
+    }
 
 #if defined(SKY_DEVELOP) && SKY_DEVELOP
     frame->cpuFrames[0].states[0].position.x = std::numeric_limits<float>::infinity();
@@ -580,9 +590,11 @@ TEST(ParticleRender, EncodesMeshRendererGpuSubEmittersAndSampledDepthCapability)
     const auto encoded = EncodeParticleRenderFrame(*frame, {0, 1}, textures, {}, meshes);
     ASSERT_TRUE(std::holds_alternative<FrameExtensionPayload>(encoded));
     const auto &payload = std::get<FrameExtensionPayload>(encoded);
+    EXPECT_TRUE(payload.bytes.empty());
+    ASSERT_NE(payload.snapshot, nullptr);
     EXPECT_FALSE(feature.Validate(payload));
 
-    ParticleRenderPayloadReader reader(std::as_bytes(std::span{payload.bytes}));
+    ParticleRenderPayloadReader reader(payload);
     EXPECT_EQ(reader.CpuCount(), 1u);
     EXPECT_EQ(reader.GpuCount(), 2u);
     DecodedCpuEmitterRecord cpuOut;
@@ -591,20 +603,18 @@ TEST(ParticleRender, EncodesMeshRendererGpuSubEmittersAndSampledDepthCapability)
     ASSERT_EQ(cpuOut.renderers.size(), 2u);
     EXPECT_EQ(cpuOut.renderers[1].type, ParticleRendererType::MESH);
     EXPECT_EQ(cpuOut.renderers[1].meshVertexBytes.size(), 6u * sizeof(Vector4));
+    EXPECT_EQ(cpuOut.renderers[1].meshVertexBytes.data(), reinterpret_cast<const std::byte *>(customMesh.vertices->data()));
     GpuMeshRenderParams decodedMesh{};
     ASSERT_TRUE(ReadGpuParamBlock(cpuOut.renderers[1].paramBlockBytes, 0u, decodedMesh));
     EXPECT_FLOAT_EQ(decodedMesh.flags.x, static_cast<float>(ParticleMeshPrimitive::ASSET));
+    EXPECT_FLOAT_EQ(decodedMesh.scaleEmissive.w, 2.5f);
 
-    // Verify decoding from an intentionally non-16B-aligned byte offset (+8B) never faults under SSE/SIMD optimization.
-    std::vector<std::byte> shifted(payload.bytes.size() + 8u);
-    std::memcpy(shifted.data() + 8u, payload.bytes.data(), payload.bytes.size());
-    ParticleRenderPayloadReader unalignedReader(std::span<const std::byte>{shifted.data() + 8u, payload.bytes.size()});
-    DecodedCpuEmitterRecord     unalignedCpu;
-    ASSERT_TRUE(unalignedReader.NextCpu(unalignedCpu));
-    ASSERT_EQ(unalignedCpu.renderers.size(), 2u);
-    GpuMeshRenderParams unalignedMesh{};
-    ASSERT_TRUE(ReadGpuParamBlock(unalignedCpu.renderers[1].paramBlockBytes, 0u, unalignedMesh));
-    EXPECT_FLOAT_EQ(unalignedMesh.scaleEmissive.w, 2.5f);
+    // Non-empty wire bytes attached alongside a typed snapshot must be rejected.
+    {
+        auto bad = payload;
+        bad.bytes.push_back(1u);
+        EXPECT_TRUE(feature.Validate(bad));
+    }
 
     DecodedGpuEmitterRecord gpuPOut, gpuCOut;
     ASSERT_TRUE(reader.NextGpu(gpuPOut));

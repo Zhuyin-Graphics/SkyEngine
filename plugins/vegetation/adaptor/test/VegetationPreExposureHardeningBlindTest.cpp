@@ -5,7 +5,6 @@
 
 #include "VegetationPass.h"
 
-#include <aurora/pipeline/SceneBlackboard.h>
 #include <aurora/renderer/IRenderFeature.h>
 #include <aurora/renderer/IRenderStageContributor.h>
 #include <aurora/renderer/SceneViewSettings.h>
@@ -103,22 +102,6 @@ namespace {
             {
                 owner.persistentBufs.erase(handle.index);
                 return aurora::FrameOperationComplete{};
-            }
-            aurora::FrameOperationResult WritePersistentBuffer(aurora::BufferHandle handle, uint64_t offset, std::span<const std::byte> data) override
-            {
-                const auto it = owner.persistentBufs.find(handle.index);
-                if (it == owner.persistentBufs.end() || offset + data.size() > it->second.second.size()) {
-                    return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, "Out of bounds persistent write"};
-                }
-                if (!data.empty()) {
-                    std::memcpy(it->second.second.data() + offset, data.data(), data.size());
-                }
-                return aurora::FrameOperationComplete{};
-            }
-            std::optional<aurora::BackendBufferDesc> GetBufferDesc(aurora::BufferHandle handle) const noexcept override
-            {
-                const auto it = owner.persistentBufs.find(handle.index);
-                return it == owner.persistentBufs.end() ? std::nullopt : std::optional{it->second.first};
             }
 
         private:
@@ -228,6 +211,18 @@ namespace {
         ImportBuffer(aurora::BufferHandle, aurora::CopyBufferState, aurora::CopyBufferState, bool) override
         {
             return aurora::GraphBufferHandle{graphId, nextHandle++};
+        }
+
+        std::variant<aurora::FrameError, aurora::FramePersistentBuffer>
+        CreatePersistentBuffer(const aurora::Buffer::Descriptor &desc) override
+        {
+            return MakePersistentBuffer(aurora::BufferHandle{nextBufId++, 1u}, desc);
+        }
+
+        std::variant<aurora::FrameError, aurora::FrameImportedBuffer>
+        ImportPersistentBuffer(const aurora::FramePersistentBuffer &, aurora::CopyBufferState) override
+        {
+            return aurora::FrameImportedBuffer{{graphId, nextHandle++}, false};
         }
 
         aurora::FrameOperationResult Copy(aurora::BufferCopyPass) override
@@ -421,21 +416,24 @@ TEST(VegetationPreExposureHardeningBlindTest, NormalizesPhotometricSunSuppresses
         view.lights         = {sun};
 
         aurora::SceneViewSettings vs{.hdr = 1u, .exposure = 15.f, .exposureMode = aurora::RenderExposureMode::EV100};
+        const auto                fe = aurora::ComputeSceneFrameExposure(vs, true);
         aurora::SceneHeightFog    fog{};
         fog.extinction = 0.02f;
 
-        aurora::SceneBlackboard bb{};
-        bb.hdr                    = true;
-        bb.extent                 = {64u, 64u};
-        bb.color                  = ctx.target.color;
-        bb.sceneDepth             = {1u, 2u};
-        bb.jitteredViewProjection = view.view.projection * view.view.view;
-        bb.stableViewProjection   = bb.jitteredViewProjection;
-        bb.frameExposure          = aurora::ComputeSceneFrameExposure(vs, true);
-        bb.medium                 = fog;
-        bb.sceneMediumPassActive  = true;
+        aurora::SceneStageSlotTable   slots;
+        aurora::SceneStageViewContext stageView{.view = view};
+        stageView.extent                 = {64u, 64u};
+        stageView.color                  = ctx.target.color;
+        stageView.depth                  = {1u, 2u};
+        stageView.jitteredViewProjection = view.view.projection * view.view.view;
+        stageView.stableViewProjection   = stageView.jitteredViewProjection;
+        stageView.preExposure            = fe.preExposure;
+        stageView.invPreExposure         = fe.invPreExposure;
+        stageView.medium.medium          = &fog;
+        stageView.sceneMediumPassActive  = true;
+        stageView.slots                  = &slots;
 
-        runOpaquePass(bb.MakeStageViewContext(view), 1u);
+        runOpaquePass(stageView, 1u);
         ASSERT_FALSE(ctx.rasterPasses.empty());
         ASSERT_FALSE(ctx.rasterPasses.back().draws.empty());
 
@@ -447,8 +445,8 @@ TEST(VegetationPreExposureHardeningBlindTest, NormalizesPhotometricSunSuppresses
 
         EXPECT_NEAR(sunDir->w, 120000.f / aurora::PHYSICAL_LUMINANCE_SCALE, 1e-4f);
         EXPECT_FLOAT_EQ(med->x, 0.f);
-        EXPECT_FLOAT_EQ(expVec->x, bb.frameExposure.preExposure);
-        EXPECT_FLOAT_EQ(expVec->y, bb.frameExposure.invPreExposure);
+        EXPECT_FLOAT_EQ(expVec->x, fe.preExposure);
+        EXPECT_FLOAT_EQ(expVec->y, fe.invPreExposure);
         EXPECT_FLOAT_EQ(expVec->z, 0.f);
         EXPECT_FLOAT_EQ(expVec->w, 0.f);
     }
@@ -466,17 +464,18 @@ TEST(VegetationPreExposureHardeningBlindTest, NormalizesPhotometricSunSuppresses
         aurora::SceneHeightFog fog{};
         fog.extinction = 0.02f;
 
-        aurora::SceneBlackboard bb{};
-        bb.hdr                    = true;
-        bb.extent                 = {64u, 64u};
-        bb.color                  = ctx.target.color;
-        bb.sceneDepth             = {2u, 2u};
-        bb.jitteredViewProjection = view.view.projection * view.view.view;
-        bb.stableViewProjection   = bb.jitteredViewProjection;
-        bb.medium                 = fog;
-        bb.sceneMediumPassActive  = false;
+        aurora::SceneStageSlotTable   slots;
+        aurora::SceneStageViewContext stageView{.view = view};
+        stageView.extent                 = {64u, 64u};
+        stageView.color                  = ctx.target.color;
+        stageView.depth                  = {2u, 2u};
+        stageView.jitteredViewProjection = view.view.projection * view.view.view;
+        stageView.stableViewProjection   = stageView.jitteredViewProjection;
+        stageView.medium.medium          = &fog;
+        stageView.sceneMediumPassActive  = false;
+        stageView.slots                  = &slots;
 
-        runOpaquePass(bb.MakeStageViewContext(view), 2u);
+        runOpaquePass(stageView, 2u);
         ASSERT_FALSE(ctx.rasterPasses.empty());
         ASSERT_FALSE(ctx.rasterPasses.back().draws.empty());
 
@@ -489,8 +488,12 @@ TEST(VegetationPreExposureHardeningBlindTest, NormalizesPhotometricSunSuppresses
         EXPECT_FLOAT_EQ(med->x, 0.02f);
     }
 
-    // Case 3: Null blackboard falls back to viewStage.preExposure / invPreExposure / sceneMediumPassActive.
+    // Case 3: Direct SceneStageViewContext preExposure / invPreExposure / sceneMediumPassActive propagation.
     {
+        aurora::SceneHeightFog fog{};
+        fog.extinction = 0.02f;
+
+        aurora::SceneStageSlotTable   slots;
         aurora::SceneStageViewContext stageView{.view = view};
         stageView.color                  = ctx.target.color;
         stageView.depth                  = {3u, 2u};
@@ -499,8 +502,9 @@ TEST(VegetationPreExposureHardeningBlindTest, NormalizesPhotometricSunSuppresses
         stageView.stableViewProjection   = stageView.jitteredViewProjection;
         stageView.preExposure            = 0.25f;
         stageView.invPreExposure         = 4.f;
+        stageView.medium.medium          = &fog;
         stageView.sceneMediumPassActive  = true;
-        stageView.blackboard             = nullptr;
+        stageView.slots                  = &slots;
 
         runOpaquePass(stageView, 3u);
         ASSERT_FALSE(ctx.rasterPasses.empty());

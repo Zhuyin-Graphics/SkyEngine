@@ -5,6 +5,7 @@
 #pragma once
 
 #include <aurora/renderer/IRenderFeature.h>
+#include <aurora/renderer/IRenderStageContributor.h>
 #include <map>
 
 namespace sky::aurora {
@@ -39,7 +40,7 @@ namespace sky::aurora {
         std::optional<RendererError>   Validate(const FramePacket &) const;
         void                           Apply(FramePacket &);
         std::vector<FrameFeatureUse>   Snapshot(bool includeDisabled = false) const;
-        std::vector<SceneExtensionUse> SnapshotExtensions() const;
+        std::vector<SceneExtensionUse> SnapshotExtensions(bool includeDisabled = false) const;
         std::vector<RenderFeatureId>   CollectRetired();
         void                           Shutdown();
 

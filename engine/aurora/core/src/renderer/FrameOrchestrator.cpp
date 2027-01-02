@@ -116,14 +116,6 @@ namespace sky::aurora {
                 backend.EnqueueRetire(retire, [raw, handle]() { (void)raw->DestroyBuffer(handle); });
                 return FrameOperationComplete{};
             }
-            FrameOperationResult WritePersistentBuffer(BufferHandle handle, uint64_t offset, std::span<const std::byte> data) override
-            {
-                return backend.WriteHostBuffer(handle, offset, data);
-            }
-            std::optional<BackendBufferDesc> GetBufferDesc(BufferHandle handle) const noexcept override
-            {
-                return backend.GetBufferDesc(handle);
-            }
 
         private:
             IRenderBackend         &backend;
@@ -861,12 +853,18 @@ namespace sky::aurora {
                     for (const auto &feature : features.Snapshot(true)) {
                         feature.lease->registration.feature->OnSceneDestroyed(id);
                     }
+                    for (const auto &ext : features.SnapshotExtensions(true)) {
+                        ext.lease->registration.extension->OnSceneDestroyed(id);
+                    }
                     PushEvent(SceneDestroyed{id});
                 } else if constexpr (std::is_same_v<T, RenderEntityRef>) {
                     PushEvent(EntityDestroyed{id});
                 } else if constexpr (std::is_same_v<T, ViewId>) {
                     for (const auto &feature : features.Snapshot(true)) {
                         feature.lease->registration.feature->OnViewDestroyed(id);
+                    }
+                    for (const auto &ext : features.SnapshotExtensions(true)) {
+                        ext.lease->registration.extension->OnViewDestroyed(id);
                     }
                     PushEvent(ViewDestroyed{id});
                 } else {
@@ -1224,6 +1222,9 @@ namespace sky::aurora {
         for (const auto &feature : work.features) {
             feature.lease->registration.feature->OnFrameDiscarded(work.sequence);
         }
+        for (const auto &ext : work.sceneExtensions) {
+            ext.lease->registration.extension->OnFrameDiscarded(work.sequence);
+        }
         for (const auto &present : work.presents) {
             (void)backend.AbandonSurface(present.surface, present.acquireSerial);
         }
@@ -1278,6 +1279,9 @@ namespace sky::aurora {
             for (const auto &feature : work->features) {
                 feature.lease->registration.feature->OnFrameSubmitted(work->sequence);
             }
+            for (const auto &ext : work->sceneExtensions) {
+                ext.lease->registration.extension->OnFrameCommitted(work->sequence);
+            }
             for (const auto &output : work->offscreenOutputs) {
                 output->initialized         = true;
                 output->lastSubmittedSerial = accepted->token.serial;
@@ -1312,6 +1316,7 @@ namespace sky::aurora {
         enc->sequence                    = work.sequence;
         enc->slot                        = slot;
         enc->features                    = work.features;
+        enc->sceneExtensions             = work.sceneExtensions;
         enc->cpuTelemetry                = work.cpuTelemetry;
 
         const auto fail = [&](const FrameError &error) {
@@ -1333,25 +1338,21 @@ namespace sky::aurora {
             FeaturePrepareContextImpl preparation(backend, GetInfo(), inputs, featureResources);
             std::erase_if(work.features, [](const auto &f) { return !f.CanBuild(); });
             std::erase_if(work.sceneExtensions, [](const auto &e) { return !e.CanBuild(); });
+            enc->features        = work.features;
+            enc->sceneExtensions = work.sceneExtensions;
             for (const auto &use : work.sceneExtensions) {
-                const auto &ext         = use.lease->registration.extension;
-                const bool  hasPayload  = std::any_of(inputs.prepared->extensions.begin(), inputs.prepared->extensions.end(),
-                                                      [&](const auto &payload) { return payload.feature == ext->GetName(); });
-                auto       *contributor = ext->AsStageContributor();
+                const auto &ext        = use.lease->registration.extension;
+                const bool  hasPayload = std::any_of(inputs.prepared->extensions.begin(), inputs.prepared->extensions.end(),
+                                                     [&](const auto &payload) { return payload.feature == ext->GetName(); });
                 const bool  wantsWithoutPayload =
-                    !hasPayload && contributor != nullptr &&
+                    !hasPayload &&
                     std::any_of(inputs.prepared->views.begin(), inputs.prepared->views.end(),
-                                [&](const auto &v) { return contributor->WantsBuildWithoutPayload(v.view.output); });
+                                [&](const auto &v) { return ext->WantsBuildWithoutPayload(v.view.output); });
                 if (!hasPayload && !wantsWithoutPayload) {
                     continue;
                 }
                 preparation.SetActiveOwner(use.lease->registration.id);
-                if (contributor != nullptr) {
-                    if (const auto res = contributor->OnPrepare(preparation); std::holds_alternative<FrameError>(res)) {
-                        fail(std::get<FrameError>(res));
-                        return;
-                    }
-                } else if (const auto res = ext->Prepare(preparation); std::holds_alternative<FrameError>(res)) {
+                if (const auto res = ext->OnPrepare(preparation); std::holds_alternative<FrameError>(res)) {
                     fail(std::get<FrameError>(res));
                     return;
                 }
@@ -1465,7 +1466,8 @@ namespace sky::aurora {
         }
 
         // 5. Execute registered feature BuildView and BuildFrame passes.
-        enc->features = work.features;
+        enc->features        = work.features;
+        enc->sceneExtensions = work.sceneExtensions;
         for (const auto &sourceView : inputs.prepared->views) {
             const auto target = composer.GetOutput(sourceView.view.output);
             if (!target) {
@@ -1612,6 +1614,9 @@ namespace sky::aurora {
         if (std::holds_alternative<FrameNoWork>(compiled)) {
             for (const auto &feature : enc->features) {
                 feature.lease->registration.feature->OnFrameDiscarded(enc->sequence);
+            }
+            for (const auto &ext : enc->sceneExtensions) {
+                ext.lease->registration.extension->OnFrameDiscarded(enc->sequence);
             }
             frameBuilder.ResetKeepingCapacity(graphPool.get());
             for (const auto &present : enc->presents) {
@@ -1892,6 +1897,9 @@ namespace sky::aurora {
                     }
                     for (const auto &feature : activeEncode->features) {
                         feature.lease->registration.feature->OnFrameDiscarded(activeEncode->sequence);
+                    }
+                    for (const auto &ext : activeEncode->sceneExtensions) {
+                        ext.lease->registration.extension->OnFrameDiscarded(activeEncode->sequence);
                     }
                     if (terminalError) {
                         EmitFailureOnce(activeEncode->sequence, *terminalError);

@@ -1,5 +1,5 @@
 // Generated from aurora/pipeline/SceneEnvironmentPass.h; do not edit.
-// Inputs: 538972479ba8c9861ba9eb98daa0ae9c3caff224b3b8e8b8fe9f7bd8c3c40b33; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+// Inputs: f7dd43a74ba2acf288141797cbd7f0e2145fcc196c7b308d14cc2c0126d758f4; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES
@@ -10,7 +10,7 @@ struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owne
 struct AuroraFieldAttribute { string path; };
 #endif
 
-#include <aurora/pipeline/SceneMediumLayout.slangh>
+#include <aurora/renderer/SceneMediumLayout.slangh>
 struct SceneEnvironmentParams
 {
     [AuroraField("environment")] float4 environment;

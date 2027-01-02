@@ -4,7 +4,7 @@
 #pragma once
 
 #include <array>
-#include <aurora/pipeline/SceneMedium.h>
+#include <aurora/renderer/SceneMedium.h>
 #include <aurora/renderer/IRenderFeature.h>
 #include <aurora/renderer/IRenderStageContributor.h>
 #include <aurora/shader/ShaderFileSystem.h>
@@ -19,16 +19,11 @@ namespace sky::weather {
     std::variant<aurora::RendererError, aurora::FrameExtensionPayload> EncodeEnvironmentSnapshot(const EnvironmentFrame &, aurora::ViewportId);
     std::variant<aurora::RendererError, EnvironmentFrame>              DecodeEnvironmentFrame(const aurora::FrameExtensionPayload &);
 
-    class EnvironmentRenderFeature final : public aurora::ISceneRenderExtension,
-                                           public aurora::IRenderStageContributor,
+    class EnvironmentRenderFeature final : public aurora::IRenderStageContributor,
                                            public aurora::ISceneMediumProvider {
     public:
         explicit EnvironmentRenderFeature(aurora::ShaderResources resources = {}) : files(std::move(resources))
         {
-        }
-        aurora::IRenderStageContributor *AsStageContributor() noexcept override
-        {
-            return this;
         }
         const void *QueryExtensionInterface(aurora::SceneExtensionTypeId interfaceId) const noexcept override
         {
@@ -61,10 +56,7 @@ namespace sky::weather {
         std::optional<aurora::RendererError> Validate(const aurora::FrameExtensionPayload &) const override;
         std::variant<aurora::RendererError, std::optional<aurora::SceneHeightFog>>
                                      DescribeMedium(const aurora::FrameExtensionPayload &) const override;
-        aurora::FrameOperationResult Prepare(aurora::FrameFeaturePrepareContext &) override;
         aurora::FrameOperationResult OnPrepare(aurora::FrameFeaturePrepareContext &) override;
-        aurora::FrameOperationResult
-        Build(aurora::FrameGraphBuildContext &, const aurora::SceneRenderStageContext &, const aurora::FrameExtensionPayload &) override;
         aurora::FrameOperationResult OnBuildStage(aurora::RenderStage,
                                                   aurora::FrameGraphBuildContext &,
                                                   const aurora::SceneStageViewContext &,

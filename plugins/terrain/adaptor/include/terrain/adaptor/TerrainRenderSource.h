@@ -5,6 +5,7 @@
 #pragma once
 
 #include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
+#include <aurora/adaptor/renderer/SceneExtensionSessionHelper.h>
 #include <terrain/adaptor/TerrainRenderFeature.h>
 
 #include <cstdint>
@@ -20,7 +21,7 @@ namespace sky::terrain {
     // Main-thread extension source bridging TerrainSystem plain-data snapshots into Aurora FramePackets.
     class TerrainRenderSource final : public aurora::ISceneRenderExtensionSource, public ITerrainRenderSink {
     public:
-        explicit TerrainRenderSource(aurora::RenderFeatureId featureId) : id(featureId) {}
+        explicit TerrainRenderSource(aurora::RenderFeatureId featureId) : session(featureId) {}
         ~TerrainRenderSource() override = default;
 
         void                                 Submit(std::shared_ptr<const TerrainRenderSnapshot> snapshot) override;
@@ -32,7 +33,7 @@ namespace sky::terrain {
 
         std::shared_ptr<TerrainRenderFeature> GetFeature() const
         {
-            return feature;
+            return session.GetFeature();
         }
 
     private:
@@ -63,13 +64,9 @@ namespace sky::terrain {
             std::vector<TerrainTileLodRef>                 pendingRemoved;
         };
 
-        aurora::RenderFeatureId               id;
-        aurora::RenderFeatureId               registeredScene;
-        uint64_t                              hostEpoch = 0u;
-        aurora::ShaderResources               shaders;
-        std::shared_ptr<TerrainRenderFeature> feature;
-        std::unordered_map<Uuid, WorldTrack>  worlds;
-        std::map<ViewportKey, Uuid>           boundViewports;
+        aurora::SceneExtensionSessionHelper<TerrainRenderFeature> session;
+        std::unordered_map<Uuid, WorldTrack>                      worlds;
+        std::map<ViewportKey, Uuid>                               boundViewports;
     };
 
 } // namespace sky::terrain

@@ -222,12 +222,13 @@ class AuroraIncludeBoundaryTest(unittest.TestCase):
                         self.assertFalse(include.startswith(forbidden))
                         self.assertNotIn('/runtime/', include)
 
-    def test_world_bridge_interface_exports_only_three_headers(self):
+    def test_world_bridge_interface_exports_only_four_headers(self):
         wb_root = AURORA / 'world_bridge/include'
         headers = sorted(path.relative_to(wb_root).as_posix() for path in wb_root.rglob('*') if path.is_file())
         self.assertEqual(headers, [
             'aurora/adaptor/renderer/ISceneLightInputProvider.h',
             'aurora/adaptor/renderer/ISceneRenderExtensionSource.h',
+            'aurora/adaptor/renderer/SceneExtensionSessionHelper.h',
             'aurora/adaptor/renderer/SceneRenderExtensionSourceRegistry.h',
         ])
         for rel in headers:
@@ -295,6 +296,7 @@ class AuroraIncludeBoundaryTest(unittest.TestCase):
             'Aurora.ResourceData.Static',
             'Aurora.Core.Static',
             'Aurora.Pipeline.Static',
+            'Water.Render.Static',
             'Weather.Render.Static',
             'Particle.RenderFeature.Static',
             'Terrain.RenderFeature.Static',
@@ -305,6 +307,17 @@ class AuroraIncludeBoundaryTest(unittest.TestCase):
                 assert_forbids(target, {'Framework', 'Aurora.Adaptor.Static'})
 
         for target in (
+            'Water.Render.Static',
+            'Weather.Render.Static',
+            'Particle.RenderFeature.Static',
+            'Terrain.RenderFeature.Static',
+            'Vegetation.RenderFeature.Static',
+            'UiRenderFeature.Static',
+        ):
+            with self.subTest(target=target, forbidden='Aurora.Pipeline.Static'):
+                assert_forbids(target, {'Aurora.Pipeline.Static'})
+
+        for target in (
             'Terrain.Adaptor',
             'Terrain.AuroraRender',
             'Vegetation.Adaptor',
@@ -313,10 +326,18 @@ class AuroraIncludeBoundaryTest(unittest.TestCase):
             'Particle.Render',
             'Weather.RenderAdaptor.Static',
             'Weather.Render',
+            'Water.RenderAdaptor.Static',
+            'Water.Render',
+            'RecastNavigation.Render.Static',
             'JoltPhysics.Render.Static',
         ):
             with self.subTest(target=target):
                 assert_forbids(target, {'Aurora.Adaptor.Static'})
+
+        for target in ('Water.RenderAdaptor.Static', 'RecastNavigation.Render.Static'):
+            with self.subTest(target=target, required='Aurora.WorldBridge.Interface'):
+                self.assertIn(target, targets, f'Expected CMake target {target} to exist')
+                self.assertIn('Aurora.WorldBridge.Interface', targets[target]['links'])
 
         assert_forbids('ShaderCookTool', {'Aurora.Pipeline.Static', 'Aurora.Adaptor.Static'})
 
@@ -427,8 +448,8 @@ file(WRITE "${CMAKE_BINARY_DIR}/static-modules.txt" "${modules}")
         owners = {path: set(owner.split(';')) for path, owner in records}
         resource_data_sources = {
             'resource/MaterialSchema.cpp', 'resource/MeshBuilder.cpp', 'resource/Skin.cpp',
-            'renderer/SceneBloom.cpp', 'renderer/SceneGi.cpp', 'renderer/ScenePostProcessSettings.cpp',
-            'renderer/SceneTsaa.cpp', 'renderer/SceneViewSettings.cpp',
+            'renderer/SceneBloom.cpp', 'renderer/SceneGi.cpp', 'renderer/SceneMedium.cpp',
+            'renderer/ScenePostProcessSettings.cpp', 'renderer/SceneTsaa.cpp', 'renderer/SceneViewSettings.cpp',
         }
         asset_sources = {
             'MeshAsset.cpp', 'SkinAsset.cpp', 'MaterialReflection.cpp',
@@ -491,6 +512,9 @@ file(WRITE "${CMAKE_BINARY_DIR}/static-modules.txt" "${modules}")
             'engine/particle/adaptor/render',
             'engine/weather/render',
             'engine/weather/adaptor/render',
+            'engine/water/render',
+            'engine/water/adaptor/render',
+            'plugins/recast/render',
             'engine/sandbox/render',
             'plugins/jolt/render',
             'engine/aurora/shader',
@@ -510,7 +534,7 @@ include("${ENGINE_ROOT}/cmake/options.cmake")
 include("${ENGINE_ROOT}/cmake/functions.cmake")
 macro(sky_find_3rd)
 endmacro()
-foreach(dependency Core Framework Physics EditorCore UI Particle Weather.Interface
+foreach(dependency Core Framework Physics EditorCore UI Particle Navigation Weather.Interface Water.Interface
         Aurora.Renderer.Interface Aurora.WorldBridge.Interface
         Aurora.Core.Static Aurora.Pipeline.Static Aurora.Assets.Static Aurora.Adaptor.Static
         Aurora.RHI.Static Aurora.RHI.Data.Static)
@@ -527,6 +551,9 @@ add_subdirectory(plugins/vegetation/adaptor)
 add_subdirectory(engine/particle/adaptor/render)
 add_subdirectory(engine/weather/render)
 add_subdirectory(engine/weather/adaptor/render)
+add_subdirectory(engine/water/render)
+add_subdirectory(engine/water/adaptor/render)
+add_subdirectory(plugins/recast/render)
 add_subdirectory(engine/sandbox/render)
 add_subdirectory(plugins/jolt/render)
 add_subdirectory(engine/aurora/shader)
@@ -536,6 +563,8 @@ foreach(target Terrain Vegetation
         Vegetation.RenderFeature.Static Vegetation.Adaptor Vegetation.AuroraRender
         Particle.RenderFeature.Static Particle.Render.Static Particle.Render
         Weather.Render.Static Weather.RenderAdaptor.Static Weather.Render
+        Water.Render.Static Water.RenderAdaptor.Static Water.Render
+        RecastNavigation.Render.Static
         UiRenderFeature.Static
         JoltPhysics.Render.Static
         ShaderCookTool)
@@ -556,18 +585,22 @@ endforeach()
             expected = {
                 'Terrain': {'Core'},
                 'Vegetation': {'Core'},
-                'Terrain.RenderFeature.Static': {'Terrain', 'Aurora.Core.Static', 'Aurora.Pipeline.Static'},
+                'Terrain.RenderFeature.Static': {'Terrain', 'Aurora.Core.Static'},
                 'Terrain.Adaptor': {'Terrain.RenderFeature.Static', 'Aurora.WorldBridge.Interface', 'Framework'},
                 'Terrain.AuroraRender': {'Terrain.Adaptor'},
-                'Vegetation.RenderFeature.Static': {'Vegetation', 'Aurora.Core.Static', 'Aurora.Pipeline.Static'},
+                'Vegetation.RenderFeature.Static': {'Vegetation', 'Aurora.Core.Static'},
                 'Vegetation.Adaptor': {'Vegetation.RenderFeature.Static', 'Aurora.WorldBridge.Interface', 'Framework'},
                 'Vegetation.AuroraRender': {'Vegetation.Adaptor'},
-                'Particle.RenderFeature.Static': {'Particle', 'Aurora.Core.Static', 'Aurora.Pipeline.Static'},
+                'Particle.RenderFeature.Static': {'Particle', 'Aurora.Core.Static'},
                 'Particle.Render.Static': {'Particle.RenderFeature.Static', 'Aurora.WorldBridge.Interface', 'Framework'},
                 'Particle.Render': {'Particle.Render.Static'},
-                'Weather.Render.Static': {'Weather.Interface', 'Aurora.Core.Static', 'Aurora.Pipeline.Static'},
+                'Weather.Render.Static': {'Weather.Interface', 'Aurora.Core.Static'},
                 'Weather.RenderAdaptor.Static': {'Weather.Render.Static', 'Aurora.WorldBridge.Interface', 'Framework'},
                 'Weather.Render': {'Weather.RenderAdaptor.Static'},
+                'Water.Render.Static': {'Water.Interface', 'Aurora.Core.Static'},
+                'Water.RenderAdaptor.Static': {'Water.Render.Static', 'Framework', 'Aurora.WorldBridge.Interface', 'Weather.Interface'},
+                'Water.Render': {'Water.RenderAdaptor.Static'},
+                'RecastNavigation.Render.Static': {'Navigation', 'Aurora.WorldBridge.Interface', 'Aurora.Core.Static'},
                 'UiRenderFeature.Static': {'Core', 'Aurora.Core.Static'},
                 'JoltPhysics.Render.Static': {'Physics', 'Framework', 'Aurora.Assets.Static'},
                 'ShaderCookTool': {'Aurora.ShaderCompiler.Static', 'Aurora.Core.Static', 'Core'},
@@ -578,10 +611,23 @@ endforeach()
                     self.assertEqual(links_by_target[target], wanted)
                     self.assertNotIn('Aurora.Adaptor.Static', links_by_target[target])
             self.assertNotIn('Aurora.Pipeline.Static', links_by_target['ShaderCookTool'])
-            for pure_l2_l3 in ('Terrain.RenderFeature.Static', 'Vegetation.RenderFeature.Static',
-                               'Particle.RenderFeature.Static', 'Weather.Render.Static',
-                               'UiRenderFeature.Static'):
-                self.assertNotIn('Framework', links_by_target[pure_l2_l3])
+            for pure_l2 in ('Water.Render.Static', 'Weather.Render.Static',
+                            'Particle.RenderFeature.Static', 'Terrain.RenderFeature.Static',
+                            'Vegetation.RenderFeature.Static', 'UiRenderFeature.Static'):
+                self.assertNotIn('Framework', links_by_target[pure_l2])
+                self.assertNotIn('Aurora.Pipeline.Static', links_by_target[pure_l2])
+                self.assertNotIn('Aurora.Adaptor.Static', links_by_target[pure_l2])
+            for bridge in ('Water.RenderAdaptor.Static', 'RecastNavigation.Render.Static'):
+                self.assertIn('Aurora.WorldBridge.Interface', links_by_target[bridge])
+                self.assertNotIn('Aurora.Adaptor.Static', links_by_target[bridge])
+            for rel in (
+                'engine/particle/adaptor/render/include/particle/render/ParticleRenderFeature.h',
+                'plugins/terrain/adaptor/include/terrain/adaptor/TerrainRenderFeature.h',
+                'plugins/vegetation/adaptor/include/vegetation/adaptor/VegetationRenderFeature.h',
+            ):
+                header_text = (ROOT / rel).read_text(encoding='utf-8')
+                with self.subTest(header=rel):
+                    self.assertNotIn('SKY_AURORA_WORLD_BRIDGE', header_text)
 
 
 if __name__ == '__main__':

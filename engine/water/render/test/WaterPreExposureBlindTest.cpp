@@ -4,7 +4,7 @@
 
 #include "WaterSurfacePass.h"
 
-#include <aurora/pipeline/SceneBlackboard.h>
+#include <aurora/renderer/IRenderStageContributor.h>
 #include <aurora/renderer/SceneViewSettings.h>
 #include <aurora/shader/ShaderCompilerSlang.h>
 #include <aurora/shader/ShaderFileSystem.h>
@@ -180,17 +180,29 @@ namespace {
 
         uint64_t GetGraphId() const noexcept override
         {
-            return 1u;
+            return graphId;
         }
 
         std::variant<aurora::FrameError, aurora::GraphBufferHandle> CreateBuffer(const aurora::Buffer::Descriptor &) override
         {
-            return aurora::GraphBufferHandle{1u, nextHandle++};
+            return aurora::GraphBufferHandle{graphId, nextHandle++};
+        }
+
+        std::variant<aurora::FrameError, aurora::FramePersistentBuffer>
+        CreatePersistentBuffer(const aurora::Buffer::Descriptor &desc) override
+        {
+            return MakePersistentBuffer(aurora::BufferHandle{nextHandle++, 1u}, desc);
+        }
+
+        std::variant<aurora::FrameError, aurora::FrameImportedBuffer>
+        ImportPersistentBuffer(const aurora::FramePersistentBuffer &, aurora::CopyBufferState) override
+        {
+            return aurora::FrameImportedBuffer{{graphId, nextHandle++}, false};
         }
 
         std::variant<aurora::FrameError, aurora::GraphImageHandle> CreateImage(const aurora::Image::Descriptor &desc) override
         {
-            const aurora::GraphImageHandle handle{1u, nextHandle++};
+            const aurora::GraphImageHandle handle{graphId, nextHandle++};
             imageDescs[handle.index] = desc;
             transientImages.insert(handle.index);
             return handle;
@@ -265,6 +277,7 @@ namespace {
         aurora::FrameBuildInputs                                                    inputs;
         aurora::FrameRenderTarget                                                   target;
         aurora::PreparedViewData                                                    view;
+        uint64_t                                                                    graphId    = 1u;
         uint32_t                                                                    nextHandle = 10u;
         std::unordered_map<uint32_t, std::shared_ptr<aurora::ShaderReflection>>     shaderReflections;
         std::unordered_map<uint32_t, std::shared_ptr<aurora::ShaderParameterTable>> shaderTables;
@@ -345,57 +358,59 @@ TEST(WaterPreExposureBlindTest, WaterRenderFeaturePopulatesExposureFromBlackboar
 
     WaterPreExposureBuildContext ctx;
     WaterRenderFeature           feature(std::get<aurora::ShaderResources>(loaded));
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Prepare(ctx)));
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnPrepare(ctx)));
 
     const auto encoded = EncodeWaterFrame(MakeMinimalRiverFrame(), {0u, 1u});
     ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(encoded));
     const auto &payload = std::get<aurora::FrameExtensionPayload>(encoded);
 
-    // Case 1: Blackboard frameExposure drives gWaterSurface.exposure.
+    // Case 1: Computed EV100 preExposure on SceneStageViewContext drives gWaterSurface.exposure.
     {
         aurora::SceneViewSettings vs{.hdr = 1u, .exposure = 15.f, .exposureMode = aurora::RenderExposureMode::EV100};
-        aurora::SceneBlackboard   bb{};
-        bb.hdr           = true;
-        bb.frameExposure = aurora::ComputeSceneFrameExposure(vs, true);
+        const auto                fe = aurora::ComputeSceneFrameExposure(vs, true);
 
-        aurora::SceneRenderStageContext stage{.view = ctx.view};
+        aurora::SceneStageViewContext stage{.view = ctx.view};
         stage.color          = ctx.target.color;
         stage.depth          = {1u, 2u};
         stage.extent         = {64u, 64u};
-        stage.preExposure    = 1.f;
-        stage.invPreExposure = 1.f;
-        stage.blackboard     = &bb;
+        stage.preExposure    = fe.preExposure;
+        stage.invPreExposure = fe.invPreExposure;
 
+        ctx.prepared->packetSequence = 1u;
+        ctx.graphId                  = 1u;
         ctx.rasterPasses.clear();
-        const auto res = feature.Build(ctx, stage, payload);
+        const auto res = feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, payload);
         ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(res))
             << (std::holds_alternative<aurora::FrameError>(res) ? std::get<aurora::FrameError>(res).message : "");
+        feature.OnFrameCommitted(1u);
 
         const auto *surfacePass = FindPass(ctx.rasterPasses, "water.surface");
         ASSERT_NE(surfacePass, nullptr);
         ASSERT_FALSE(surfacePass->draws.empty());
         const auto expVec = ctx.ReadWaterSurfaceExposure(surfacePass->draws[0]);
         ASSERT_TRUE(expVec.has_value());
-        EXPECT_FLOAT_EQ(expVec->x, bb.frameExposure.preExposure);
-        EXPECT_FLOAT_EQ(expVec->y, bb.frameExposure.invPreExposure);
+        EXPECT_FLOAT_EQ(expVec->x, fe.preExposure);
+        EXPECT_FLOAT_EQ(expVec->y, fe.invPreExposure);
         EXPECT_FLOAT_EQ(expVec->z, 0.f);
         EXPECT_FLOAT_EQ(expVec->w, 0.f);
     }
 
-    // Case 2: Null blackboard falls back to stage.preExposure / stage.invPreExposure.
+    // Case 2: Explicit stage.preExposure / stage.invPreExposure override propagates identically.
     {
-        aurora::SceneRenderStageContext stage{.view = ctx.view};
+        aurora::SceneStageViewContext stage{.view = ctx.view};
         stage.color          = ctx.target.color;
-        stage.depth          = {1u, 2u};
+        stage.depth          = {2u, 2u};
         stage.extent         = {64u, 64u};
         stage.preExposure    = 0.0625f;
         stage.invPreExposure = 16.f;
-        stage.blackboard     = nullptr;
 
+        ctx.prepared->packetSequence = 2u;
+        ctx.graphId                  = 2u;
         ctx.rasterPasses.clear();
-        const auto res = feature.Build(ctx, stage, payload);
+        const auto res = feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, payload);
         ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(res))
             << (std::holds_alternative<aurora::FrameError>(res) ? std::get<aurora::FrameError>(res).message : "");
+        feature.OnFrameCommitted(2u);
 
         const auto *surfacePass = FindPass(ctx.rasterPasses, "water.surface");
         ASSERT_NE(surfacePass, nullptr);

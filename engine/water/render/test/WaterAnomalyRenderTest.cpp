@@ -4,8 +4,6 @@
 
 #include <water/render/WaterRenderFeature.h>
 
-#include "WaterPayload.h"
-
 #include <array>
 #include <aurora/shader/ShaderCompilerSlang.h>
 #include <aurora/shader/ShaderFileSystem.h>
@@ -32,7 +30,12 @@ using namespace sky::water;
 namespace {
     struct AnomalyFakeBuffer {
         aurora::Buffer::Descriptor desc;
-        std::vector<uint8_t>       data;
+        bool                       initialized = false;
+    };
+
+    struct ForeignAnomalyWaterSnapshot final
+        : aurora::SceneExtensionSnapshot<ForeignAnomalyWaterSnapshot, aurora::MakeSceneExtensionTypeId("test.water.ForeignAnomalySnapshot")> {
+        uint32_t dummy = 1u;
     };
 
     class AnomalyBuildContext final : public aurora::FrameGraphBuildContext {
@@ -56,26 +59,6 @@ namespace {
             std::shared_ptr<const aurora::ShaderParameterTable> GetShaderParameterTable(aurora::ShaderHandle h) const noexcept override
             {
                 return owner.GetShaderParameterTable(h);
-            }
-            std::variant<aurora::FrameError, aurora::BufferHandle> CreatePersistentBuffer(const aurora::Buffer::Descriptor &desc) override
-            {
-                return owner.CreatePreparePersistentBuffer(desc);
-            }
-            aurora::FrameOperationResult DestroyPersistentBuffer(aurora::BufferHandle h) override
-            {
-                owner.persistentBuffers.erase(h.index);
-                return aurora::FrameOperationComplete{};
-            }
-            aurora::FrameOperationResult WritePersistentBuffer(aurora::BufferHandle h, uint64_t offset, std::span<const std::byte> data) override
-            {
-                const auto it = owner.persistentBuffers.find(h.index);
-                if (it == owner.persistentBuffers.end() || it->second.desc.memory == aurora::MemoryType::GPU_ONLY)
-                    return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, "Invalid staging buffer"};
-                if (offset + data.size() > it->second.data.size())
-                    return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, "Staging write out of bounds"};
-                if (!data.empty())
-                    std::memcpy(it->second.data.data() + offset, data.data(), data.size());
-                return aurora::FrameOperationComplete{};
             }
 
         private:
@@ -170,42 +153,44 @@ namespace {
             transientImages.insert(handle.index);
             return handle;
         }
-        std::variant<aurora::FrameError, aurora::BufferHandle> CreatePreparePersistentBuffer(const aurora::Buffer::Descriptor &desc)
+        std::variant<aurora::FrameError, aurora::FramePersistentBuffer>
+        CreatePersistentBuffer(const aurora::Buffer::Descriptor &desc) override
         {
             if (!supportPersistentBuffers)
                 return aurora::FrameError{aurora::FrameErrorCode::UNSUPPORTED};
             const aurora::BufferHandle handle{nextHandle++, 1u};
-            persistentBuffers[handle.index] = AnomalyFakeBuffer{desc, std::vector<uint8_t>(static_cast<size_t>(desc.size))};
-            return handle;
+            persistentBuffers[handle.index] = AnomalyFakeBuffer{desc, false};
+            return MakePersistentBuffer(handle, desc);
         }
-        std::variant<aurora::FrameError, aurora::GraphBufferHandle>
-        ImportBuffer(aurora::BufferHandle buf, aurora::CopyBufferState, aurora::CopyBufferState, bool) override
+        std::variant<aurora::FrameError, aurora::FrameImportedBuffer>
+        ImportPersistentBuffer(const aurora::FramePersistentBuffer &buf, aurora::CopyBufferState) override
         {
             if (!supportPersistentBuffers)
                 return aurora::FrameError{aurora::FrameErrorCode::UNSUPPORTED};
-            const uint32_t handleIndex   = nextHandle++;
-            importedBuffers[handleIndex] = buf;
-            return aurora::GraphBufferHandle{1, handleIndex};
+            const auto     bit         = persistentBuffers.find(buf.GetHandle().index);
+            const bool     initialized = (bit != persistentBuffers.end()) && bit->second.initialized;
+            const uint32_t handleIndex = nextHandle++;
+            importedBuffers[handleIndex] = buf.GetHandle();
+            return aurora::FrameImportedBuffer{aurora::GraphBufferHandle{1, handleIndex}, initialized};
         }
         aurora::FrameOperationResult Copy(aurora::BufferCopyPass pass) override
         {
             ++bufferCopies;
-            if (const auto it = importedBuffers.find(pass.source.index); it != importedBuffers.end()) {
-                const auto bufIt = persistentBuffers.find(it->second.index);
-                if (bufIt != persistentBuffers.end() && bufIt->second.desc.memory != aurora::MemoryType::GPU_ONLY) {
-                    aurora::BufferUsageFlags dstUsage;
-                    if (const auto dit = importedBuffers.find(pass.destination.index); dit != importedBuffers.end()) {
-                        if (const auto dstBufIt = persistentBuffers.find(dit->second.index); dstBufIt != persistentBuffers.end())
-                            dstUsage = dstBufIt->second.desc.usage;
-                    }
-                    const size_t avail = bufIt->second.data.size();
-                    const size_t off   = static_cast<size_t>(pass.sourceOffset);
-                    const size_t len   = static_cast<size_t>(pass.size);
-                    if (off + len <= avail) {
-                        std::vector<std::byte> bytes(len);
-                        std::memcpy(bytes.data(), bufIt->second.data.data() + off, len);
-                        copiedPayloads.emplace_back(dstUsage, std::move(bytes));
-                    }
+            aurora::BufferUsageFlags dstUsage;
+            if (const auto dit = importedBuffers.find(pass.destination.index); dit != importedBuffers.end()) {
+                if (const auto dstBufIt = persistentBuffers.find(dit->second.index); dstBufIt != persistentBuffers.end()) {
+                    dstBufIt->second.initialized = true;
+                    dstUsage                     = dstBufIt->second.desc.usage;
+                }
+            }
+            if (const auto srcIt = uploadPayloads.find(pass.source.index); srcIt != uploadPayloads.end()) {
+                const size_t avail = srcIt->second.second.size();
+                const size_t off   = static_cast<size_t>(pass.sourceOffset);
+                const size_t len   = static_cast<size_t>(pass.size);
+                if (off + len <= avail) {
+                    std::vector<std::byte> bytes(len);
+                    std::memcpy(bytes.data(), srcIt->second.second.data() + off, len);
+                    copiedPayloads.emplace_back(dstUsage, std::move(bytes));
                 }
             }
             return aurora::FrameOperationComplete{};
@@ -304,25 +289,15 @@ namespace {
         return b;
     }
 
-    struct AnomalyWireHeaderView {
-        uint32_t             version           = WaterPayload::VERSION;
-        uint32_t             enabled           = 1;
-        uint32_t             drawCount         = 0;
-        uint32_t             hasSource         = 0;
-        uint32_t             synchronizedClock = 0;
-        WaterShadingSettings compositeShading;
-        Vector3              wind{};
-        double               wavePhaseSeconds = 0.0;
-        WaterStamp           source;
-    };
-
-    struct AnomalyWireDrawRecordView {
-        WaterRenderBodyDraw draw;
-        uint32_t            flowResourceIndex = std::numeric_limits<uint32_t>::max();
-        uint32_t            vertexCount       = 0;
-        uint32_t            indexCount        = 0;
-        uint64_t            customMeshKey     = 0;
-    };
+    aurora::SceneStageViewContext MakeAnomalyStageContext(const aurora::PreparedViewData &view, aurora::Extent2D extent = {128, 128})
+    {
+        aurora::SceneStageViewContext stage{view};
+        stage.color            = {1, 0};
+        stage.depth            = {1, 1};
+        stage.extent           = extent;
+        stage.temporalResponse = {1, 2};
+        return stage;
+    }
 
     WaterRenderFrame MakeAnomalyOceanFrame(const std::vector<OceanWhirlpoolFeature>    &wps,
                                            const std::vector<OceanBreakingWaveFeature> &bws,
@@ -361,8 +336,6 @@ namespace {
 
 TEST(WaterAnomalyRender, PayloadV6RoundTripsAnomaliesAndRejectsCorruption)
 {
-    EXPECT_EQ(WaterPayload::VERSION, 6u);
-
     const auto frame = MakeAnomalyOceanFrame(
         {MakeRenderWhirlpool({0.f, 0.f}, WhirlpoolMode::POLAR_FUNNEL, 32.f),
          MakeRenderWhirlpool({80.f, 0.f}, WhirlpoolMode::POLAR_FUNNEL, 32.f),
@@ -373,94 +346,78 @@ TEST(WaterAnomalyRender, PayloadV6RoundTripsAnomaliesAndRejectsCorruption)
     const auto encoded = EncodeWaterFrame(frame, {0, 1});
     ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(encoded));
     const auto &payload = std::get<aurora::FrameExtensionPayload>(encoded);
+    EXPECT_TRUE(payload.bytes.empty());
 
     WaterRenderFeature feature;
     EXPECT_FALSE(feature.Validate(payload).has_value());
 
-    const auto decoded = DecodeWaterPayload(payload);
-    ASSERT_TRUE(std::holds_alternative<WaterPayload>(decoded));
-    const auto &wire = std::get<WaterPayload>(decoded);
-    EXPECT_EQ(wire.version, 6u);
-    ASSERT_EQ(wire.drawCount, 1u);
-    EXPECT_EQ(wire.draws[0].shading.debugView, WaterDebugView::ANOMALY_PATCHES);
-    ASSERT_EQ(wire.draws[0].whirlpoolCount, 3u);
-    EXPECT_EQ(wire.draws[0].whirlpools[0].mode, WhirlpoolMode::POLAR_FUNNEL);
-    EXPECT_FLOAT_EQ(wire.draws[0].whirlpools[1].centerXZ.x, 80.f);
-    EXPECT_EQ(wire.draws[0].whirlpools[2].mode, WhirlpoolMode::HEIGHTFIELD);
-    ASSERT_EQ(wire.draws[0].breakingWaveCount, 2u);
-    EXPECT_FLOAT_EQ(wire.draws[0].breakingWaves[0].centerXZ.x, -25.f);
-    EXPECT_FLOAT_EQ(wire.draws[0].breakingWaves[1].centerXZ.y, -35.f);
+    const auto *snap = aurora::CastExtensionSnapshot<WaterFrameSnapshot>(payload.snapshot);
+    ASSERT_NE(snap, nullptr);
+    const auto decoded = DecodeWaterRenderFrame(payload);
+    ASSERT_TRUE(std::holds_alternative<WaterRenderFrame>(decoded));
+    const auto &out = std::get<WaterRenderFrame>(decoded);
+    ASSERT_EQ(out.drawCount, 1u);
+    EXPECT_EQ(out.draws[0].shading.debugView, WaterDebugView::ANOMALY_PATCHES);
+    ASSERT_EQ(out.draws[0].whirlpoolCount, 3u);
+    EXPECT_EQ(out.draws[0].whirlpools[0].mode, WhirlpoolMode::POLAR_FUNNEL);
+    EXPECT_FLOAT_EQ(out.draws[0].whirlpools[1].centerXZ.x, 80.f);
+    EXPECT_EQ(out.draws[0].whirlpools[2].mode, WhirlpoolMode::HEIGHTFIELD);
+    ASSERT_EQ(out.draws[0].breakingWaveCount, 2u);
+    EXPECT_FLOAT_EQ(out.draws[0].breakingWaves[0].centerXZ.x, -25.f);
+    EXPECT_FLOAT_EQ(out.draws[0].breakingWaves[1].centerXZ.y, -35.f);
 
     // Corruption cases must fail validation and decoding.
-    const size_t drawBase = sizeof(AnomalyWireHeaderView) + offsetof(AnomalyWireDrawRecordView, draw);
     auto expectRejected = [&](const aurora::FrameExtensionPayload &bad, const char *label) {
         EXPECT_TRUE(feature.Validate(bad).has_value()) << label;
-        EXPECT_TRUE(std::holds_alternative<aurora::RendererError>(DecodeWaterPayload(bad))) << label;
         EXPECT_TRUE(std::holds_alternative<aurora::RendererError>(DecodeWaterRenderFrame(bad))) << label;
     };
+    auto cloneMutated = [&](auto &&mutator) {
+        auto copy = payload;
+        auto s    = std::make_shared<WaterFrameSnapshot>(*snap);
+        mutator(*s);
+        copy.snapshot = std::move(s);
+        return copy;
+    };
 
-    // Legacy v5 version header.
+    // Non-empty wire bytes rejected.
     {
-        auto           v5 = payload;
-        const uint32_t oldVer = 5u;
-        std::memcpy(v5.bytes.data(), &oldVer, sizeof(oldVer));
-        expectRejected(v5, "legacy v5");
+        auto withBytes = payload;
+        withBytes.bytes.push_back(1u);
+        expectRejected(withBytes, "trailing wire bytes");
     }
 
-    // Truncated payload.
+    // Null or foreign snapshot type rejected.
     {
-        auto trunc = payload;
-        trunc.bytes.pop_back();
-        expectRejected(trunc, "truncated");
-    }
+        auto missing = payload;
+        missing.snapshot.reset();
+        expectRejected(missing, "null snapshot");
 
-    // Invalid bool byte in whirlpools[0].enabled.
-    {
-        auto badBool = payload;
-        const uint8_t invalid = 2u;
-        std::memcpy(badBool.bytes.data() + drawBase + offsetof(WaterRenderBodyDraw, whirlpools) +
-                        offsetof(OceanWhirlpoolFeature, enabled),
-                    &invalid, sizeof(invalid));
-        expectRejected(badBool, "bad bool");
+        auto foreign     = payload;
+        foreign.snapshot = std::make_shared<ForeignAnomalyWaterSnapshot>();
+        expectRejected(foreign, "foreign snapshot");
     }
 
     // Enum == END in whirlpools[0].mode.
     {
-        auto           badEnum = payload;
-        const uint32_t endMode = static_cast<uint32_t>(WhirlpoolMode::END);
-        std::memcpy(badEnum.bytes.data() + drawBase + offsetof(WaterRenderBodyDraw, whirlpools) +
-                        offsetof(OceanWhirlpoolFeature, mode),
-                    &endMode, sizeof(endMode));
-        expectRejected(badEnum, "enum END");
+        expectRejected(cloneMutated([](WaterFrameSnapshot &s) { s.frame.draws[0].whirlpools[0].mode = WhirlpoolMode::END; }), "enum END");
     }
 
     // Count > MAX_OCEAN_WHIRLPOOLS.
     {
-        auto           badCount = payload;
-        const uint32_t overCap  = WaterStateLimits::MAX_OCEAN_WHIRLPOOLS + 1u;
-        std::memcpy(badCount.bytes.data() + drawBase + offsetof(WaterRenderBodyDraw, whirlpoolCount),
-                    &overCap, sizeof(overCap));
-        expectRejected(badCount, "whirlpoolCount > MAX");
+        expectRejected(
+            cloneMutated([](WaterFrameSnapshot &s) { s.frame.draws[0].whirlpoolCount = WaterStateLimits::MAX_OCEAN_WHIRLPOOLS + 1u; }),
+            "whirlpoolCount > MAX");
     }
 
     // Invalid radii (coreRadius >= seamRadius).
     {
-        auto        badRadii = payload;
-        const float tooBig   = 30.f;
-        std::memcpy(badRadii.bytes.data() + drawBase + offsetof(WaterRenderBodyDraw, whirlpools) +
-                        offsetof(OceanWhirlpoolFeature, coreRadius),
-                    &tooBig, sizeof(tooBig));
-        expectRejected(badRadii, "invalid radii");
+        expectRejected(cloneMutated([](WaterFrameSnapshot &s) { s.frame.draws[0].whirlpools[0].coreRadius = 30.f; }), "invalid radii");
     }
 
     // Overlapping POLAR_FUNNEL seamRadius circles.
     {
-        auto        overlap = payload;
-        const float closeX  = 10.f;
-        std::memcpy(overlap.bytes.data() + drawBase + offsetof(WaterRenderBodyDraw, whirlpools) +
-                        sizeof(OceanWhirlpoolFeature) + offsetof(OceanWhirlpoolFeature, centerXZ),
-                    &closeX, sizeof(closeX));
-        expectRejected(overlap, "overlapping POLAR_FUNNEL");
+        expectRejected(cloneMutated([](WaterFrameSnapshot &s) { s.frame.draws[0].whirlpools[1].centerXZ.x = 10.f; }),
+                       "overlapping POLAR_FUNNEL");
     }
 }
 
@@ -561,13 +518,9 @@ TEST(WaterAnomalyRender, DebugViewBuildsOffscreenAnomalyCulledAndCpuSoftMeshletH
 
     WaterRenderFeature  feature(std::get<aurora::ShaderResources>(std::move(loaded)));
     AnomalyBuildContext ctx;
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Prepare(ctx)));
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnPrepare(ctx)));
 
-    aurora::SceneRenderStageContext stage{ctx.view};
-    stage.color            = {1, 0};
-    stage.depth            = {1, 1};
-    stage.extent           = {128, 128};
-    stage.temporalResponse = {1, 2};
+    const auto stage = MakeAnomalyStageContext(ctx.view, {128, 128});
 
     auto buildFrame = [&](const WaterRenderFrame &frame) {
         ctx.rasterPasses.clear();
@@ -575,7 +528,7 @@ TEST(WaterAnomalyRender, DebugViewBuildsOffscreenAnomalyCulledAndCpuSoftMeshletH
         ctx.uploads.clear();
         const auto enc = EncodeWaterFrame(frame, {0, 1});
         EXPECT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(enc));
-        const auto res = feature.Build(ctx, stage, std::get<aurora::FrameExtensionPayload>(enc));
+        const auto res = feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, std::get<aurora::FrameExtensionPayload>(enc));
         EXPECT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(res));
     };
 
@@ -661,13 +614,9 @@ TEST(WaterAnomalyRender, PlungingRibbonObbHolePunchAndDyingRibbonGuard)
 
     WaterRenderFeature  feature(std::get<aurora::ShaderResources>(std::move(loaded)));
     AnomalyBuildContext ctx;
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Prepare(ctx)));
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnPrepare(ctx)));
 
-    aurora::SceneRenderStageContext stage{ctx.view};
-    stage.color            = {1, 0};
-    stage.depth            = {1, 1};
-    stage.extent           = {128, 128};
-    stage.temporalResponse = {1, 2};
+    const auto stage = MakeAnomalyStageContext(ctx.view, {128, 128});
 
     auto buildFrame = [&](const WaterRenderFrame &frame) {
         ctx.rasterPasses.clear();
@@ -676,7 +625,7 @@ TEST(WaterAnomalyRender, PlungingRibbonObbHolePunchAndDyingRibbonGuard)
         ctx.uniformUploads.clear();
         const auto enc = EncodeWaterFrame(frame, {0, 1});
         ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(enc));
-        const auto res = feature.Build(ctx, stage, std::get<aurora::FrameExtensionPayload>(enc));
+        const auto res = feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, std::get<aurora::FrameExtensionPayload>(enc));
         ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(res));
     };
 
@@ -774,13 +723,9 @@ TEST(WaterAnomalyRender, TemplateMeshesSelectAllFourUint16SafeLodTiers)
 
     WaterRenderFeature  feature(std::get<aurora::ShaderResources>(std::move(loaded)));
     AnomalyBuildContext ctx;
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Prepare(ctx)));
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnPrepare(ctx)));
 
-    aurora::SceneRenderStageContext stage{ctx.view};
-    stage.color            = {1, 0};
-    stage.depth            = {1, 1};
-    stage.extent           = {128, 128};
-    stage.temporalResponse = {1, 2};
+    const auto stage = MakeAnomalyStageContext(ctx.view, {128, 128});
 
     auto captureAnomalyDraw = [&](const std::vector<OceanWhirlpoolFeature>    &wps,
                                   const std::vector<OceanBreakingWaveFeature> &bws,
@@ -794,7 +739,7 @@ TEST(WaterAnomalyRender, TemplateMeshesSelectAllFourUint16SafeLodTiers)
         const auto enc = EncodeWaterFrame(MakeAnomalyOceanFrame(wps, bws, WaterDebugView::NONE), {0, 1});
         if (!std::holds_alternative<aurora::FrameExtensionPayload>(enc))
             return false;
-        const auto res = feature.Build(ctx, stage, std::get<aurora::FrameExtensionPayload>(enc));
+        const auto res = feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, std::get<aurora::FrameExtensionPayload>(enc));
         if (!std::holds_alternative<aurora::FrameOperationComplete>(res))
             return false;
         const auto *depthPass = FindRasterPass(ctx, "water.depth");
@@ -855,7 +800,7 @@ TEST(WaterAnomalyRender, TemplateMeshesSelectAllFourUint16SafeLodTiers)
     aurora::ShaderCompilerFactory::Get().Register(previous);
 }
 
-TEST(WaterAnomalyRender, PayloadValidationRejectsBadBoolBytesInSyncFlagsTailAnomaliesAndGeometrySummary)
+TEST(WaterAnomalyRender, PayloadValidationRejectsInvalidBreakingWavesGeometryAndExtras)
 {
     auto frame = MakeAnomalyOceanFrame(
         {MakeRenderWhirlpool({0.f, 0.f}, WhirlpoolMode::POLAR_FUNNEL, 32.f)},
@@ -867,103 +812,50 @@ TEST(WaterAnomalyRender, PayloadValidationRejectsBadBoolBytesInSyncFlagsTailAnom
     const auto encoded = EncodeWaterFrame(frame, {0, 1});
     ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(encoded));
     const auto &payload = std::get<aurora::FrameExtensionPayload>(encoded);
-    ASSERT_TRUE(std::holds_alternative<WaterPayloadGeometrySummary>(InspectWaterPayloadGeometry(payload)));
+    ASSERT_TRUE(payload.bytes.empty());
+    const auto *snap = aurora::CastExtensionSnapshot<WaterFrameSnapshot>(payload.snapshot);
+    ASSERT_NE(snap, nullptr);
 
     WaterRenderFeature feature;
-    const size_t       drawBase = sizeof(AnomalyWireHeaderView) + offsetof(AnomalyWireDrawRecordView, draw);
 
     auto expectFullRejected = [&](const aurora::FrameExtensionPayload &bad, const char *label) {
         EXPECT_TRUE(feature.Validate(bad).has_value()) << label;
-        EXPECT_TRUE(std::holds_alternative<aurora::RendererError>(DecodeWaterPayload(bad))) << label;
         EXPECT_TRUE(std::holds_alternative<aurora::RendererError>(DecodeWaterRenderFrame(bad))) << label;
     };
-
-    // Bad bool bytes in WaterRenderBodyDraw sync flags and inactive tail anomaly slots.
-    {
-        auto badSyncable = payload;
-        const uint8_t invalid = 2u;
-        std::memcpy(badSyncable.bytes.data() + drawBase + offsetof(WaterRenderBodyDraw, syncable), &invalid, sizeof(invalid));
-        expectFullRejected(badSyncable, "syncable = 2");
-    }
-    {
-        auto badTimeInt = payload;
-        const uint8_t invalid = 2u;
-        std::memcpy(badTimeInt.bytes.data() + drawBase + offsetof(WaterRenderBodyDraw, hasTimeIntegration), &invalid, sizeof(invalid));
-        expectFullRejected(badTimeInt, "hasTimeIntegration = 2");
-    }
-    {
-        auto badTailWp = payload;
-        const uint8_t invalid = 2u;
-        std::memcpy(badTailWp.bytes.data() + drawBase + offsetof(WaterRenderBodyDraw, whirlpools) +
-                        sizeof(OceanWhirlpoolFeature) + offsetof(OceanWhirlpoolFeature, enabled),
-                    &invalid, sizeof(invalid));
-        expectFullRejected(badTailWp, "whirlpools[1].enabled = 2");
-    }
-    {
-        auto badTailBw = payload;
-        const uint8_t invalid = 2u;
-        std::memcpy(badTailBw.bytes.data() + drawBase + offsetof(WaterRenderBodyDraw, breakingWaves) +
-                        2u * sizeof(OceanBreakingWaveFeature) + offsetof(OceanBreakingWaveFeature, enabled),
-                    &invalid, sizeof(invalid));
-        expectFullRejected(badTailBw, "breakingWaves[2].enabled = 2");
-    }
-
-    // InspectWaterPayloadGeometry rejects invalid header flags, geometry bools, END enum, and non-finite floats.
-    auto expectGeomRejected = [&](const aurora::FrameExtensionPayload &bad, const char *label) {
-        EXPECT_TRUE(std::holds_alternative<aurora::RendererError>(InspectWaterPayloadGeometry(bad))) << label;
+    auto cloneMutated = [&](auto &&mutator) {
+        auto copy = payload;
+        auto s    = std::make_shared<WaterFrameSnapshot>(*snap);
+        mutator(*s);
+        copy.snapshot = std::move(s);
+        return copy;
     };
-    {
-        auto badHasSource = payload;
-        const uint32_t badFlag = 2u;
-        std::memcpy(badHasSource.bytes.data() + offsetof(AnomalyWireHeaderView, hasSource), &badFlag, sizeof(badFlag));
-        expectGeomRejected(badHasSource, "header.hasSource = 2");
-    }
-    {
-        auto badSyncClock = payload;
-        const uint32_t badFlag = 2u;
-        std::memcpy(badSyncClock.bytes.data() + offsetof(AnomalyWireHeaderView, synchronizedClock), &badFlag, sizeof(badFlag));
-        expectGeomRejected(badSyncClock, "header.synchronizedClock = 2");
-    }
-    {
-        auto badFollow = payload;
-        const uint8_t invalid = 2u;
-        std::memcpy(badFollow.bytes.data() + drawBase + offsetof(WaterRenderBodyDraw, geometry) +
-                        offsetof(WaterGeometryRenderDesc, followCamera),
-                    &invalid, sizeof(invalid));
-        expectGeomRejected(badFollow, "geometry.followCamera = 2");
-    }
-    {
-        auto badDoubleSided = payload;
-        const uint8_t invalid = 2u;
-        std::memcpy(badDoubleSided.bytes.data() + drawBase + offsetof(WaterRenderBodyDraw, geometry) +
-                        offsetof(WaterGeometryRenderDesc, doubleSided),
-                    &invalid, sizeof(invalid));
-        expectGeomRejected(badDoubleSided, "geometry.doubleSided = 2");
-    }
-    {
-        auto badGeomType = payload;
-        const uint32_t endType = static_cast<uint32_t>(WaterGeometryType::END);
-        std::memcpy(badGeomType.bytes.data() + drawBase + offsetof(WaterRenderBodyDraw, geometry) +
-                        offsetof(WaterGeometryRenderDesc, type),
-                    &endType, sizeof(endType));
-        expectGeomRejected(badGeomType, "geometry.type = END");
-    }
-    {
-        auto badExtent = payload;
-        const float nanVal = std::numeric_limits<float>::quiet_NaN();
-        std::memcpy(badExtent.bytes.data() + drawBase + offsetof(WaterRenderBodyDraw, geometry) +
-                        offsetof(WaterGeometryRenderDesc, extentX),
-                    &nanVal, sizeof(nanVal));
-        expectGeomRejected(badExtent, "geometry.extentX = NaN");
-    }
-    {
-        auto badElev = payload;
-        const float infVal = std::numeric_limits<float>::infinity();
-        std::memcpy(badElev.bytes.data() + drawBase + offsetof(WaterRenderBodyDraw, geometry) +
-                        offsetof(WaterGeometryRenderDesc, elevation),
-                    &infVal, sizeof(infVal));
-        expectGeomRejected(badElev, "geometry.elevation = Inf");
-    }
+
+    // Invalid geometry enum and non-finite geometry values rejected.
+    expectFullRejected(cloneMutated([](WaterFrameSnapshot &s) { s.frame.draws[0].geometry.type = WaterGeometryType::END; }),
+                       "geometry.type = END");
+    expectFullRejected(cloneMutated([](WaterFrameSnapshot &s) {
+                           s.frame.draws[0].geometry.extentX = std::numeric_limits<float>::quiet_NaN();
+                       }),
+                       "geometry.extentX = NaN");
+    expectFullRejected(cloneMutated([](WaterFrameSnapshot &s) {
+                           s.frame.draws[0].geometry.elevation = std::numeric_limits<float>::infinity();
+                       }),
+                       "geometry.elevation = Inf");
+
+    // Invalid breaking wave mode, count, and waveHeight rejected.
+    expectFullRejected(cloneMutated([](WaterFrameSnapshot &s) { s.frame.draws[0].breakingWaves[0].mode = BreakingWaveMode::END; }),
+                       "breakingWaves[0].mode = END");
+    expectFullRejected(cloneMutated([](WaterFrameSnapshot &s) {
+                           s.frame.draws[0].breakingWaveCount = WaterStateLimits::MAX_OCEAN_BREAKING_WAVES + 1u;
+                       }),
+                       "breakingWaveCount > MAX");
+    expectFullRejected(cloneMutated([](WaterFrameSnapshot &s) { s.frame.draws[0].breakingWaves[0].waveHeight = 0.f; }),
+                       "breakingWaves[0].waveHeight = 0");
+
+    // Out-of-range flowResourceIndex and drawExtras mismatch rejected.
+    expectFullRejected(cloneMutated([](WaterFrameSnapshot &s) { s.drawExtras[0].flowResourceIndex = 0u; }),
+                       "out-of-range flowResourceIndex");
+    expectFullRejected(cloneMutated([](WaterFrameSnapshot &s) { s.drawExtras.clear(); }), "drawExtras size mismatch");
 }
 
 TEST(WaterAnomalyRender, SimpleMeshOceanWithPolarFunnelMaintainsHoleAndDrawConsistency)
@@ -1014,14 +906,10 @@ TEST(WaterAnomalyRender, SimpleMeshOceanWithPolarFunnelMaintainsHoleAndDrawConsi
 
     WaterRenderFeature  feature(std::get<aurora::ShaderResources>(std::move(loaded)));
     AnomalyBuildContext ctx;
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Prepare(ctx)));
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnPrepare(ctx)));
     ctx.SetCamera({0.f, 60.f, -40.f}, {0.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, 1.0f, 0.2f, 600.f);
 
-    aurora::SceneRenderStageContext stage{ctx.view};
-    stage.color            = {1, 0};
-    stage.depth            = {1, 1};
-    stage.extent           = {128, 128};
-    stage.temporalResponse = {1, 2};
+    const auto stage = MakeAnomalyStageContext(ctx.view, {128, 128});
 
     auto readVec4 = [&](const aurora::FrameRasterPass &pass, const MemberLoc &loc) -> std::array<float, 4> {
         std::array<float, 4> out{};
@@ -1050,7 +938,7 @@ TEST(WaterAnomalyRender, SimpleMeshOceanWithPolarFunnelMaintainsHoleAndDrawConsi
         const auto enc = EncodeWaterFrame(MakeAnomalyOceanFrame({wp}, {}, WaterDebugView::NONE), {0, 1});
         ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(enc));
         ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(
-            feature.Build(ctx, stage, std::get<aurora::FrameExtensionPayload>(enc))));
+            feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, std::get<aurora::FrameExtensionPayload>(enc))));
     }
     const auto *infPass = FindRasterPass(ctx, "water.depth");
     ASSERT_NE(infPass, nullptr);
@@ -1078,7 +966,7 @@ TEST(WaterAnomalyRender, SimpleMeshOceanWithPolarFunnelMaintainsHoleAndDrawConsi
     const auto simpleEnc = EncodeWaterFrame(simpleFrame, {0, 1});
     ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(simpleEnc));
     ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(
-        feature.Build(ctx, stage, std::get<aurora::FrameExtensionPayload>(simpleEnc))));
+        feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, std::get<aurora::FrameExtensionPayload>(simpleEnc))));
 
     const auto *simplePass = FindRasterPass(ctx, "water.depth");
     ASSERT_NE(simplePass, nullptr);
@@ -1110,14 +998,10 @@ TEST(WaterAnomalyRender, OceanOctreeCacheKeyInvalidatesWhenNonFollowCameraCenter
     ctx.supportPersistentBuffers = true;
     ctx.supportComputeMeshlets   = true;
     ctx.prepared->extensions.push_back(aurora::FrameExtensionPayload{.conservativeRasterVisibility = true});
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Prepare(ctx)));
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnPrepare(ctx)));
     ctx.SetCamera({0.f, 80.f, -80.f}, {200.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, 1.2f, 0.2f, 2000.f);
 
-    aurora::SceneRenderStageContext stage{ctx.view};
-    stage.color            = {1, 0};
-    stage.depth            = {1, 1};
-    stage.extent           = {256, 256};
-    stage.temporalResponse = {1, 2};
+    const auto stage = MakeAnomalyStageContext(ctx.view, {256, 256});
 
     auto makeNonFollowOceanFrame = [&](const Vector3 &bMin, const Vector3 &bMax) {
         OceanBodyParams params;
@@ -1163,11 +1047,13 @@ TEST(WaterAnomalyRender, OceanOctreeCacheKeyInvalidatesWhenNonFollowCameraCenter
     // Frame 1: centerOffset = {0, 0, 0}.
     const auto enc1 = EncodeWaterFrame(makeNonFollowOceanFrame({-256.f, -50.f, -256.f}, {256.f, 50.f, 256.f}), {0, 1});
     ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(enc1));
-    ctx.prepared->extensions = {aurora::FrameExtensionPayload{.conservativeRasterVisibility = true},
-                                std::get<aurora::FrameExtensionPayload>(enc1)};
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Prepare(ctx)));
+    ctx.prepared->packetSequence = 1u;
+    ctx.prepared->extensions     = {aurora::FrameExtensionPayload{.conservativeRasterVisibility = true},
+                                    std::get<aurora::FrameExtensionPayload>(enc1)};
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnPrepare(ctx)));
     ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(
-        feature.Build(ctx, stage, std::get<aurora::FrameExtensionPayload>(enc1))));
+        feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, std::get<aurora::FrameExtensionPayload>(enc1))));
+    feature.OnFrameCommitted(1u);
     const auto meanX1 = computeUploadedSeedMeanX();
     ASSERT_TRUE(meanX1.has_value());
 
@@ -1178,11 +1064,13 @@ TEST(WaterAnomalyRender, OceanOctreeCacheKeyInvalidatesWhenNonFollowCameraCenter
     ctx.bufferCopies = 0u;
     const auto enc2 = EncodeWaterFrame(makeNonFollowOceanFrame({244.f, -50.f, -256.f}, {756.f, 50.f, 256.f}), {0, 1});
     ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(enc2));
-    ctx.prepared->extensions = {aurora::FrameExtensionPayload{.conservativeRasterVisibility = true},
-                                std::get<aurora::FrameExtensionPayload>(enc2)};
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Prepare(ctx)));
+    ctx.prepared->packetSequence = 2u;
+    ctx.prepared->extensions     = {aurora::FrameExtensionPayload{.conservativeRasterVisibility = true},
+                                    std::get<aurora::FrameExtensionPayload>(enc2)};
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnPrepare(ctx)));
     ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(
-        feature.Build(ctx, stage, std::get<aurora::FrameExtensionPayload>(enc2))));
+        feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, std::get<aurora::FrameExtensionPayload>(enc2))));
+    feature.OnFrameCommitted(2u);
     EXPECT_GE(ctx.bufferCopies, 1u);
     const auto meanX2 = computeUploadedSeedMeanX();
     ASSERT_TRUE(meanX2.has_value());
@@ -1192,9 +1080,11 @@ TEST(WaterAnomalyRender, OceanOctreeCacheKeyInvalidatesWhenNonFollowCameraCenter
     ctx.uploads.clear();
     ctx.uploadPayloads.clear();
     ctx.copiedPayloads.clear();
-    ctx.bufferCopies = 0u;
+    ctx.bufferCopies             = 0u;
+    ctx.prepared->packetSequence = 3u;
     ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(
-        feature.Build(ctx, stage, std::get<aurora::FrameExtensionPayload>(enc2))));
+        feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, std::get<aurora::FrameExtensionPayload>(enc2))));
+    feature.OnFrameCommitted(3u);
     EXPECT_EQ(ctx.bufferCopies, 0u);
     EXPECT_TRUE(ctx.uploads.empty());
 

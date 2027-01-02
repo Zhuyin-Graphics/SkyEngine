@@ -1,9 +1,71 @@
-#include <aurora/pipeline/SceneMedium.h>
+#include <aurora/renderer/SceneMedium.h>
+
+#include <aurora/renderer/IRenderStageContributor.h>
 
 #include <algorithm>
 #include <cmath>
 
 namespace sky::aurora {
+    const ISceneMediumProvider *AsSceneMediumProvider(const IRenderStageContributor &contributor) noexcept
+    {
+        return static_cast<const ISceneMediumProvider *>(contributor.QueryExtensionInterface(SCENE_MEDIUM_PROVIDER_INTERFACE));
+    }
+
+    ScenePrimaryDirectionalLight ResolvePrimaryDirectionalLight(const PreparedViewData &view, const SceneHeightFog *medium) noexcept
+    {
+        const auto isFiniteVec3 = [](const Vector3 &v) noexcept { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
+        for (const auto &entry : view.lights) {
+            const auto &light = entry.light;
+            if (light.kind != RenderLightKind::DIRECTIONAL || !std::isfinite(light.intensity) || light.intensity <= 0.f) {
+                continue;
+            }
+            if (!isFiniteVec3(light.direction)) {
+                continue;
+            }
+            const double dx  = -static_cast<double>(light.direction.x);
+            const double dy  = -static_cast<double>(light.direction.y);
+            const double dz  = -static_cast<double>(light.direction.z);
+            const double len = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (!std::isfinite(len) || len <= 1e-4) {
+                continue;
+            }
+            ScenePrimaryDirectionalLight result{};
+            result.directionToLight = {static_cast<float>(dx / len), static_cast<float>(dy / len), static_cast<float>(dz / len)};
+            result.color            = isFiniteVec3(light.color) ? light.color : Vector3{1.f, 1.f, 1.f};
+            const float scale       = (light.unit == RenderLightUnit::PHOTOMETRIC) ? (1.f / PHYSICAL_LUMINANCE_SCALE) : 1.f;
+            result.intensity        = std::max(0.f, light.intensity * scale);
+            result.valid            = true;
+            return result;
+        }
+        if (medium != nullptr && isFiniteVec3(medium->volume.sunDirection)) {
+            const double dx  = static_cast<double>(medium->volume.sunDirection.x);
+            const double dy  = static_cast<double>(medium->volume.sunDirection.y);
+            const double dz  = static_cast<double>(medium->volume.sunDirection.z);
+            const double len = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (std::isfinite(len) && len > 1e-4) {
+                ScenePrimaryDirectionalLight result{};
+                result.directionToLight = {static_cast<float>(dx / len), static_cast<float>(dy / len), static_cast<float>(dz / len)};
+                result.valid            = true;
+                const Vector3 &r        = medium->volume.sunRadiance;
+                if (isFiniteVec3(r)) {
+                    const float peak = std::max({r.x, r.y, r.z});
+                    if (std::isfinite(peak) && peak > 1e-4f) {
+                        result.color     = {r.x / peak, r.y / peak, r.z / peak};
+                        result.intensity = peak;
+                    } else {
+                        result.color     = {1.f, 1.f, 1.f};
+                        result.intensity = 0.f;
+                    }
+                } else {
+                    result.color     = {1.f, 1.f, 1.f};
+                    result.intensity = 0.f;
+                }
+                return result;
+            }
+        }
+        return ScenePrimaryDirectionalLight{};
+    }
+
     PackedSceneMedium PackSceneMedium(const SceneHeightFog &f)
     {
         const auto       &v = f.volume;
@@ -24,7 +86,7 @@ namespace sky::aurora {
         packed[SCENE_MEDIUM_CLOUD_COLOR_SLOT]      = {v.cloudColor.x, v.cloudColor.y, v.cloudColor.z, f.directionalStartDistance};
         packed[SCENE_MEDIUM_SKY_RADIANCE_SLOT]     = {v.skyRadiance.x, v.skyRadiance.y, v.skyRadiance.z, v.atmosphereMultipleScattering ? 1.f : 0.f};
         packed[SCENE_MEDIUM_LIGHTING_CACHE_SLOT]   = {v.cachedLighting ? 1.f : 0.f, v.lightingCacheOrigin.x, v.lightingCacheOrigin.y,
-                                                    v.lightingCacheOrigin.z};
+                                                      v.lightingCacheOrigin.z};
         return packed;
     }
 

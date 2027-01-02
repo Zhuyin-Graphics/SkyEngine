@@ -4,7 +4,6 @@
 #include "MeshRendererBackend.h"
 #include "RibbonRendererBackend.h"
 #include "SpriteRendererBackend.h"
-#include <aurora/pipeline/SceneBlackboard.h>
 #include <particle/ParticleState.h>
 #include <particle/render/ParticleRenderPayload.h>
 
@@ -47,11 +46,6 @@ namespace sky::particle {
         if (payload.feature != GetName())
             return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, "Invalid particle render payload"};
         return ValidateParticleRenderPayload(payload);
-    }
-
-    aurora::FrameOperationResult ParticleRenderFeature::Prepare(aurora::FrameFeaturePrepareContext &context)
-    {
-        return OnPrepare(context);
     }
 
     aurora::FrameOperationResult ParticleRenderFeature::OnPrepare(aurora::FrameFeaturePrepareContext &context)
@@ -111,11 +105,11 @@ namespace sky::particle {
             std::holds_alternative<aurora::FrameError>(simRes))
             return simRes;
 
-        if (auto *bb = aurora::BlackboardFromStageContext(viewStage)) {
-            auto existing = bb->GetSlot<ViewStageState>(kParticleViewStageSlotId);
+        if (viewStage.slots != nullptr) {
+            auto existing = viewStage.GetSlot<ViewStageState>(kParticleViewStageSlotId);
             auto next     = existing ? std::make_shared<ViewStageState>(*existing) : std::make_shared<ViewStageState>();
             next->batches.push_back({&payload, std::move(gpuRecords), std::move(gpuBindings)});
-            bb->SetSlot(kParticleViewStageSlotId, std::move(next));
+            viewStage.SetSlot(kParticleViewStageSlotId, std::move(next));
         }
         return aurora::FrameOperationComplete{};
     }
@@ -211,15 +205,12 @@ namespace sky::particle {
 
         // 2. GPU-simulated emitters: consume precomputed PRE_VIEW_COMPUTE batch (or run on demand for standalone callers).
         const ViewStageState::PayloadBatch   *precomputedBatch = nullptr;
-        std::shared_ptr<const ViewStageState> stageState;
-        if (const auto *bb = aurora::BlackboardFromStageContext(viewStage)) {
-            stageState = bb->GetSlot<ViewStageState>(kParticleViewStageSlotId);
-            if (stageState) {
-                for (const auto &batch : stageState->batches) {
-                    if (batch.payload == &payload) {
-                        precomputedBatch = &batch;
-                        break;
-                    }
+        std::shared_ptr<const ViewStageState> stageState       = viewStage.GetSlot<ViewStageState>(kParticleViewStageSlotId);
+        if (stageState) {
+            for (const auto &batch : stageState->batches) {
+                if (batch.payload == &payload) {
+                    precomputedBatch = &batch;
+                    break;
                 }
             }
         }
@@ -272,26 +263,6 @@ namespace sky::particle {
         if (stage == aurora::RenderStage::TRANSPARENT)
             return BuildTransparentStage(context, viewStage, payload);
         return aurora::FrameOperationComplete{};
-    }
-
-    aurora::FrameOperationResult ParticleRenderFeature::Build(aurora::FrameGraphBuildContext        &context,
-                                                              const aurora::SceneRenderStageContext &stage,
-                                                              const aurora::FrameExtensionPayload   &payload)
-    {
-        const aurora::SceneStageViewContext viewStage{
-            .view                  = stage.view,
-            .color                 = stage.color,
-            .depth                 = stage.depth,
-            .stableDepth           = stage.depth,
-            .temporalResponse      = stage.temporalResponse,
-            .extent                = stage.extent,
-            .reverseDepth          = stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE,
-            .blackboard            = stage.blackboard,
-            .preExposure           = stage.preExposure,
-            .invPreExposure        = stage.invPreExposure,
-            .sceneMediumPassActive = stage.sceneMediumPassActive,
-        };
-        return BuildTransparentStage(context, viewStage, payload);
     }
 
     void ParticleRenderFeature::OnFrameCommitted(uint64_t sequence)

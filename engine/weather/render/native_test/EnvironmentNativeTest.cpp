@@ -8,11 +8,11 @@
 #include "TsaaPass.h"
 #include <algorithm>
 #include <array>
-#include <aurora/pipeline/SceneBlackboard.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <aurora/renderer/RendererHost.h>
 #include <aurora/renderer/RendererProvider.h>
+#include <aurora/renderer/SceneMedium.h>
 #include <aurora/rhi/Instance.h>
 #include <aurora/shader/ShaderCacheHost.h>
 #include <aurora/shader/ShaderCacheService.h>
@@ -96,11 +96,15 @@ namespace {
 
     WeatherNativeTestEnvironment *WeatherNativeTestEnvironment::active = nullptr;
 
-    class TsaaStableSkyProbe final : public ISceneRenderExtension {
+    class TsaaStableSkyProbe final : public IRenderStageContributor {
     public:
         Name GetName() const override
         {
             return Name("test.tsaa.stable-sky");
+        }
+        RenderStageMask GetStageMask() const override
+        {
+            return StageBit(RenderStage::SKY_AND_MEDIUM);
         }
         bool RequiresDepth() const override
         {
@@ -115,7 +119,7 @@ namespace {
             return payload.bytes.empty() ? std::nullopt
                                          : std::optional{RendererError{RendererErrorCode::INVALID_ARGUMENT, "Unexpected sky probe data"}};
         }
-        FrameOperationResult Prepare(FrameFeaturePrepareContext &context) override
+        FrameOperationResult OnPrepare(FrameFeaturePrepareContext &context) override
         {
             if (shader.IsValid())
                 return FrameOperationComplete{};
@@ -140,8 +144,13 @@ float4 FSMain(float4 position : SV_Position) : SV_Target {
             shader = std::get<ShaderHandle>(created);
             return FrameOperationComplete{};
         }
-        FrameOperationResult Build(FrameGraphBuildContext &context, const SceneRenderStageContext &stage, const FrameExtensionPayload &) override
+        FrameOperationResult OnBuildStage(RenderStage                  stageKind,
+                                          FrameGraphBuildContext      &context,
+                                          const SceneStageViewContext &stage,
+                                          const FrameExtensionPayload &) override
         {
+            if (stageKind != RenderStage::SKY_AND_MEDIUM)
+                return FrameOperationComplete{};
             const auto target = context.GetOutput(stage.view.view.output);
             if (!target || !shader.IsValid())
                 return FrameError{FrameErrorCode::INVALID_STATE, "Stable sky probe output unavailable"};
@@ -190,7 +199,7 @@ float4 FSMain(float4 position : SV_Position) : SV_Target {
         return payload;
     }
 
-    class MediumLightingProbe final : public ISceneRenderExtension {
+    class MediumLightingProbe final : public IRenderStageContributor {
     public:
         Name GetName() const override
         {
@@ -199,6 +208,10 @@ float4 FSMain(float4 position : SV_Position) : SV_Target {
         uint32_t GetOrder() const override
         {
             return UINT32_MAX;
+        }
+        RenderStageMask GetStageMask() const override
+        {
+            return StageBit(RenderStage::SKY_AND_MEDIUM);
         }
         bool RequiresDepth() const override
         {
@@ -210,7 +223,7 @@ float4 FSMain(float4 position : SV_Position) : SV_Target {
                 return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid medium lighting test probe"};
             return {};
         }
-        FrameOperationResult Prepare(FrameFeaturePrepareContext &context) override
+        FrameOperationResult OnPrepare(FrameFeaturePrepareContext &context) override
         {
             if (shader.IsValid())
                 return FrameOperationComplete{};
@@ -308,11 +321,14 @@ float4 FSMain(float4 position : SV_Position) : SV_Target {
             shader = std::get<ShaderHandle>(created);
             return FrameOperationComplete{};
         }
-        FrameOperationResult
-        Build(FrameGraphBuildContext &context, const SceneRenderStageContext &stage, const FrameExtensionPayload &payload) override
+        FrameOperationResult OnBuildStage(RenderStage                  stageKind,
+                                          FrameGraphBuildContext      &context,
+                                          const SceneStageViewContext &stage,
+                                          const FrameExtensionPayload &payload) override
         {
-            const auto *bb = BlackboardFromStageContext(stage);
-            if (!bb || !bb->medium || payload.bytes.size() != sizeof(MediumLightingProbeInput))
+            if (stageKind != RenderStage::SKY_AND_MEDIUM)
+                return FrameOperationComplete{};
+            if (!stage.medium.medium || payload.bytes.size() != sizeof(MediumLightingProbeInput))
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Medium lighting test probe requires a medium"};
             MediumLightingProbeInput input;
             std::memcpy(&input, payload.bytes.data(), sizeof(input));
@@ -323,22 +339,22 @@ float4 FSMain(float4 position : SV_Position) : SV_Target {
             params.display.y = input.opticalView.y;
             params.display.w = input.opticalView.z;
             if (input.mode % 16 == 13)
-                params.camera = {bb->medium->volume.cachedLighting ? 1.f : 0.f, float(bb->mediumQuality.resolutionDivisor),
-                                 bb->mediumQuality.opticalDepthTolerance, 1.f};
+                params.camera = {stage.medium.medium->volume.cachedLighting ? 1.f : 0.f, float(stage.medium.quality.resolutionDivisor),
+                                 stage.medium.quality.opticalDepthTolerance, 1.f};
             if (input.mode < 16)
                 params.camera.w *= stage.preExposure;
-            const auto packed = PackSceneMedium(*bb->medium);
+            const auto packed = PackSceneMedium(*stage.medium.medium);
             std::copy(packed.begin(), packed.end(), params.medium);
             PassResourceBindings bindings(shared::GetSceneSkyProbePassReflection());
             if (auto result = bindings.UniformData(shared::SceneSkyProbePassBindings::gSkyProbe, params); std::holds_alternative<FrameError>(result))
                 return result;
-            if (auto result = bindings.Image(shared::SceneSkyProbePassBindings::gSkyMultipleScattering, bb->mediumLighting.atmosphereIncident);
+            if (auto result = bindings.Image(shared::SceneSkyProbePassBindings::gSkyMultipleScattering, stage.medium.lighting.atmosphereIncident);
                 std::holds_alternative<FrameError>(result))
                 return result;
             for (const auto [slot, image] :
-                 {std::pair{shared::SceneSkyProbePassBindings::gSkyTransmittance, bb->mediumLighting.transmittance},
-                  std::pair{shared::SceneSkyProbePassBindings::gSkyCloudOpticalDepth, bb->mediumLighting.cloudOpticalDepth},
-                  std::pair{shared::SceneSkyProbePassBindings::gSkyCloudScattering, bb->mediumLighting.cloudScattering}}) {
+                 {std::pair{shared::SceneSkyProbePassBindings::gSkyTransmittance, stage.medium.lighting.transmittance},
+                  std::pair{shared::SceneSkyProbePassBindings::gSkyCloudOpticalDepth, stage.medium.lighting.cloudOpticalDepth},
+                  std::pair{shared::SceneSkyProbePassBindings::gSkyCloudScattering, stage.medium.lighting.cloudScattering}}) {
                 if (auto result = bindings.Image(slot, image); std::holds_alternative<FrameError>(result))
                     return result;
             }

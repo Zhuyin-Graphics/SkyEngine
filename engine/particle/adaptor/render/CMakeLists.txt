@@ -1,6 +1,6 @@
 file(GLOB_RECURSE TEST_FILES test/*)
 
-# Pure L2/L3 particle render feature (zero Framework or Aurora.Adaptor.Static dependency).
+# Pure L2 particle render feature (zero Pipeline, Framework, or Aurora.Adaptor.Static dependency).
 sky_add_library(TARGET Particle.RenderFeature.Static STATIC
     SOURCES
         src/GpuParticleSimulator.cpp
@@ -28,7 +28,6 @@ sky_add_library(TARGET Particle.RenderFeature.Static STATIC
     LINK_LIBS
         Particle
         Aurora.Core.Static
-        Aurora.Pipeline.Static
 )
 
 # World-reading ParticleRenderSource consuming Aurora.WorldBridge.Interface (zero Aurora.Adaptor.Static).

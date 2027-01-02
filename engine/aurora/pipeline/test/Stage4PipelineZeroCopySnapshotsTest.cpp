@@ -90,16 +90,12 @@ namespace {
         std::shared_ptr<const ISceneExtensionSnapshot> snapshot;
     };
 
-    class MockStageContributor final : public ISceneRenderExtension, public IRenderStageContributor {
+    class MockStageContributor final : public IRenderStageContributor {
     public:
         explicit MockStageContributor(Name inName, RenderStageMask inStages) : name(inName), stages(inStages)
         {
         }
 
-        IRenderStageContributor *AsStageContributor() noexcept override
-        {
-            return this;
-        }
         Name GetName() const override
         {
             return name;
@@ -123,11 +119,6 @@ namespace {
         {
             return {};
         }
-        FrameOperationResult Build(FrameGraphBuildContext &, const SceneRenderStageContext &, const FrameExtensionPayload &) override
-        {
-            ++legacyBuildCalls;
-            return FrameOperationComplete{};
-        }
         FrameOperationResult OnBuildStage(RenderStage                  stage,
                                           FrameGraphBuildContext      &,
                                           const SceneStageViewContext &stageView,
@@ -150,7 +141,6 @@ namespace {
         bool                                        wantsAll         = false;
         std::set<std::pair<uint32_t, uint32_t>>     enabledViewports;
         std::optional<RenderStage>                  failOnStage;
-        uint32_t                                    legacyBuildCalls = 0u;
         std::vector<RecordedStageDispatch>          dispatches;
     };
 
@@ -623,7 +613,6 @@ TEST(Stage4PipelineZeroCopySnapshotsTest, StageContributorWantsBuildWithoutPaylo
     EXPECT_EQ(mock->dispatches[1].stage, RenderStage::OPAQUE);
     EXPECT_EQ(mock->dispatches[1].output, vpA);
     EXPECT_TRUE(mock->dispatches[1].payloadEmpty);
-    EXPECT_EQ(mock->legacyBuildCalls, 0u);
 
     // Viewport vpB has WantsBuildWithoutPayload(vpB) == false: zero dispatches when no payload matches vpB.
     mock->dispatches.clear();

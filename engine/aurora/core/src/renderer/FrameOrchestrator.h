@@ -198,6 +198,7 @@ namespace sky::aurora {
             std::vector<PendingImageStatistics>       statistics;
             std::vector<std::shared_ptr<OutputState>> offscreenOutputs;
             std::vector<FrameFeatureUse>              features;
+            std::vector<SceneExtensionUse>            sceneExtensions;
             std::shared_ptr<const void>               retainedOwners;
             FrameCpuTelemetry                         cpuTelemetry;
             Clock::time_point                         dispatchTime;

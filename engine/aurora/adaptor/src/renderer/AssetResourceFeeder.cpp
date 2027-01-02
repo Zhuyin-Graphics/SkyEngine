@@ -31,22 +31,60 @@ namespace sky::aurora {
             if (!mesh.IsValid() || mesh.lods.empty()) {
                 return nullptr;
             }
-            const RasterVertexAttribute *posAttr = nullptr;
+            const RasterVertexAttribute *posAttr    = nullptr;
+            const RasterVertexAttribute *normalAttr = nullptr;
+            const RasterVertexAttribute *uvAttr     = nullptr;
             for (const auto &attr : mesh.attributes) {
-                if (attr.semantic == "POSITION" && attr.semanticIndex == 0u && attr.format == Format::F_RGB32) {
+                if (!posAttr && attr.semantic == "POSITION" && attr.semanticIndex == 0u && attr.format == Format::F_RGB32) {
                     posAttr = &attr;
-                    break;
+                } else if (!normalAttr && attr.semantic == "NORMAL" && attr.semanticIndex == 0u && attr.format == Format::F_RGB32) {
+                    normalAttr = &attr;
+                } else if (!uvAttr && (attr.semantic == "TEXCOORD" || attr.semantic == "UV1") && attr.semanticIndex == 0u &&
+                           attr.format == Format::F_RG32) {
+                    uvAttr = &attr;
                 }
             }
             if (!posAttr || static_cast<size_t>(posAttr->offset) + sizeof(Vector3) > mesh.vertexStride) {
                 return nullptr;
             }
-            auto out = std::make_shared<CpuPickableGeometry>();
+            auto out    = std::make_shared<CpuPickableGeometry>();
             out->bounds = mesh.bounds;
             out->positions.resize(mesh.vertexCount);
             for (uint32_t v = 0; v < mesh.vertexCount; ++v) {
                 std::memcpy(&out->positions[v], mesh.vertexBytes.data() + static_cast<size_t>(v) * mesh.vertexStride + posAttr->offset,
                             sizeof(Vector3));
+            }
+            if (normalAttr && static_cast<size_t>(normalAttr->offset) + sizeof(Vector3) <= mesh.vertexStride) {
+                out->normals.resize(mesh.vertexCount);
+                bool allFinite = true;
+                for (uint32_t v = 0; v < mesh.vertexCount; ++v) {
+                    Vector3 n{};
+                    std::memcpy(&n, mesh.vertexBytes.data() + static_cast<size_t>(v) * mesh.vertexStride + normalAttr->offset, sizeof(Vector3));
+                    if (!std::isfinite(n.x) || !std::isfinite(n.y) || !std::isfinite(n.z)) {
+                        allFinite = false;
+                        break;
+                    }
+                    out->normals[v] = n;
+                }
+                if (!allFinite) {
+                    out->normals.clear();
+                }
+            }
+            if (uvAttr && static_cast<size_t>(uvAttr->offset) + sizeof(Vector2) <= mesh.vertexStride) {
+                out->uvs.resize(mesh.vertexCount);
+                bool allFinite = true;
+                for (uint32_t v = 0; v < mesh.vertexCount; ++v) {
+                    Vector2 uv{};
+                    std::memcpy(&uv, mesh.vertexBytes.data() + static_cast<size_t>(v) * mesh.vertexStride + uvAttr->offset, sizeof(Vector2));
+                    if (!std::isfinite(uv.x) || !std::isfinite(uv.y)) {
+                        allFinite = false;
+                        break;
+                    }
+                    out->uvs[v] = uv;
+                }
+                if (!allFinite) {
+                    out->uvs.clear();
+                }
             }
             const auto &lod0 = mesh.lods.front();
             out->indices.resize(lod0.indexCount);

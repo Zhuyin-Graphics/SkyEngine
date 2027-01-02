@@ -5,10 +5,12 @@
 
 #include "EnvironmentPayload.h"
 
+#include <aurora/renderer/SceneMedium.h>
 #include <cmath>
 #include <cstring>
 #include <gtest/gtest.h>
 #include <limits>
+#include <memory>
 
 #if __has_include(<weather/WeatherSession.h>) || __has_include(<framework/world/World.h>)
     #error Weather rendering must not inherit simulation host or World headers.
@@ -41,21 +43,56 @@ TEST(Environment, DiffuseSkyIsFiniteLinearAndDarkWithoutIncidentLight)
 
 TEST(Environment, FrozenPayloadRejectsMalformedFlagsAndInvalidValues)
 {
+    struct ForeignEnvironmentSnapshot final
+        : aurora::SceneExtensionSnapshot<ForeignEnvironmentSnapshot, aurora::MakeSceneExtensionTypeId("test.weather.ForeignSnapshot")> {
+        uint32_t dummy = 1u;
+    };
+
     EnvironmentSettings settings;
     settings.values.fog.extinction = 0.2f;
     auto encoded                   = EncodeEnvironment(settings, {0, 1}, std::numeric_limits<double>::max());
     ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(encoded));
     auto                     payload = std::get<aurora::FrameExtensionPayload>(encoded);
+    EXPECT_TRUE(payload.bytes.empty());
+    const auto *snap = aurora::CastExtensionSnapshot<EnvironmentFrameSnapshot>(payload.snapshot);
+    ASSERT_NE(snap, nullptr);
+
     EnvironmentRenderFeature feature;
     ASSERT_FALSE(feature.Validate(payload));
     settings.values.fog.extinction = 9.f;
     auto medium                    = feature.DescribeMedium(payload);
     EXPECT_FLOAT_EQ(std::get<std::optional<aurora::SceneHeightFog>>(medium)->extinction, 0.2f);
-    uint32_t invalid = 2;
-    std::memcpy(payload.bytes.data() + sizeof(uint32_t), &invalid, sizeof(invalid));
-    EXPECT_TRUE(feature.Validate(payload));
-    payload.bytes.pop_back();
-    EXPECT_TRUE(feature.Validate(payload));
+
+    // Non-empty wire bytes rejected.
+    {
+        auto withBytes = payload;
+        withBytes.bytes.push_back(0u);
+        EXPECT_TRUE(feature.Validate(withBytes));
+    }
+    // Null or foreign snapshot type rejected.
+    {
+        auto missing = payload;
+        missing.snapshot.reset();
+        EXPECT_TRUE(feature.Validate(missing));
+
+        auto foreign     = payload;
+        foreign.snapshot = std::make_shared<ForeignEnvironmentSnapshot>();
+        EXPECT_TRUE(feature.Validate(foreign));
+    }
+    // Malformed version and skyEnabled flag rejected.
+    {
+        auto badFlag        = payload;
+        auto mutated        = std::make_shared<EnvironmentFrameSnapshot>(*snap);
+        mutated->wire.skyEnabled = 2u;
+        badFlag.snapshot    = std::move(mutated);
+        EXPECT_TRUE(feature.Validate(badFlag));
+
+        auto badVer          = payload;
+        auto mutatedVer      = std::make_shared<EnvironmentFrameSnapshot>(*snap);
+        mutatedVer->wire.version = EnvironmentPayload::VERSION + 1u;
+        badVer.snapshot      = std::move(mutatedVer);
+        EXPECT_TRUE(feature.Validate(badVer));
+    }
     settings.values.clouds.coverage = std::numeric_limits<float>::quiet_NaN();
     EXPECT_TRUE(ValidateEnvironment(settings));
 }
@@ -135,10 +172,8 @@ TEST(Environment, HeightFogLightingControlsRoundTripAndValidate)
     EXPECT_EQ(packed[10].w, 1.f);
     EXPECT_EQ(packed[12].w, 8.f);
     EXPECT_EQ(packed[13].w, 250.f);
-    auto           malformed = std::get<aurora::FrameExtensionPayload>(encoded);
-    constexpr auto flagOffset =
-        offsetof(EnvironmentPayload, values) + offsetof(EnvironmentValues, physical) + offsetof(PhysicalEnvironmentSettings, volumetricFog);
-    std::memset(malformed.bytes.data() + flagOffset, 2, sizeof(bool));
+    auto malformed = std::get<aurora::FrameExtensionPayload>(encoded);
+    malformed.bytes.push_back(2u);
     EXPECT_TRUE(std::holds_alternative<aurora::RendererError>(DecodeEnvironment(malformed)));
     settings.values.fog.directionalExponent = std::numeric_limits<float>::quiet_NaN();
     EXPECT_TRUE(ValidateEnvironment(settings));
@@ -160,6 +195,9 @@ TEST(Environment, SourceStampAndClockSurviveEncodingAndMalformedFlagsFail)
     auto encoded               = EncodeEnvironment(frame, {0, 1});
     ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(encoded));
     auto       payload  = std::get<aurora::FrameExtensionPayload>(encoded);
+    EXPECT_TRUE(payload.bytes.empty());
+    const auto *snap    = aurora::CastExtensionSnapshot<EnvironmentFrameSnapshot>(payload.snapshot);
+    ASSERT_NE(snap, nullptr);
     const auto restored = std::get<EnvironmentFrame>(DecodeEnvironmentFrame(payload));
     ASSERT_TRUE(restored.source);
     EXPECT_EQ(restored.source->world, snapshot.stamp.world);
@@ -169,10 +207,25 @@ TEST(Environment, SourceStampAndClockSurviveEncodingAndMalformedFlagsFail)
     EXPECT_EQ(restored.source->clockRevision, 5u);
     EXPECT_DOUBLE_EQ(restored.animationSeconds, 7.0);
     EXPECT_TRUE(restored.weatherClock);
-    for (auto offset : {offsetof(EnvironmentPayload, hasSource), offsetof(EnvironmentPayload, weatherClock)}) {
-        auto     invalid = payload;
-        uint32_t flag    = 2;
-        std::memcpy(invalid.bytes.data() + offset, &flag, sizeof(flag));
+    {
+        auto invalid     = payload;
+        auto badHasSrc   = std::make_shared<EnvironmentFrameSnapshot>(*snap);
+        badHasSrc->wire.hasSource = 2u;
+        invalid.snapshot = std::move(badHasSrc);
+        EXPECT_TRUE(std::holds_alternative<aurora::RendererError>(DecodeEnvironmentFrame(invalid)));
+    }
+    {
+        auto invalid      = payload;
+        auto badClock     = std::make_shared<EnvironmentFrameSnapshot>(*snap);
+        badClock->wire.weatherClock = 2u;
+        invalid.snapshot  = std::move(badClock);
+        EXPECT_TRUE(std::holds_alternative<aurora::RendererError>(DecodeEnvironmentFrame(invalid)));
+    }
+    {
+        auto invalid      = payload;
+        auto danglingSrc  = std::make_shared<EnvironmentFrameSnapshot>(*snap);
+        danglingSrc->wire.hasSource = 0u;
+        invalid.snapshot  = std::move(danglingSrc);
         EXPECT_TRUE(std::holds_alternative<aurora::RendererError>(DecodeEnvironmentFrame(invalid)));
     }
     frame.source.reset();
@@ -206,13 +259,21 @@ TEST(Environment, PhysicalPayloadFreezesCoefficientsAndRejectsMalformedBudgets)
     const auto packed = aurora::PackSceneMedium(medium);
     EXPECT_FLOAT_EQ(packed[2].z, 32.f);
     EXPECT_FLOAT_EQ(packed[8].x, 10.f);
-    EnvironmentPayload wire;
-    std::memcpy(&wire, payload.bytes.data(), sizeof(wire));
-    wire.values.physical.steps = 97;
-    std::memcpy(payload.bytes.data(), &wire, sizeof(wire));
-    EXPECT_TRUE(feature.Validate(payload));
-    wire.values.physical.steps  = 8;
-    wire.celestial.sunDirection = {0, 0, 0};
-    std::memcpy(payload.bytes.data(), &wire, sizeof(wire));
-    EXPECT_TRUE(feature.Validate(payload));
+    const auto *snap = aurora::CastExtensionSnapshot<EnvironmentFrameSnapshot>(payload.snapshot);
+    ASSERT_NE(snap, nullptr);
+    {
+        auto badSteps        = payload;
+        auto mutated         = std::make_shared<EnvironmentFrameSnapshot>(*snap);
+        mutated->wire.values.physical.steps = 97u;
+        badSteps.snapshot    = std::move(mutated);
+        EXPECT_TRUE(feature.Validate(badSteps));
+    }
+    {
+        auto badSun          = payload;
+        auto mutated         = std::make_shared<EnvironmentFrameSnapshot>(*snap);
+        mutated->wire.values.physical.steps  = 8u;
+        mutated->wire.celestial.sunDirection = {0, 0, 0};
+        badSun.snapshot      = std::move(mutated);
+        EXPECT_TRUE(feature.Validate(badSun));
+    }
 }

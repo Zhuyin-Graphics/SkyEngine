@@ -15,7 +15,7 @@
 
 namespace sky::aurora {
     class IFrameGraphFeature;
-    class ISceneRenderExtension;
+    class IRenderStageContributor;
 
     enum class RenderLightKind : uint8_t { POINT, DIRECTIONAL, SPOT, END };
     struct RenderLightDesc {
@@ -318,9 +318,9 @@ namespace sky::aurora {
         RenderFeatureId id;
     };
     struct RegisterSceneExtension {
-        RenderFeatureId                        id;
-        RenderFeatureId                        scene;
-        std::shared_ptr<ISceneRenderExtension> extension;
+        RenderFeatureId                          id;
+        RenderFeatureId                          scene;
+        std::shared_ptr<IRenderStageContributor> extension;
     };
     struct RetireSceneExtension {
         RenderFeatureId id;

@@ -5,7 +5,6 @@
 
 #include "EnvironmentPass.h"
 
-#include <aurora/pipeline/SceneBlackboard.h>
 #include <aurora/renderer/IRenderFeature.h>
 #include <aurora/renderer/IRenderStageContributor.h>
 #include <aurora/renderer/SceneViewSettings.h>
@@ -324,24 +323,27 @@ TEST(WeatherPreExposureBlindTest, EnvironmentRenderFeaturePopulatesExposureAndRe
     view.view.cameraPosition = {0.f, 5.f, 0.f};
     view.view.depthMode      = aurora::RenderDepthMode::REVERSE;
 
-    // Case 1: Blackboard frameExposure drives gEnvironment.exposure; reduced volumes[] stay RGBA32_SFLOAT.
+    // Case 1: EV100 preExposure on SceneStageViewContext drives gEnvironment.exposure; reduced volumes[] stay RGBA32_SFLOAT.
     {
         aurora::SceneViewSettings vs{.hdr = 1u, .exposure = 15.f, .exposureMode = aurora::RenderExposureMode::EV100};
-        aurora::SceneBlackboard   bb{};
-        bb.hdr                             = true;
-        bb.extent                          = {64u, 48u};
-        bb.target                          = ctx.target;
-        bb.color                           = ctx.target.color;
-        bb.sceneDepth                      = {1u, 2u};
-        bb.reactiveMask                    = {1u, 3u};
-        bb.reverseDepth                    = true;
-        bb.frameExposure                   = aurora::ComputeSceneFrameExposure(vs, true);
-        bb.medium                          = std::get<std::optional<aurora::SceneHeightFog>>(described);
-        bb.mediumQuality.resolutionDivisor = 4u;
-        bb.mediumLighting                  = {{1u, 4u}, {1u, 5u}, {1u, 6u}, {1u, 7u}};
+        const auto                fe     = aurora::ComputeSceneFrameExposure(vs, true);
+        const auto                medium = std::get<std::optional<aurora::SceneHeightFog>>(described);
+
+        aurora::SceneStageViewContext stage{.view = view};
+        stage.extent                   = {64u, 48u};
+        stage.color                    = ctx.target.color;
+        stage.depth                    = {1u, 2u};
+        stage.temporalResponse         = {1u, 3u};
+        stage.reverseDepth             = true;
+        stage.logicalToClip            = ctx.target.logicalToClip;
+        stage.preExposure              = fe.preExposure;
+        stage.invPreExposure           = fe.invPreExposure;
+        stage.medium.medium            = medium ? &*medium : nullptr;
+        stage.medium.quality.resolutionDivisor = 4u;
+        stage.medium.lighting          = {{1u, 4u}, {1u, 5u}, {1u, 6u}, {1u, 7u}};
 
         ctx.rasterPasses.clear();
-        const auto res = feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, bb.MakeStageViewContext(view), payload);
+        const auto res = feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, payload);
         ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(res))
             << (std::holds_alternative<aurora::FrameError>(res) ? std::get<aurora::FrameError>(res).message : "");
 
@@ -360,8 +362,8 @@ TEST(WeatherPreExposureBlindTest, EnvironmentRenderFeaturePopulatesExposureAndRe
             for (const auto &draw : pass.draws) {
                 const auto expVec = ctx.ReadEnvironmentExposure(draw);
                 ASSERT_TRUE(expVec.has_value()) << pass.profileLabel;
-                EXPECT_FLOAT_EQ(expVec->x, bb.frameExposure.preExposure) << pass.profileLabel;
-                EXPECT_FLOAT_EQ(expVec->y, bb.frameExposure.invPreExposure) << pass.profileLabel;
+                EXPECT_FLOAT_EQ(expVec->x, fe.preExposure) << pass.profileLabel;
+                EXPECT_FLOAT_EQ(expVec->y, fe.invPreExposure) << pass.profileLabel;
                 EXPECT_FLOAT_EQ(expVec->z, 0.f) << pass.profileLabel;
                 EXPECT_FLOAT_EQ(expVec->w, 0.f) << pass.profileLabel;
             }
@@ -378,18 +380,20 @@ TEST(WeatherPreExposureBlindTest, EnvironmentRenderFeaturePopulatesExposureAndRe
         ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(analyticEncoded));
 
         aurora::SceneViewSettings vs{.hdr = 1u, .exposure = -16.f, .exposureMode = aurora::RenderExposureMode::RELATIVE_STOPS};
-        aurora::SceneBlackboard   bb{};
-        bb.hdr            = true;
-        bb.extent         = {64u, 48u};
-        bb.target         = ctx.target;
-        bb.color          = ctx.target.color;
-        bb.sceneDepth     = {1u, 2u};
-        bb.reverseDepth   = true;
-        bb.frameExposure  = aurora::ComputeSceneFrameExposure(vs, true);
-        bb.mediumLighting = {{1u, 4u}, {1u, 5u}, {1u, 6u}, {1u, 7u}};
+        const auto                fe = aurora::ComputeSceneFrameExposure(vs, true);
+
+        aurora::SceneStageViewContext stage{.view = view};
+        stage.extent          = {64u, 48u};
+        stage.color           = ctx.target.color;
+        stage.depth           = {1u, 2u};
+        stage.reverseDepth    = true;
+        stage.logicalToClip   = ctx.target.logicalToClip;
+        stage.preExposure     = fe.preExposure;
+        stage.invPreExposure  = fe.invPreExposure;
+        stage.medium.lighting = {{1u, 4u}, {1u, 5u}, {1u, 6u}, {1u, 7u}};
 
         ctx.rasterPasses.clear();
-        const auto res = feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, bb.MakeStageViewContext(view),
+        const auto res = feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage,
                                               std::get<aurora::FrameExtensionPayload>(analyticEncoded));
         ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(res))
             << (std::holds_alternative<aurora::FrameError>(res) ? std::get<aurora::FrameError>(res).message : "");
@@ -398,15 +402,15 @@ TEST(WeatherPreExposureBlindTest, EnvironmentRenderFeaturePopulatesExposureAndRe
             for (const auto &draw : pass.draws) {
                 const auto expVec = ctx.ReadEnvironmentExposure(draw);
                 ASSERT_TRUE(expVec.has_value());
-                EXPECT_FLOAT_EQ(expVec->x, bb.frameExposure.preExposure);
-                EXPECT_FLOAT_EQ(expVec->y, bb.frameExposure.invPreExposure);
+                EXPECT_FLOAT_EQ(expVec->x, fe.preExposure);
+                EXPECT_FLOAT_EQ(expVec->y, fe.invPreExposure);
                 EXPECT_FLOAT_EQ(expVec->z, 0.f);
                 EXPECT_FLOAT_EQ(expVec->w, 0.f);
             }
         }
     }
 
-    // Case 3: Legacy Build() path populates gEnvironment.exposure from blackboard frameExposure.
+    // Case 3: Positive RELATIVE_STOPS (+3) populates {8.0, 0.125, 0, 0} on gEnvironment.exposure.
     {
         EnvironmentSettings analyticSettings{};
         analyticSettings.values.fog.extinction = 0.01f;
@@ -415,25 +419,20 @@ TEST(WeatherPreExposureBlindTest, EnvironmentRenderFeaturePopulatesExposureAndRe
         ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(analyticEncoded));
 
         aurora::SceneViewSettings vs{.hdr = 1u, .exposure = 3.f, .exposureMode = aurora::RenderExposureMode::RELATIVE_STOPS};
-        aurora::SceneBlackboard   bb{};
-        bb.hdr            = true;
-        bb.extent         = {64u, 48u};
-        bb.target         = ctx.target;
-        bb.color          = ctx.target.color;
-        bb.sceneDepth     = {1u, 2u};
-        bb.frameExposure  = aurora::ComputeSceneFrameExposure(vs, true);
-        bb.mediumLighting = {{1u, 4u}, {1u, 5u}, {1u, 6u}, {1u, 7u}};
+        const auto                fe = aurora::ComputeSceneFrameExposure(vs, true);
 
-        aurora::SceneRenderStageContext legacyStage{.view = view};
-        legacyStage.color          = ctx.target.color;
-        legacyStage.depth          = {1u, 2u};
-        legacyStage.extent         = {64u, 48u};
-        legacyStage.preExposure    = bb.frameExposure.preExposure;
-        legacyStage.invPreExposure = bb.frameExposure.invPreExposure;
-        legacyStage.blackboard     = &bb;
+        aurora::SceneStageViewContext stage{.view = view};
+        stage.extent          = {64u, 48u};
+        stage.color           = ctx.target.color;
+        stage.depth           = {1u, 2u};
+        stage.logicalToClip   = ctx.target.logicalToClip;
+        stage.preExposure     = fe.preExposure;
+        stage.invPreExposure  = fe.invPreExposure;
+        stage.medium.lighting = {{1u, 4u}, {1u, 5u}, {1u, 6u}, {1u, 7u}};
 
         ctx.rasterPasses.clear();
-        const auto res = feature.Build(ctx, legacyStage, std::get<aurora::FrameExtensionPayload>(analyticEncoded));
+        const auto res = feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage,
+                                              std::get<aurora::FrameExtensionPayload>(analyticEncoded));
         ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(res))
             << (std::holds_alternative<aurora::FrameError>(res) ? std::get<aurora::FrameError>(res).message : "");
         ASSERT_FALSE(ctx.rasterPasses.empty());

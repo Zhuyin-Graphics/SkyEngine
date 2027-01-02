@@ -25,8 +25,8 @@
                         "include": "aurora/pipeline/SceneGiTracePass.h"
                     },
                     {
-                        "source": "pipeline/include/aurora/pipeline/SceneMediumLayout.h",
-                        "include": "aurora/pipeline/SceneMediumLayout.h"
+                        "source": "core/include/aurora/renderer/SceneMediumLayout.h",
+                        "include": "aurora/renderer/SceneMediumLayout.h"
                     },
                     {
                         "source": "pipeline/shaders/GlobalBlock.h",

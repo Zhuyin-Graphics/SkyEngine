@@ -7,7 +7,6 @@
 #include "ParticleRibbonPass.h"
 #include "ParticleSpritePass.h"
 
-#include <aurora/pipeline/SceneBlackboard.h>
 #include <aurora/renderer/IRenderFeature.h>
 #include <aurora/renderer/IRenderStageContributor.h>
 #include <aurora/renderer/SceneViewSettings.h>
@@ -86,22 +85,6 @@ namespace {
             {
                 owner.persistentBufs.erase(handle.index);
                 return aurora::FrameOperationComplete{};
-            }
-            aurora::FrameOperationResult WritePersistentBuffer(aurora::BufferHandle handle, uint64_t offset, std::span<const std::byte> data) override
-            {
-                const auto it = owner.persistentBufs.find(handle.index);
-                if (it == owner.persistentBufs.end() || offset + data.size() > it->second.second.size()) {
-                    return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, "Out of bounds persistent write"};
-                }
-                if (!data.empty()) {
-                    std::memcpy(it->second.second.data() + offset, data.data(), data.size());
-                }
-                return aurora::FrameOperationComplete{};
-            }
-            std::optional<aurora::BackendBufferDesc> GetBufferDesc(aurora::BufferHandle handle) const noexcept override
-            {
-                const auto it = owner.persistentBufs.find(handle.index);
-                return it == owner.persistentBufs.end() ? std::nullopt : std::optional{it->second.first};
             }
 
         private:
@@ -211,6 +194,18 @@ namespace {
         ImportBuffer(aurora::BufferHandle, aurora::CopyBufferState, aurora::CopyBufferState, bool) override
         {
             return aurora::GraphBufferHandle{graphId, nextHandle++};
+        }
+
+        std::variant<aurora::FrameError, aurora::FramePersistentBuffer>
+        CreatePersistentBuffer(const aurora::Buffer::Descriptor &desc) override
+        {
+            return MakePersistentBuffer(aurora::BufferHandle{nextBufId++, 1u}, desc);
+        }
+
+        std::variant<aurora::FrameError, aurora::FrameImportedBuffer>
+        ImportPersistentBuffer(const aurora::FramePersistentBuffer &, aurora::CopyBufferState) override
+        {
+            return aurora::FrameImportedBuffer{{graphId, nextHandle++}, false};
         }
 
         aurora::FrameOperationResult Copy(aurora::BufferCopyPass) override
@@ -479,47 +474,51 @@ TEST(ParticlePreExposureBlindTest, SpriteMeshAndRibbonBackendsPopulateExposureFr
         EXPECT_TRUE(sawRibbon);
     };
 
-    // Case A: OnBuildStage with EV100 = 15 blackboard frameExposure.
+    // Case A: OnBuildStage with EV100 = 15 preExposure.
     {
-        aurora::SceneViewSettings vs{.hdr = 1u, .exposure = 15.f, .exposureMode = aurora::RenderExposureMode::EV100};
-        aurora::SceneBlackboard   bb{};
-        bb.hdr                    = true;
-        bb.extent                 = {64u, 64u};
-        bb.color                  = ctx.target.color;
-        bb.sceneDepth             = {1u, 2u};
-        bb.jitteredViewProjection = aurora::RenderIdentityMatrix();
-        bb.stableViewProjection   = aurora::RenderIdentityMatrix();
-        bb.frameExposure          = aurora::ComputeSceneFrameExposure(vs, true);
-        bb.mediumLighting         = {{1u, 4u}, {1u, 5u}, {1u, 6u}, {1u, 7u}};
+        aurora::SceneViewSettings     vs{.hdr = 1u, .exposure = 15.f, .exposureMode = aurora::RenderExposureMode::EV100};
+        const auto                    fe = aurora::ComputeSceneFrameExposure(vs, true);
+        aurora::SceneStageSlotTable   slots;
+        aurora::SceneStageViewContext stageView{.view = view};
+        stageView.extent                 = {64u, 64u};
+        stageView.color                  = ctx.target.color;
+        stageView.depth                  = {1u, 2u};
+        stageView.jitteredViewProjection = aurora::RenderIdentityMatrix();
+        stageView.stableViewProjection   = aurora::RenderIdentityMatrix();
+        stageView.preExposure            = fe.preExposure;
+        stageView.invPreExposure         = fe.invPreExposure;
+        stageView.medium.lighting        = {{1u, 4u}, {1u, 5u}, {1u, 6u}, {1u, 7u}};
+        stageView.slots                  = &slots;
 
         ctx.rasterPasses.clear();
-        const auto stageView = bb.MakeStageViewContext(view);
         ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(
             feature.OnBuildStage(aurora::RenderStage::PRE_VIEW_COMPUTE, ctx, stageView, payload)));
         ASSERT_TRUE(
             std::holds_alternative<aurora::FrameOperationComplete>(feature.OnBuildStage(aurora::RenderStage::TRANSPARENT, ctx, stageView, payload)));
         feature.OnFrameCommitted(1u);
 
-        checkAllThreeDraws(bb.frameExposure.preExposure, bb.frameExposure.invPreExposure, "ev15-stage");
+        checkAllThreeDraws(fe.preExposure, fe.invPreExposure, "ev15-stage");
     }
 
-    // Case B: OnBuildStage with clamped RELATIVE_STOPS = -16 blackboard frameExposure.
+    // Case B: OnBuildStage with clamped RELATIVE_STOPS = -16 preExposure.
     {
-        aurora::SceneViewSettings vs{.hdr = 1u, .exposure = -16.f, .exposureMode = aurora::RenderExposureMode::RELATIVE_STOPS};
-        aurora::SceneBlackboard   bb{};
-        bb.hdr                    = true;
-        bb.extent                 = {64u, 64u};
-        bb.color                  = ctx.target.color;
-        bb.sceneDepth             = {2u, 2u};
-        bb.jitteredViewProjection = aurora::RenderIdentityMatrix();
-        bb.stableViewProjection   = aurora::RenderIdentityMatrix();
-        bb.frameExposure          = aurora::ComputeSceneFrameExposure(vs, true);
-        bb.mediumLighting         = {{2u, 4u}, {2u, 5u}, {2u, 6u}, {2u, 7u}};
+        aurora::SceneViewSettings     vs{.hdr = 1u, .exposure = -16.f, .exposureMode = aurora::RenderExposureMode::RELATIVE_STOPS};
+        const auto                    fe = aurora::ComputeSceneFrameExposure(vs, true);
+        aurora::SceneStageSlotTable   slots;
+        aurora::SceneStageViewContext stageView{.view = view};
+        stageView.extent                 = {64u, 64u};
+        stageView.color                  = ctx.target.color;
+        stageView.depth                  = {2u, 2u};
+        stageView.jitteredViewProjection = aurora::RenderIdentityMatrix();
+        stageView.stableViewProjection   = aurora::RenderIdentityMatrix();
+        stageView.preExposure            = fe.preExposure;
+        stageView.invPreExposure         = fe.invPreExposure;
+        stageView.medium.lighting        = {{2u, 4u}, {2u, 5u}, {2u, 6u}, {2u, 7u}};
+        stageView.slots                  = &slots;
 
         ctx.frame->packetSequence = 2u;
         ctx.graphId               = 2u;
         ctx.rasterPasses.clear();
-        const auto stageView = bb.MakeStageViewContext(view);
         ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(
             feature.OnBuildStage(aurora::RenderStage::PRE_VIEW_COMPUTE, ctx, stageView, payload)));
         ASSERT_TRUE(
@@ -529,32 +528,32 @@ TEST(ParticlePreExposureBlindTest, SpriteMeshAndRibbonBackendsPopulateExposureFr
         checkAllThreeDraws(std::exp2(-12.f), std::exp2(12.f), "stops-neg16-stage");
     }
 
-    // Case C: Legacy Build() path with RELATIVE_STOPS = +3 blackboard frameExposure.
+    // Case C: OnBuildStage with RELATIVE_STOPS = +3 preExposure.
     {
-        aurora::SceneViewSettings vs{.hdr = 1u, .exposure = 3.f, .exposureMode = aurora::RenderExposureMode::RELATIVE_STOPS};
-        aurora::SceneBlackboard   bb{};
-        bb.hdr            = true;
-        bb.extent         = {64u, 64u};
-        bb.color          = ctx.target.color;
-        bb.sceneDepth     = {3u, 2u};
-        bb.frameExposure  = aurora::ComputeSceneFrameExposure(vs, true);
-        bb.mediumLighting = {{3u, 4u}, {3u, 5u}, {3u, 6u}, {3u, 7u}};
-
-        aurora::SceneRenderStageContext legacyStage{.view = view};
-        legacyStage.color          = ctx.target.color;
-        legacyStage.depth          = {3u, 2u};
-        legacyStage.extent         = {64u, 64u};
-        legacyStage.preExposure    = bb.frameExposure.preExposure;
-        legacyStage.invPreExposure = bb.frameExposure.invPreExposure;
-        legacyStage.blackboard     = &bb;
+        aurora::SceneViewSettings     vs{.hdr = 1u, .exposure = 3.f, .exposureMode = aurora::RenderExposureMode::RELATIVE_STOPS};
+        const auto                    fe = aurora::ComputeSceneFrameExposure(vs, true);
+        aurora::SceneStageSlotTable   slots;
+        aurora::SceneStageViewContext stageView{.view = view};
+        stageView.extent                 = {64u, 64u};
+        stageView.color                  = ctx.target.color;
+        stageView.depth                  = {3u, 2u};
+        stageView.jitteredViewProjection = aurora::RenderIdentityMatrix();
+        stageView.stableViewProjection   = aurora::RenderIdentityMatrix();
+        stageView.preExposure            = fe.preExposure;
+        stageView.invPreExposure         = fe.invPreExposure;
+        stageView.medium.lighting        = {{3u, 4u}, {3u, 5u}, {3u, 6u}, {3u, 7u}};
+        stageView.slots                  = &slots;
 
         ctx.frame->packetSequence = 3u;
         ctx.graphId               = 3u;
         ctx.rasterPasses.clear();
-        ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Build(ctx, legacyStage, payload)));
+        ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(
+            feature.OnBuildStage(aurora::RenderStage::PRE_VIEW_COMPUTE, ctx, stageView, payload)));
+        ASSERT_TRUE(
+            std::holds_alternative<aurora::FrameOperationComplete>(feature.OnBuildStage(aurora::RenderStage::TRANSPARENT, ctx, stageView, payload)));
         feature.OnFrameCommitted(3u);
 
-        checkAllThreeDraws(8.f, 0.125f, "stops-plus3-legacy-build");
+        checkAllThreeDraws(8.f, 0.125f, "stops-plus3-stage");
     }
 
     feature.OnRetired();

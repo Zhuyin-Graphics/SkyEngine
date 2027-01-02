@@ -775,10 +775,6 @@ namespace sky::aurora::test {
             {
                 return source.DestroyPersistentBuffer(handle);
             }
-            FrameOperationResult WritePersistentBuffer(BufferHandle handle, uint64_t offset, std::span<const std::byte> data) override
-            {
-                return source.WritePersistentBuffer(handle, offset, data);
-            }
 
         private:
             FrameFeaturePrepareContext &source;

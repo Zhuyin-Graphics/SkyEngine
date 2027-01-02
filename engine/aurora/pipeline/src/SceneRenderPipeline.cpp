@@ -257,13 +257,9 @@ namespace sky::aurora {
                 }
 
                 bool physicalSky = false, physicalMedium = false, physicalCloud = false;
-                trackedContributors.clear();
                 for (const auto &entry : context.GetInputs().sceneExtensions) {
                     if (entry.scene != name)
                         continue;
-                    if (entry.extension->AsStageContributor() != nullptr) {
-                        trackedContributors.push_back(entry.extension);
-                    }
                     for (const auto &payload : context.GetInputs().prepared->extensions) {
                         if (payload.feature != entry.extension->GetName())
                             continue;
@@ -351,6 +347,7 @@ namespace sky::aurora {
                                                                     ? Vector3{}
                                                                     : EvaluateSceneSkyRadiance(*bb.medium, bb.medium->volume.lightingCacheOrigin);
                 }
+                bb.primaryLight = ResolvePrimaryDirectionalLight(view, bb.medium ? &*bb.medium : nullptr);
                 bb.dynamicSky = bb.viewSettings.environmentEnabled && bb.medium && bb.medium->volume.steps && !bb.environmentImages[0] &&
                                 !bb.environmentImages[1];
                 const auto pipelineValues = PipelineValues();
@@ -552,9 +549,7 @@ namespace sky::aurora {
                             }
                         }
                         if (!activeForView) {
-                            if (auto *contributor = entry.extension->AsStageContributor()) {
-                                activeForView = contributor->WantsBuildWithoutPayload(view.view.output);
-                            }
+                            activeForView = entry.extension->WantsBuildWithoutPayload(view.view.output);
                         }
                         if (activeForView) {
                             const auto response = entry.extension->GetTemporalResponse();
@@ -563,11 +558,9 @@ namespace sky::aurora {
                     }
                 }
 
-                // Stage 7: SKY_AND_MEDIUM (multi-stage contributors + backward-compatible legacy ISceneRenderExtensions)
+                // Stage 7: SKY_AND_MEDIUM
                 if (const auto r = DispatchStageContributors(RenderStage::SKY_AND_MEDIUM, context, activeView, bb, true);
                     std::holds_alternative<FrameError>(r))
-                    return r;
-                if (const auto r = BuildLegacySceneExtensions(context, activeView, bb); std::holds_alternative<FrameError>(r))
                     return r;
 
                 // Stage 8 (TRANSPARENT) & Stage 9 (TEMPORAL_RESOLVE)
@@ -652,7 +645,6 @@ namespace sky::aurora {
                 drawBindings.ClearPerFrameCaches();
                 giStage.OnFrameSubmitted(sequence);
                 tsaaStage.OnFrameSubmitted(sequence);
-                ForEachContributor([sequence](IRenderStageContributor &c) { c.OnFrameCommitted(sequence); });
             }
 
             void OnFrameDiscarded(uint64_t sequence) override
@@ -660,21 +652,18 @@ namespace sky::aurora {
                 drawBindings.ClearPerFrameCaches();
                 giStage.OnFrameDiscarded(sequence);
                 tsaaStage.OnFrameDiscarded(sequence);
-                ForEachContributor([sequence](IRenderStageContributor &c) { c.OnFrameDiscarded(sequence); });
             }
 
             void OnViewDestroyed(ViewId view) override
             {
                 giStage.OnViewDestroyed(view);
                 tsaaStage.OnViewDestroyed(view);
-                ForEachContributor([view](IRenderStageContributor &c) { c.OnViewDestroyed(view); });
             }
 
             void OnSceneDestroyed(SceneId scene) override
             {
                 giStage.OnSceneDestroyed(scene);
                 tsaaStage.OnSceneDestroyed(scene);
-                ForEachContributor([scene](IRenderStageContributor &c) { c.OnSceneDestroyed(scene); });
             }
 
             void OnEnabledChanged(bool) override
@@ -685,7 +674,6 @@ namespace sky::aurora {
 
             void OnRetired() override
             {
-                trackedContributors.clear();
                 drawBindings.Reset();
                 highlightStage.Reset();
                 decalStage.Reset();
@@ -699,21 +687,6 @@ namespace sky::aurora {
             }
 
         private:
-            template <class Fn>
-            void ForEachContributor(Fn &&fn)
-            {
-                for (auto it = trackedContributors.begin(); it != trackedContributors.end();) {
-                    if (auto locked = it->lock()) {
-                        if (auto *contributor = locked->AsStageContributor()) {
-                            fn(*contributor);
-                        }
-                        ++it;
-                    } else {
-                        it = trackedContributors.erase(it);
-                    }
-                }
-            }
-
             bool HasSceneExtensionsInInputs(const FrameBuildInputs &inputs, ViewportId output, bool requireDepth, bool requireSampling = false) const
             {
                 for (const auto &entry : inputs.sceneExtensions) {
@@ -723,7 +696,7 @@ namespace sky::aurora {
                     for (const auto &payload : inputs.prepared->extensions)
                         if (MatchesViewExtension(payload, entry.extension->GetName(), output))
                             return true;
-                    if (auto *contributor = entry.extension->AsStageContributor(); contributor && contributor->WantsBuildWithoutPayload(output))
+                    if (entry.extension->WantsBuildWithoutPayload(output))
                         return true;
                 }
                 return false;
@@ -742,18 +715,16 @@ namespace sky::aurora {
                                      ContributorFilter             filter = ContributorFilter::ALL) const
             {
                 for (const auto &entry : context.GetInputs().sceneExtensions) {
-                    if (entry.scene != name)
+                    if (entry.scene != name || !entry.extension || !HasStage(entry.extension->GetStageMask(), stage))
                         continue;
-                    auto *contributor = entry.extension->AsStageContributor();
-                    if (!contributor || !HasStage(contributor->GetStageMask(), stage))
-                        continue;
-                    const bool isReactive = contributor->GetTemporalResponse() == SceneTemporalResponse::REACTIVE;
-                    if ((filter == ContributorFilter::REACTIVE_ONLY && !isReactive) || (filter == ContributorFilter::NON_REACTIVE_ONLY && isReactive))
+                    const bool isReactive = entry.extension->GetTemporalResponse() == SceneTemporalResponse::REACTIVE;
+                    if ((filter == ContributorFilter::REACTIVE_ONLY && !isReactive) ||
+                        (filter == ContributorFilter::NON_REACTIVE_ONLY && isReactive))
                         continue;
                     for (const auto &payload : context.GetInputs().prepared->extensions)
-                        if (MatchesViewExtension(payload, contributor->GetName(), output))
+                        if (MatchesViewExtension(payload, entry.extension->GetName(), output))
                             return true;
-                    if (contributor->WantsBuildWithoutPayload(output))
+                    if (entry.extension->WantsBuildWithoutPayload(output))
                         return true;
                 }
                 return false;
@@ -803,13 +774,12 @@ namespace sky::aurora {
                 SceneExtensionContext   guarded(context, bb.color, bb.sceneDepth, bb.reactiveMask);
                 FrameGraphBuildContext &targetCtx = guardSharedAttachments ? static_cast<FrameGraphBuildContext &>(guarded) : context;
                 for (const auto &entry : context.GetInputs().sceneExtensions) {
-                    if (entry.scene != name)
+                    if (entry.scene != name || !entry.extension || !HasStage(entry.extension->GetStageMask(), stage))
                         continue;
-                    auto *contributor = entry.extension->AsStageContributor();
-                    if (!contributor || !HasStage(contributor->GetStageMask(), stage))
-                        continue;
-                    const bool isReactive = contributor->GetTemporalResponse() == SceneTemporalResponse::REACTIVE;
-                    if ((filter == ContributorFilter::REACTIVE_ONLY && !isReactive) || (filter == ContributorFilter::NON_REACTIVE_ONLY && isReactive))
+                    const auto &contributor = entry.extension;
+                    const bool  isReactive  = contributor->GetTemporalResponse() == SceneTemporalResponse::REACTIVE;
+                    if ((filter == ContributorFilter::REACTIVE_ONLY && !isReactive) ||
+                        (filter == ContributorFilter::NON_REACTIVE_ONLY && isReactive))
                         continue;
                     bool dispatched = false;
                     for (const auto &payload : context.GetInputs().prepared->extensions) {
@@ -837,58 +807,19 @@ namespace sky::aurora {
                 return FrameOperationComplete{};
             }
 
-            FrameOperationResult BuildLegacySceneExtensions(FrameGraphBuildContext &context, const PreparedViewData &view, SceneBlackboard &bb)
-            {
-                const SceneRenderStageContext stage{view,
-                                                    bb.color,
-                                                    bb.sceneDepth,
-                                                    bb.extent,
-                                                    bb.reactiveMask,
-                                                    &bb,
-                                                    bb.frameExposure.preExposure,
-                                                    bb.frameExposure.invPreExposure,
-                                                    bb.sceneMediumPassActive};
-                SceneExtensionContext         declarations(context, bb.color, bb.sceneDepth, bb.reactiveMask);
-                for (const auto &entry : context.GetInputs().sceneExtensions) {
-                    if (entry.scene != name || entry.extension->AsStageContributor() != nullptr)
-                        continue;
-                    for (const auto &payload : context.GetInputs().prepared->extensions) {
-                        if (!MatchesViewExtension(payload, entry.extension->GetName(), view.view.output))
-                            continue;
-                        if (bb.reverseDepth && (entry.extension->RequiresDepth() || entry.extension->RequiresSampledDepth()) &&
-                            !entry.extension->SupportsReverseDepth())
-                            return FrameError{FrameErrorCode::UNSUPPORTED, "Scene extension does not support reverse depth"};
-                        if (const auto r = entry.extension->Build(declarations, stage, payload); std::holds_alternative<FrameError>(r))
-                            return r;
-                    }
-                }
-                return FrameOperationComplete{};
-            }
-
             FrameOperationResult MeasureSceneExtensions(FrameGraphBuildContext &context, const PreparedViewData &view, SceneBlackboard &bb)
             {
                 if (!bb.hdr)
                     return FrameOperationComplete{};
-                const SceneRenderStageContext legacyStage{view,
-                                                          bb.color,
-                                                          bb.sceneDepth,
-                                                          bb.extent,
-                                                          bb.reactiveMask,
-                                                          &bb,
-                                                          bb.frameExposure.preExposure,
-                                                          bb.frameExposure.invPreExposure,
-                                                          bb.sceneMediumPassActive};
-                const SceneStageViewContext   stageView = bb.MakeStageViewContext(view);
-                SceneExtensionContext         metering(context, bb.color, bb.sceneDepth, bb.reactiveMask, true);
+                const SceneStageViewContext stageView = bb.MakeStageViewContext(view);
+                SceneExtensionContext       metering(context, bb.color, bb.sceneDepth, bb.reactiveMask, true);
                 for (const auto &entry : context.GetInputs().sceneExtensions) {
-                    if (entry.scene != name)
+                    if (entry.scene != name || !entry.extension)
                         continue;
-                    auto *contributor = entry.extension->AsStageContributor();
                     for (const auto &payload : context.GetInputs().prepared->extensions) {
                         if (!MatchesViewExtension(payload, entry.extension->GetName(), view.view.output))
                             continue;
-                        const auto measured = contributor ? contributor->OnMeasureSceneColor(metering, stageView, payload)
-                                                          : entry.extension->MeasureSceneColor(metering, legacyStage, payload);
+                        const auto measured = entry.extension->OnMeasureSceneColor(metering, stageView, payload);
                         if (std::holds_alternative<FrameError>(measured))
                             return measured;
                     }
@@ -954,10 +885,9 @@ namespace sky::aurora {
             PostProcessStage       postProcessStage;
             HighlightStage         highlightStage;
 
-            std::vector<std::weak_ptr<ISceneRenderExtension>> trackedContributors;
-            GlobalVariantLayout                               pipelineLayout;
-            bool                                              pipelineReady = false;
-            std::string                                       pipelineError;
+            GlobalVariantLayout pipelineLayout;
+            bool                pipelineReady = false;
+            std::string         pipelineError;
         };
     } // namespace
 

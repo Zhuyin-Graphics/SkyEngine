@@ -4,9 +4,9 @@
 
 #include <terrain/adaptor/TerrainRenderSource.h>
 
-#include <aurora/renderer/SceneExtensionRetirementQueue.h>
-
 #include <algorithm>
+#include <cstddef>
+#include <iterator>
 #include <utility>
 
 namespace sky::terrain {
@@ -77,11 +77,7 @@ namespace sky::terrain {
 
     void TerrainRenderSource::RequestRetire()
     {
-        if (registeredScene.IsValid()) {
-            aurora::SceneExtensionRetirementQueue::Get()->Request(id, registeredScene);
-        }
-        registeredScene = {};
-        hostEpoch       = 0u;
+        session.RequestRetire();
         boundViewports.clear();
         std::erase_if(worlds, [](const auto &entry) { return entry.second.pendingRemoveWorld; });
     }
@@ -105,15 +101,13 @@ namespace sky::terrain {
     std::optional<aurora::RendererError>
     TerrainRenderSource::Append(aurora::FramePacket &packet, const aurora::SceneExtensionSourceContext &context)
     {
-        if (!id.IsValid() || !context.scene.IsValid() || !context.hostEpoch) {
-            return aurora::RendererError{aurora::RendererErrorCode::NOT_READY, "Terrain source requires an active renderer"};
+        auto sessionRes = session.BeginAppend(
+            context, [](const aurora::ShaderResources &res) { return std::make_shared<TerrainRenderFeature>(res); });
+        if (const auto *err = std::get_if<aurora::RendererError>(&sessionRes)) {
+            return *err;
         }
-        if (context.shaders.mode == aurora::ShaderResourceMode::DEVELOPMENT && !context.shaders.sources) {
-            return aurora::RendererError{aurora::RendererErrorCode::NOT_READY, "Terrain host shader resources are unavailable"};
-        }
-
-        const bool newSession = registeredScene != context.scene || hostEpoch != context.hostEpoch;
-        auto       candidate  = newSession ? std::make_shared<TerrainRenderFeature>(context.shaders) : feature;
+        const auto &activeSession = std::get<aurora::SceneExtensionSessionHelper<TerrainRenderFeature>::Session>(sessionRes);
+        const bool  newSession    = activeSession.isNewSession;
 
         std::vector<aurora::FrameExtensionPayload> additions;
         std::vector<Uuid>                          worldsToErase;
@@ -340,12 +334,8 @@ namespace sky::terrain {
         if (newSession) {
             boundViewports.clear();
         }
-        if (newSession && !additions.empty()) {
-            packet.featureCommands.push_back(aurora::RegisterSceneExtension{id, context.scene, candidate});
-            feature         = std::move(candidate);
-            shaders         = context.shaders;
-            registeredScene = context.scene;
-            hostEpoch       = context.hostEpoch;
+        if (!newSession || !additions.empty()) {
+            session.Commit(packet, context, activeSession);
         }
         packet.extensions.insert(packet.extensions.end(), std::make_move_iterator(additions.begin()), std::make_move_iterator(additions.end()));
 

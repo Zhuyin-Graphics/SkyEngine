@@ -1,6 +1,6 @@
 file(GLOB_RECURSE TEST_FILES test/*)
 
-# Pure L2/L3 terrain render feature (zero Framework or Aurora.Adaptor.Static dependency).
+# Pure L2 terrain render feature (zero Pipeline, Framework, or Aurora.Adaptor.Static dependency).
 sky_add_library(TARGET Terrain.RenderFeature.Static STATIC
     SOURCES
         src/TerrainAtlasManager.cpp
@@ -19,7 +19,6 @@ sky_add_library(TARGET Terrain.RenderFeature.Static STATIC
     LINK_LIBS
         Terrain
         Aurora.Core.Static
-        Aurora.Pipeline.Static
 )
 
 # World-reading TerrainRenderSource consuming Aurora.WorldBridge.Interface (zero Aurora.Adaptor.Static).
@@ -55,7 +54,6 @@ if (SKY_BUILD_TEST)
             Terrain.Static
             Terrain
             Aurora.Core.Static
-            Aurora.Pipeline.Static
             Aurora.ShaderCompiler.Static
             3rdParty::googletest
         WORKING_DIR

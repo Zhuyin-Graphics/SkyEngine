@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include <aurora/adaptor/renderer/RenderSceneBridge.h>
+#include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
 #include <aurora/renderer/RenderResourceProxies.h>
 #include <navigation/NaviDebugGeometry.h>
 

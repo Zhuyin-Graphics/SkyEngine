@@ -1,5 +1,6 @@
 #include "graph/FrameFeatureRegistry.h"
 
+#include <aurora/renderer/IRenderStageContributor.h>
 #include <gtest/gtest.h>
 
 using namespace sky;
@@ -26,7 +27,7 @@ namespace {
         }
         uint32_t retirements = 0;
     };
-    class ExtensionProbe final : public ISceneRenderExtension {
+    class ExtensionProbe final : public IRenderStageContributor {
     public:
         explicit ExtensionProbe(const std::string &name, uint32_t order = 0) : name(name.c_str()), order(order)
         {
@@ -39,13 +40,17 @@ namespace {
         {
             return order;
         }
+        RenderStageMask GetStageMask() const override
+        {
+            return StageBit(RenderStage::SKY_AND_MEDIUM);
+        }
         std::optional<RendererError> Validate(const FrameExtensionPayload &payload) const override
         {
             if (payload.bytes != std::vector<uint8_t>{42})
                 return RendererError{RendererErrorCode::INVALID_PACKET, "Invalid probe payload"};
             return {};
         }
-        FrameOperationResult Build(FrameGraphBuildContext &, const SceneRenderStageContext &, const FrameExtensionPayload &) override
+        FrameOperationResult OnBuildStage(RenderStage, FrameGraphBuildContext &, const SceneStageViewContext &, const FrameExtensionPayload &) override
         {
             return FrameOperationComplete{};
         }

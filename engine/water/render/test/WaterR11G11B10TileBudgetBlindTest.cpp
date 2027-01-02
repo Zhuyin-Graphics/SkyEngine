@@ -447,7 +447,7 @@ namespace {
                 auto created              = std::make_unique<PreparedWaterBackend>();
                 created->ctx.info.backend = backend;
                 created->feature          = std::make_unique<WaterRenderFeature>(std::get<aurora::ShaderResources>(std::move(loaded)));
-                const auto prep           = created->feature->Prepare(created->ctx);
+                const auto prep           = created->feature->OnPrepare(created->ctx);
                 EXPECT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(prep))
                     << (std::holds_alternative<aurora::FrameError>(prep) ? std::get<aurora::FrameError>(prep).message : "");
                 if (!std::holds_alternative<aurora::FrameOperationComplete>(prep)) {
@@ -489,7 +489,7 @@ TEST_F(WaterR11G11B10TileBudgetTest, Budget32BytesEnablesR11G11B10AndRgba16FAndR
         auto &feature = *session->feature;
         ConfigureTbdrCaps(ctx, backend, 32u);
 
-        aurora::SceneRenderStageContext stage{ctx.view};
+        aurora::SceneStageViewContext stage{ctx.view};
         stage.color            = {1, 0};
         stage.depth            = {1, 1};
         stage.extent           = {64, 64};
@@ -514,7 +514,7 @@ TEST_F(WaterR11G11B10TileBudgetTest, Budget32BytesEnablesR11G11B10AndRgba16FAndR
             SCOPED_TRACE(c.name);
             ctx.sceneColorDesc = c.desc;
             ctx.ClearFrameOutputs();
-            const auto res = feature.Build(ctx, stage, payload);
+            const auto res = feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, payload);
             ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(res))
                 << (std::holds_alternative<aurora::FrameError>(res) ? std::get<aurora::FrameError>(res).message : "");
             ExpectWaterPassLayout(ctx, c.expectTileLocalRead, true, c.expectSceneCopy, stage.color, stage.temporalResponse);
@@ -536,7 +536,7 @@ TEST_F(WaterR11G11B10TileBudgetTest, Budget24BytesAcceptsR11G11B10FourBytesAndRe
         auto &feature = *session->feature;
         ConfigureTbdrCaps(ctx, backend, 24u);
 
-        aurora::SceneRenderStageContext stage{ctx.view};
+        aurora::SceneStageViewContext stage{ctx.view};
         stage.color            = {1, 0};
         stage.depth            = {1, 1};
         stage.extent           = {64, 64};
@@ -546,29 +546,29 @@ TEST_F(WaterR11G11B10TileBudgetTest, Budget24BytesAcceptsR11G11B10FourBytesAndRe
         // R11G11B10_UFLOAT (4 B/px -> 24 B/px) fits; RGBA16_SFLOAT (8 B/px -> 28 B/px) spills.
         ctx.sceneColorDesc = MakeColorDesc(aurora::PixelFormat::R11G11B10_UFLOAT);
         ctx.ClearFrameOutputs();
-        ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Build(ctx, stage, payload)));
+        ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, payload)));
         ExpectWaterPassLayout(ctx, true, true, true, stage.color, stage.temporalResponse);
 
         ctx.sceneColorDesc = MakeColorDesc(aurora::PixelFormat::RGBA8_UNORM);
         ctx.ClearFrameOutputs();
-        ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Build(ctx, stage, payload)));
+        ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, payload)));
         ExpectWaterPassLayout(ctx, true, true, true, stage.color, stage.temporalResponse);
 
         ctx.sceneColorDesc = MakeColorDesc(aurora::PixelFormat::RGBA16_SFLOAT);
         ctx.ClearFrameOutputs();
-        ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Build(ctx, stage, payload)));
+        ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, payload)));
         ExpectWaterPassLayout(ctx, false, true, true, stage.color, stage.temporalResponse);
 
         ctx.sceneColorDesc = MakeColorDesc(aurora::PixelFormat::RGBA32_SFLOAT);
         ctx.ClearFrameOutputs();
-        ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Build(ctx, stage, payload)));
+        ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, payload)));
         ExpectWaterPassLayout(ctx, false, true, true, stage.color, stage.temporalResponse);
 
         // One byte below 24 B/px forces even R11G11B10_UFLOAT off tile local read.
         ctx.caps.maxTileColorBytesPerPixel = 23u;
         ctx.sceneColorDesc                 = MakeColorDesc(aurora::PixelFormat::R11G11B10_UFLOAT);
         ctx.ClearFrameOutputs();
-        ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Build(ctx, stage, payload)));
+        ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, payload)));
         ExpectWaterPassLayout(ctx, false, true, true, stage.color, stage.temporalResponse);
     }
 }
@@ -585,7 +585,7 @@ TEST_F(WaterR11G11B10TileBudgetTest, InactiveTemporalResponseReducesRequiredTile
     ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(encoded));
     const auto &payload = std::get<aurora::FrameExtensionPayload>(encoded);
 
-    aurora::SceneRenderStageContext stage{ctx.view};
+    aurora::SceneStageViewContext stage{ctx.view};
     stage.color            = {1, 0};
     stage.depth            = {1, 1};
     stage.extent           = {64, 64};
@@ -594,20 +594,20 @@ TEST_F(WaterR11G11B10TileBudgetTest, InactiveTemporalResponseReducesRequiredTile
     // Without temporalResponse: 16 B/px water G-buffer + 4 B/px R11G11B10 = 20 B/px <= 20.
     ctx.sceneColorDesc = MakeColorDesc(aurora::PixelFormat::R11G11B10_UFLOAT);
     ctx.ClearFrameOutputs();
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Build(ctx, stage, payload)));
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, payload)));
     ExpectWaterPassLayout(ctx, true, false, true, stage.color, stage.temporalResponse);
 
     // RGBA16_SFLOAT needs 16 + 8 = 24 B/px > 20.
     ctx.sceneColorDesc = MakeColorDesc(aurora::PixelFormat::RGBA16_SFLOAT);
     ctx.ClearFrameOutputs();
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Build(ctx, stage, payload)));
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, payload)));
     ExpectWaterPassLayout(ctx, false, false, true, stage.color, stage.temporalResponse);
 
     // 19 B/px rejects even R11G11B10_UFLOAT without temporalResponse.
     ctx.caps.maxTileColorBytesPerPixel = 19u;
     ctx.sceneColorDesc                 = MakeColorDesc(aurora::PixelFormat::R11G11B10_UFLOAT);
     ctx.ClearFrameOutputs();
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Build(ctx, stage, payload)));
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, payload)));
     ExpectWaterPassLayout(ctx, false, false, true, stage.color, stage.temporalResponse);
 }
 
@@ -623,7 +623,7 @@ TEST_F(WaterR11G11B10TileBudgetTest, TileLocalReadCapabilityAndZeroUnlimitedCapC
     ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(encoded));
     const auto &payload = std::get<aurora::FrameExtensionPayload>(encoded);
 
-    aurora::SceneRenderStageContext stage{ctx.view};
+    aurora::SceneStageViewContext stage{ctx.view};
     stage.color            = {1, 0};
     stage.depth            = {1, 1};
     stage.extent           = {64, 64};
@@ -633,7 +633,7 @@ TEST_F(WaterR11G11B10TileBudgetTest, TileLocalReadCapabilityAndZeroUnlimitedCapC
     ctx.caps.supportsTileLocalRead = false;
     ctx.sceneColorDesc             = MakeColorDesc(aurora::PixelFormat::R11G11B10_UFLOAT);
     ctx.ClearFrameOutputs();
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Build(ctx, stage, payload)));
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, payload)));
     ExpectWaterPassLayout(ctx, false, true, true, stage.color, stage.temporalResponse);
 
     // Zero maxTileColorBytesPerPixel means uncapped; RGBA32_SFLOAT stays on tile local read.
@@ -641,7 +641,7 @@ TEST_F(WaterR11G11B10TileBudgetTest, TileLocalReadCapabilityAndZeroUnlimitedCapC
     ctx.caps.maxTileColorBytesPerPixel = 0u;
     ctx.sceneColorDesc                 = MakeColorDesc(aurora::PixelFormat::RGBA32_SFLOAT);
     ctx.ClearFrameOutputs();
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Build(ctx, stage, payload)));
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, payload)));
     ExpectWaterPassLayout(ctx, true, true, true, stage.color, stage.temporalResponse);
 }
 
@@ -657,7 +657,7 @@ TEST_F(WaterR11G11B10TileBudgetTest, WaterSceneCopyUsesDontCareAndFullCoverageIn
     ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(encodedNone));
     const auto &payloadNone = std::get<aurora::FrameExtensionPayload>(encodedNone);
 
-    aurora::SceneRenderStageContext stage{ctx.view};
+    aurora::SceneStageViewContext stage{ctx.view};
     stage.color            = {1, 0};
     stage.depth            = {1, 1};
     stage.extent           = {64, 64};
@@ -666,20 +666,20 @@ TEST_F(WaterR11G11B10TileBudgetTest, WaterSceneCopyUsesDontCareAndFullCoverageIn
     // TBDR + R11G11B10_UFLOAT multi-body frame.
     ctx.sceneColorDesc = MakeColorDesc(aurora::PixelFormat::R11G11B10_UFLOAT);
     ctx.ClearFrameOutputs();
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Build(ctx, stage, payloadNone)));
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, payloadNone)));
     ExpectWaterPassLayout(ctx, true, true, true, stage.color, stage.temporalResponse);
 
     // Non-TBDR + RGBA16_SFLOAT multi-body frame.
     ctx.caps.supportsTileLocalRead = false;
     ctx.sceneColorDesc             = MakeColorDesc(aurora::PixelFormat::RGBA16_SFLOAT);
     ctx.ClearFrameOutputs();
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Build(ctx, stage, payloadNone)));
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, payloadNone)));
     ExpectWaterPassLayout(ctx, false, true, true, stage.color, stage.temporalResponse);
 
     // Without SAMPLED usage on stage.color, water.scene.copy is omitted.
     ctx.sceneColorDesc = MakeColorDesc(aurora::PixelFormat::R11G11B10_UFLOAT, aurora::ImageUsageFlagBit::RENDER_TARGET);
     ctx.ClearFrameOutputs();
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Build(ctx, stage, payloadNone)));
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, payloadNone)));
     ExpectWaterPassLayout(ctx, false, true, false, stage.color, stage.temporalResponse);
 
     // Non-NONE debug view omits water.scene.copy while keeping surface/reactive on LoadOp::LOAD.
@@ -689,6 +689,6 @@ TEST_F(WaterR11G11B10TileBudgetTest, WaterSceneCopyUsesDontCareAndFullCoverageIn
     ctx.sceneColorDesc             = MakeColorDesc(aurora::PixelFormat::R11G11B10_UFLOAT);
     ctx.ClearFrameOutputs();
     ASSERT_TRUE(
-        std::holds_alternative<aurora::FrameOperationComplete>(feature.Build(ctx, stage, std::get<aurora::FrameExtensionPayload>(encodedDebug))));
+        std::holds_alternative<aurora::FrameOperationComplete>(feature.OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, ctx, stage, std::get<aurora::FrameExtensionPayload>(encodedDebug))));
     ExpectWaterPassLayout(ctx, true, true, false, stage.color, stage.temporalResponse);
 }

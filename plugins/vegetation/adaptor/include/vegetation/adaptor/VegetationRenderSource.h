@@ -5,6 +5,7 @@
 #pragma once
 
 #include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
+#include <aurora/adaptor/renderer/SceneExtensionSessionHelper.h>
 #include <vegetation/adaptor/VegetationRenderFeature.h>
 
 #include <cstdint>
@@ -20,7 +21,7 @@ namespace sky::vegetation {
     // Main-thread extension source bridging IVegetationRenderAdaptor cell/wind/interactor updates into Aurora FramePackets.
     class VegetationRenderSource final : public aurora::ISceneRenderExtensionSource {
     public:
-        explicit VegetationRenderSource(aurora::RenderFeatureId featureId) : id(featureId) {}
+        explicit VegetationRenderSource(aurora::RenderFeatureId featureId) : session(featureId) {}
         ~VegetationRenderSource() override = default;
 
         void OnCellLoaded(const Uuid &worldId, const VegetationRenderCell &cell);
@@ -36,7 +37,7 @@ namespace sky::vegetation {
 
         std::shared_ptr<VegetationRenderFeature> GetFeature() const
         {
-            return feature;
+            return session.GetFeature();
         }
 
     private:
@@ -57,13 +58,9 @@ namespace sky::vegetation {
             std::vector<CellKey>                    pendingRemoved;
         };
 
-        aurora::RenderFeatureId                  id;
-        aurora::RenderFeatureId                  registeredScene;
-        uint64_t                                 hostEpoch = 0u;
-        aurora::ShaderResources                  shaders;
-        std::shared_ptr<VegetationRenderFeature> feature;
-        std::unordered_map<Uuid, WorldTrack>     worlds;
-        std::map<ViewportKey, Uuid>              boundViewports;
+        aurora::SceneExtensionSessionHelper<VegetationRenderFeature> session;
+        std::unordered_map<Uuid, WorldTrack>                         worlds;
+        std::map<ViewportKey, Uuid>                                  boundViewports;
     };
 
     // IVegetationRenderAdaptor implementation forwarding plain-data cell/config events into VegetationRenderSource.

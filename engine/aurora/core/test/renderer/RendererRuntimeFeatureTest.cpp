@@ -1,5 +1,6 @@
 #include "RendererRuntimeTestSupport.h"
-#include <aurora/pipeline/SceneMedium.h>
+#include <aurora/renderer/IRenderStageContributor.h>
+#include <aurora/renderer/SceneMedium.h>
 
 TEST_P(RendererRuntimeFeatureTest, ProbeEquivalentWorldGeometryAcrossLocalScales)
 {
@@ -1710,7 +1711,7 @@ TEST_P(RendererRuntimeFeatureTest, DynamicSkyProbesKeepViewsAndQueuedRevisionsIn
             ShaderCompilerFactory::Get().Register(previous);
         }
     } compiler;
-    class MediumInput final : public ISceneRenderExtension, public ISceneMediumProvider {
+    class MediumInput final : public IRenderStageContributor, public ISceneMediumProvider {
     public:
         const void *QueryExtensionInterface(SceneExtensionTypeId interfaceId) const noexcept override
         {
@@ -1719,6 +1720,10 @@ TEST_P(RendererRuntimeFeatureTest, DynamicSkyProbesKeepViewsAndQueuedRevisionsIn
         Name GetName() const override
         {
             return Name("test.sky-medium");
+        }
+        RenderStageMask GetStageMask() const override
+        {
+            return StageBit(RenderStage::SKY_AND_MEDIUM);
         }
         bool RequiresDepth() const override
         {
@@ -1740,7 +1745,7 @@ TEST_P(RendererRuntimeFeatureTest, DynamicSkyProbesKeepViewsAndQueuedRevisionsIn
             std::memcpy(&medium, payload.bytes.data(), sizeof(medium));
             return std::optional<SceneHeightFog>{medium};
         }
-        FrameOperationResult Build(FrameGraphBuildContext &, const SceneRenderStageContext &, const FrameExtensionPayload &) override
+        FrameOperationResult OnBuildStage(RenderStage, FrameGraphBuildContext &, const SceneStageViewContext &, const FrameExtensionPayload &) override
         {
             return FrameOperationComplete{};
         }

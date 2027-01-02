@@ -13,15 +13,11 @@ namespace sky::particle {
 
     class GpuParticleSimulator;
 
-    class ParticleRenderFeature final : public aurora::ISceneRenderExtension, public aurora::IRenderStageContributor {
+    class ParticleRenderFeature final : public aurora::IRenderStageContributor {
     public:
         explicit ParticleRenderFeature(aurora::ShaderResources resources = {});
         ~ParticleRenderFeature() override;
 
-        aurora::IRenderStageContributor *AsStageContributor() noexcept override
-        {
-            return this;
-        }
         Name GetName() const override
         {
             return Name("particle");
@@ -51,10 +47,7 @@ namespace sky::particle {
             return true;
         }
         std::optional<aurora::RendererError> Validate(const aurora::FrameExtensionPayload &) const override;
-        aurora::FrameOperationResult         Prepare(aurora::FrameFeaturePrepareContext &) override;
         aurora::FrameOperationResult         OnPrepare(aurora::FrameFeaturePrepareContext &) override;
-        aurora::FrameOperationResult
-             Build(aurora::FrameGraphBuildContext &, const aurora::SceneRenderStageContext &, const aurora::FrameExtensionPayload &) override;
         aurora::FrameOperationResult OnBuildStage(aurora::RenderStage,
                                                   aurora::FrameGraphBuildContext &,
                                                   const aurora::SceneStageViewContext &,
@@ -79,7 +72,3 @@ namespace sky::particle {
     };
 
 } // namespace sky::particle
-
-#if defined(SKY_AURORA_WORLD_BRIDGE)
-#include <particle/render/ParticleRenderSource.h>
-#endif

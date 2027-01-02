@@ -153,22 +153,6 @@ namespace sky::terrain::blind_test {
                 liveBuffers.erase(handle.index);
                 return aurora::FrameOperationComplete{};
             }
-            aurora::FrameOperationResult WritePersistentBuffer(aurora::BufferHandle handle, uint64_t offset, std::span<const std::byte> data) override
-            {
-                const auto it = liveBuffers.find(handle.index);
-                if (it == liveBuffers.end() || offset + data.size() > it->second.second.size()) {
-                    return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, "Buffer write out of bounds"};
-                }
-                if (!data.empty()) {
-                    std::memcpy(it->second.second.data() + offset, data.data(), data.size());
-                }
-                return aurora::FrameOperationComplete{};
-            }
-            std::optional<aurora::BackendBufferDesc> GetBufferDesc(aurora::BufferHandle handle) const noexcept override
-            {
-                const auto it = liveBuffers.find(handle.index);
-                return it == liveBuffers.end() ? std::nullopt : std::optional<aurora::BackendBufferDesc>{it->second.first};
-            }
 
             std::shared_ptr<aurora::PreparedFrame>                                         frame;
             aurora::FrameBuildInputs                                                       inputs;
@@ -229,6 +213,17 @@ namespace sky::terrain::blind_test {
             {
                 return aurora::RasterUniformBinding{
                     set, binding, aurora::RasterBufferRange{aurora::GraphBufferHandle{1u, nextBuf++}, 0u, static_cast<uint64_t>(data.size())}, 0u};
+            }
+            std::variant<aurora::FrameError, aurora::FramePersistentBuffer>
+            CreatePersistentBuffer(const aurora::Buffer::Descriptor &desc) override
+            {
+                const aurora::BufferHandle handle{nextBuf++, 1u};
+                return MakePersistentBuffer(handle, desc);
+            }
+            std::variant<aurora::FrameError, aurora::FrameImportedBuffer>
+            ImportPersistentBuffer(const aurora::FramePersistentBuffer &, aurora::CopyBufferState) override
+            {
+                return aurora::FrameImportedBuffer{aurora::GraphBufferHandle{1u, nextBuf++}, true};
             }
 
             const aurora::FrameBuildInputs &inputs;

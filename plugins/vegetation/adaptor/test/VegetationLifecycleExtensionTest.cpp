@@ -455,16 +455,6 @@ namespace sky::vegetation::blind_test {
                 return backend.DestroyBuffer(handle);
             }
 
-            aurora::FrameOperationResult WritePersistentBuffer(aurora::BufferHandle handle, uint64_t offset, std::span<const std::byte> data) override
-            {
-                return backend.WriteHostBuffer(handle, offset, data);
-            }
-
-            std::optional<aurora::BackendBufferDesc> GetBufferDesc(aurora::BufferHandle handle) const noexcept override
-            {
-                return backend.GetBufferDesc(handle);
-            }
-
         private:
             aurora::IRenderBackend         &backend;
             const aurora::FrameBuildInputs &inputs;
@@ -521,6 +511,17 @@ namespace sky::vegetation::blind_test {
             {
                 return aurora::RasterUniformBinding{
                     set, binding, aurora::RasterBufferRange{aurora::GraphBufferHandle{1u, nextBuf++}, 0u, static_cast<uint64_t>(data.size())}, 0u};
+            }
+            std::variant<aurora::FrameError, aurora::FramePersistentBuffer>
+            CreatePersistentBuffer(const aurora::Buffer::Descriptor &desc) override
+            {
+                const aurora::BufferHandle handle{nextBuf++, 1u};
+                return MakePersistentBuffer(handle, desc);
+            }
+            std::variant<aurora::FrameError, aurora::FrameImportedBuffer>
+            ImportPersistentBuffer(const aurora::FramePersistentBuffer &, aurora::CopyBufferState) override
+            {
+                return aurora::FrameImportedBuffer{aurora::GraphBufferHandle{1u, nextBuf++}, true};
             }
 
             const aurora::FrameBuildInputs &inputs;

@@ -207,12 +207,13 @@ namespace sky::aurora {
                 result.push_back({entry.lease, entry.lease->activation});
         return result;
     }
-    std::vector<SceneExtensionUse> FrameFeatureRegistry::SnapshotExtensions() const
+    std::vector<SceneExtensionUse> FrameFeatureRegistry::SnapshotExtensions(bool includeDisabled) const
     {
         std::vector<SceneExtensionUse> result;
         for (const auto index : extensionOrder) {
             const auto found = extensions.find(index);
-            if (found != extensions.end() && found->second.lease && found->second.lease->enabled && found->second.lease->scene->enabled)
+            if (found != extensions.end() && found->second.lease &&
+                (includeDisabled || (found->second.lease->enabled && found->second.lease->scene->enabled)))
                 result.push_back({found->second.lease, found->second.lease->scene->activation});
         }
         return result;

@@ -137,10 +137,9 @@ namespace sky::particle {
 
     std::optional<aurora::RendererError> ValidateParticleRenderPayload(const aurora::FrameExtensionPayload &, bool validateValues = false);
 
-    // Reads either a typed ParticleFrameSnapshot or binary wire bytes already validated by ValidateParticleRenderPayload.
+    // Reads a typed ParticleFrameSnapshot already validated by ValidateParticleRenderPayload.
     class ParticleRenderPayloadReader {
     public:
-        explicit ParticleRenderPayloadReader(std::span<const std::byte> bytes);
         explicit ParticleRenderPayloadReader(const aurora::FrameExtensionPayload &payload);
 
         uint64_t WorldRevision() const noexcept { return worldRevision; }
@@ -154,8 +153,6 @@ namespace sky::particle {
         const ParticleFrameSnapshot *snapshot      = nullptr;
         size_t                       cpuCursor     = 0u;
         size_t                       gpuCursor     = 0u;
-        std::span<const std::byte>   bytes;
-        size_t                       offset        = 0u;
         uint64_t                     worldRevision = 0u;
         uint32_t                     cpuRemaining  = 0u;
         uint32_t                     gpuRemaining  = 0u;
