@@ -13,9 +13,8 @@
 #include <span>
 
 namespace sky::particle {
-    aurora::FrameOperationResult MeshRendererBackend::Prepare(aurora::FrameFeaturePrepareContext &context,
-                                                              const aurora::ShaderResources      &files,
-                                                              bool                                needReactive)
+    aurora::FrameOperationResult
+    MeshRendererBackend::Prepare(aurora::FrameFeaturePrepareContext &context, const aurora::ShaderResources &files, bool needReactive)
     {
         bool allPrimitivesReady = true;
         for (size_t i = 0u; i < primitives.size(); ++i) {
@@ -36,10 +35,10 @@ namespace sky::particle {
         const auto info = context.GetRendererInfo();
 
         // Stage newly created shaders and primitive buffers so partial failures release everything cleanly.
-        aurora::ShaderHandle newMeshShader;
-        aurora::ShaderHandle newReactiveShader;
+        aurora::ShaderHandle                                                         newMeshShader;
+        aurora::ShaderHandle                                                         newReactiveShader;
         std::array<PrimitiveBuffer, static_cast<size_t>(ParticleMeshPrimitive::END)> stagedPrimitives;
-        const auto cleanupStaged = [&]() {
+        const auto                                                                   cleanupStaged = [&]() {
             if (newMeshShader.IsValid()) {
                 (void)context.DestroyShader(newMeshShader);
             }
@@ -95,9 +94,9 @@ namespace sky::particle {
             staged.cpuVertices = BuildPrimitiveMeshVertices(prim);
             staged.vertexCount = static_cast<uint32_t>(staged.cpuVertices.size() / 2u);
             aurora::Buffer::Descriptor desc;
-            desc.size   = static_cast<uint64_t>(staged.cpuVertices.size()) * sizeof(Vector4);
-            desc.memory = aurora::MemoryType::GPU_ONLY;
-            desc.usage  = aurora::BufferUsageFlagBit::STORAGE | aurora::BufferUsageFlagBit::TRANSFER_DST;
+            desc.size    = static_cast<uint64_t>(staged.cpuVertices.size()) * sizeof(Vector4);
+            desc.memory  = aurora::MemoryType::GPU_ONLY;
+            desc.usage   = aurora::BufferUsageFlagBit::STORAGE | aurora::BufferUsageFlagBit::TRANSFER_DST;
             auto created = context.CreatePersistentBuffer(desc);
             if (const auto *err = std::get_if<aurora::FrameError>(&created)) {
                 cleanupStaged();
@@ -120,13 +119,13 @@ namespace sky::particle {
         return aurora::FrameOperationComplete{};
     }
 
-    aurora::FrameOperationResult MeshRendererBackend::EncodeDraw(aurora::FrameGraphBuildContext        &context,
-                                                                 const aurora::SceneStageViewContext   &stage,
-                                                                 const aurora::FrameExtensionPayload   &payload,
-                                                                 const ParticleRenderDataBinding       &binding,
-                                                                 const ParticleDecodedRenderer         &renderer,
-                                                                 aurora::FrameRasterPass               &colorPass,
-                                                                 aurora::FrameRasterPass               &reactivePass)
+    aurora::FrameOperationResult MeshRendererBackend::EncodeDraw(aurora::FrameGraphBuildContext      &context,
+                                                                 const aurora::SceneStageViewContext &stage,
+                                                                 const aurora::FrameExtensionPayload &payload,
+                                                                 const ParticleRenderDataBinding     &binding,
+                                                                 const ParticleDecodedRenderer       &renderer,
+                                                                 aurora::FrameRasterPass             &colorPass,
+                                                                 aurora::FrameRasterPass             &reactivePass)
     {
         if (!meshShader.IsValid() || (stage.temporalResponse.graph && !reactiveShader.IsValid()))
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Particle mesh shader is not prepared"};
@@ -160,8 +159,8 @@ namespace sky::particle {
             (void)ReadGpuParamBlock(renderer.paramBlockBytes, 0u, meshCfg);
 
         aurora::RasterBufferRange meshVertRange;
-        uint32_t                  vertexCount = 0u;
-        const uint64_t            frameSeq    = context.GetInputs().prepared ? context.GetInputs().prepared->packetSequence : 0u;
+        uint32_t                  vertexCount  = 0u;
+        const uint64_t            frameSeq     = context.GetInputs().prepared ? context.GetInputs().prepared->packetSequence : 0u;
         PrimitiveBuffer          *recordedSlot = nullptr;
         constexpr size_t          kTriBytes    = 6u * sizeof(Vector4);
         constexpr size_t          kVertBytes   = 2u * sizeof(Vector4);
@@ -175,7 +174,7 @@ namespace sky::particle {
             const uint32_t primRaw = static_cast<uint32_t>(
                 std::clamp(meshCfg.flags.x, 0.f, static_cast<float>(static_cast<uint32_t>(ParticleMeshPrimitive::END) - 1u)) + 0.5f);
             const auto   prim    = (primRaw < static_cast<uint32_t>(ParticleMeshPrimitive::END) &&
-                                    static_cast<ParticleMeshPrimitive>(primRaw) != ParticleMeshPrimitive::ASSET)
+                               static_cast<ParticleMeshPrimitive>(primRaw) != ParticleMeshPrimitive::ASSET)
                                        ? static_cast<ParticleMeshPrimitive>(primRaw)
                                        : ParticleMeshPrimitive::CUBE;
             const size_t primIdx = static_cast<size_t>(prim);
@@ -209,26 +208,29 @@ namespace sky::particle {
         sceneToLogical.v[5] = -1.f;
 
         shared::ParticleMeshParams params{};
-        params.viewProjection    = target->logicalToClip * sceneToLogical * stage.view.view.projection * stage.view.view.view;
-        params.emitterToWorld    = binding.emitterToWorld;
-        const auto viewInv       = stage.view.view.view.Inverse();
-        params.cameraRight       = {viewInv.v[0], viewInv.v[1], viewInv.v[2], 0.f};
-        params.cameraUp          = {viewInv.v[4], viewInv.v[5], viewInv.v[6], 0.f};
-        params.cameraPosition    = {viewInv.v[12], viewInv.v[13], viewInv.v[14], stage.view.view.projection.v[15] != 0.f ? 1.f : 0.f};
+        params.viewProjection = target->logicalToClip * sceneToLogical * stage.view.view.projection * stage.view.view.view;
+        params.emitterToWorld = binding.emitterToWorld;
+        const auto viewInv    = stage.view.view.view.Inverse();
+        params.cameraRight    = {viewInv.v[0], viewInv.v[1], viewInv.v[2], 0.f};
+        params.cameraUp       = {viewInv.v[4], viewInv.v[5], viewInv.v[6], 0.f};
+        params.cameraPosition = {viewInv.v[12], viewInv.v[13], viewInv.v[14], stage.view.view.projection.v[15] != 0.f ? 1.f : 0.f};
 
         const auto *bb             = aurora::BlackboardFromStageContext(stage);
         const auto  fog            = (bb && bb->medium) ? *bb->medium : aurora::SceneHeightFog{};
         const auto  mediumLighting = bb ? bb->mediumLighting : aurora::SceneMediumLightingResources{};
         params.medium              = {fog.extinction, fog.baseHeight, 1.f / fog.scaleHeight, fog.maxDistance};
-        params.mediumColor       = {fog.color.x, fog.color.y, fog.color.z,
-                                    renderer.blend == ParticleBlendMode::ALPHA ? 0.f
-                                    : renderer.blend == ParticleBlendMode::PREMULTIPLIED ? 1.f
-                                                                                         : 2.f};
-        params.meshScaleEmissive = meshCfg.scaleEmissive;
-        params.meshFlags         = {binding.simSpace == ParticleSimSpace::LOCAL ? 1.f : 0.f, binding.useIndirection ? 1.f : 0.f,
-                                    meshCfg.flags.y, meshCfg.flags.z};
-        params.lightDir          = {0.4f, 0.85f, 0.35f, 0.f};
-        const auto volume        = aurora::PackSceneMedium(fog);
+        params.mediumColor         = {fog.color.x, fog.color.y, fog.color.z,
+                              renderer.blend == ParticleBlendMode::ALPHA           ? 0.f
+                                      : renderer.blend == ParticleBlendMode::PREMULTIPLIED ? 1.f
+                                                                                           : 2.f};
+        params.meshScaleEmissive   = meshCfg.scaleEmissive;
+        params.meshFlags           = {binding.simSpace == ParticleSimSpace::LOCAL ? 1.f : 0.f, binding.useIndirection ? 1.f : 0.f, meshCfg.flags.y,
+                            meshCfg.flags.z};
+        params.lightDir            = {0.4f, 0.85f, 0.35f, 0.f};
+        const float preExp         = bb ? bb->frameExposure.preExposure : stage.preExposure;
+        const float invPreExp      = bb ? bb->frameExposure.invPreExposure : stage.invPreExposure;
+        params.exposure            = {preExp, invPreExp, 0.f, 0.f};
+        const auto volume          = aurora::PackSceneMedium(fog);
         std::copy(volume.begin(), volume.end(), params.volume);
 
         aurora::PassResourceBindings bindings(shared::GetParticleMeshPassReflection());
@@ -246,8 +248,7 @@ namespace sky::particle {
         if (const auto r = bindings.Image(shared::ParticleMeshPassBindings::gMeshCloudOpticalDepth, mediumLighting.cloudOpticalDepth);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
-        if (const auto r =
-                bindings.Image(shared::ParticleMeshPassBindings::gMeshMultipleScattering, mediumLighting.atmosphereIncident, {}, true);
+        if (const auto r = bindings.Image(shared::ParticleMeshPassBindings::gMeshMultipleScattering, mediumLighting.atmosphereIncident, {}, true);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
         if (const auto r = bindings.Image(shared::ParticleMeshPassBindings::gMeshCloudScattering, mediumLighting.cloudScattering, {}, true);

@@ -18,9 +18,8 @@ namespace sky::aurora {
         std::variant<FrameError, GraphImageHandle> Apply(FrameGraphBuildContext   &context,
                                                          GraphImageHandle          hdrColor,
                                                          Extent2D                  extent,
-                                                         PixelFormat               hdrFormat,
                                                          const SceneBloomSettings &settings,
-                                                         float                     exposureLog2);
+                                                         float                     residualExposureLog2);
         void                                       Reset();
 
     private:
@@ -30,19 +29,15 @@ namespace sky::aurora {
                                            const shared::BloomParams &params,
                                            GraphImageHandle           source,
                                            GraphImageHandle           secondary,
-                                           bool                       bindSampler,
                                            GraphImageHandle           destination,
                                            Extent2D                   destinationExtent,
                                            const char                *profileLabel);
 
         ShaderHandle                prefilter;
-        ShaderHandle                prefilter32f;
         ShaderHandle                downsample;
         ShaderHandle                anamorphicBlur;
         ShaderHandle                anamorphicCombine;
         ShaderHandle                upsample;
-        ShaderHandle                composite;
-        ShaderHandle                composite32f;
         SamplerHandle               linearSampler;
         std::optional<RendererInfo> preparedInfo;
     };

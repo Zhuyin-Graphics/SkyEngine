@@ -56,9 +56,14 @@ if (SKY_BUILD_TEST)
             Terrain
             Aurora.Core.Static
             Aurora.Pipeline.Static
+            Aurora.ShaderCompiler.Static
             3rdParty::googletest
         WORKING_DIR
             $<TARGET_FILE_DIR:TerrainAdaptorTest>
+    )
+    target_compile_definitions(TerrainAdaptorTest PRIVATE
+        AURORA_SHADER_ASSET_DIR="${PROJECT_SOURCE_DIR}/engine/aurora/assets/shaders"
+        TERRAIN_SHADER_ASSET_DIR="${PROJECT_SOURCE_DIR}/plugins/terrain/assets/shaders"
     )
 
     sky_add_test(TARGET Terrain.ModuleTest

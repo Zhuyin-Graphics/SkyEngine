@@ -20,8 +20,7 @@
 
 namespace sky::particle {
     namespace {
-        constexpr aurora::SceneExtensionTypeId kParticleViewStageSlotId =
-            aurora::MakeSceneExtensionTypeId("sky::particle::ParticleViewStageState");
+        constexpr aurora::SceneExtensionTypeId kParticleViewStageSlotId = aurora::MakeSceneExtensionTypeId("sky::particle::ParticleViewStageState");
     }
 
     struct ParticleRenderFeature::ViewStageState {
@@ -135,7 +134,7 @@ namespace sky::particle {
         colorPass.load         = aurora::LoadOp::LOAD;
         colorPass.store        = aurora::StoreOp::STORE;
         colorPass.depth        = aurora::RasterDepthAttachment{
-            .image = viewStage.depth, .load = aurora::LoadOp::LOAD, .store = aurora::StoreOp::STORE, .clear = 1.f, .readOnly = true};
+                   .image = viewStage.depth, .load = aurora::LoadOp::LOAD, .store = aurora::StoreOp::STORE, .clear = 1.f, .readOnly = true};
 
         aurora::FrameRasterPass reactivePass;
         reactivePass.color        = viewStage.temporalResponse;
@@ -148,7 +147,7 @@ namespace sky::particle {
         const auto                               ensureDummyIndex = [&]() -> std::variant<aurora::FrameError, aurora::RasterBufferRange> {
             if (!dummyIndexRange) {
                 static constexpr uint32_t kZero = 0u;
-                const auto up = context.Upload(std::as_bytes(std::span{&kZero, 1}), aurora::BufferUsageFlagBit::STORAGE);
+                const auto                up = context.Upload(std::as_bytes(std::span{&kZero, 1}), aurora::BufferUsageFlagBit::STORAGE);
                 if (const auto *e = std::get_if<aurora::FrameError>(&up))
                     return *e;
                 dummyIndexRange = std::get<aurora::RasterBufferRange>(up);
@@ -156,8 +155,8 @@ namespace sky::particle {
             return *dummyIndexRange;
         };
 
-        const auto dispatchRenderers = [&](const ParticleRenderDataBinding &binding, const std::vector<ParticleDecodedRenderer> &renderers)
-            -> aurora::FrameOperationResult {
+        const auto dispatchRenderers = [&](const ParticleRenderDataBinding            &binding,
+                                           const std::vector<ParticleDecodedRenderer> &renderers) -> aurora::FrameOperationResult {
             for (const auto &r : renderers) {
                 const size_t idx = static_cast<size_t>(r.type);
                 if (idx >= backends.size() || !backends[idx])
@@ -184,8 +183,8 @@ namespace sky::particle {
             if (const auto *e = std::get_if<aurora::FrameError>(&dummyIdx))
                 return *e;
 
-            const bool needsCpuStates = std::any_of(cpuRec.renderers.begin(), cpuRec.renderers.end(),
-                                                    [](const auto &r) { return r.type == ParticleRendererType::RIBBON; });
+            const bool needsCpuStates =
+                std::any_of(cpuRec.renderers.begin(), cpuRec.renderers.end(), [](const auto &r) { return r.type == ParticleRendererType::RIBBON; });
             cpuStateCopy.clear();
             if (needsCpuStates) {
                 cpuStateCopy.resize(cpuRec.stateCount);
@@ -211,7 +210,7 @@ namespace sky::particle {
         }
 
         // 2. GPU-simulated emitters: consume precomputed PRE_VIEW_COMPUTE batch (or run on demand for standalone callers).
-        const ViewStageState::PayloadBatch *precomputedBatch = nullptr;
+        const ViewStageState::PayloadBatch   *precomputedBatch = nullptr;
         std::shared_ptr<const ViewStageState> stageState;
         if (const auto *bb = aurora::BlackboardFromStageContext(viewStage)) {
             stageState = bb->GetSlot<ViewStageState>(kParticleViewStageSlotId);
@@ -280,14 +279,17 @@ namespace sky::particle {
                                                               const aurora::FrameExtensionPayload   &payload)
     {
         const aurora::SceneStageViewContext viewStage{
-            .view             = stage.view,
-            .color            = stage.color,
-            .depth            = stage.depth,
-            .stableDepth      = stage.depth,
-            .temporalResponse = stage.temporalResponse,
-            .extent           = stage.extent,
-            .reverseDepth     = stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE,
-            .blackboard       = stage.blackboard,
+            .view                  = stage.view,
+            .color                 = stage.color,
+            .depth                 = stage.depth,
+            .stableDepth           = stage.depth,
+            .temporalResponse      = stage.temporalResponse,
+            .extent                = stage.extent,
+            .reverseDepth          = stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE,
+            .blackboard            = stage.blackboard,
+            .preExposure           = stage.preExposure,
+            .invPreExposure        = stage.invPreExposure,
+            .sceneMediumPassActive = stage.sceneMediumPassActive,
         };
         return BuildTransparentStage(context, viewStage, payload);
     }

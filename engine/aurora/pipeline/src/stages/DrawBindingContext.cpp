@@ -54,6 +54,12 @@ namespace sky::aurora {
         viewObjectAuxOffsets.clear();
         viewObjectMotionValid.clear();
         viewSet3Groups.clear();
+        frameExposure = {1.f, 1.f, 1.f, 0.f};
+    }
+
+    void DrawBindingContext::SetFrameExposure(float preExposure, float invPreExposure, float prevPreExposure, float residualExposureLog2) noexcept
+    {
+        frameExposure = {preExposure, invPreExposure, prevPreExposure, residualExposureLog2};
     }
 
     void DrawBindingContext::ClearPerFrameCaches()
@@ -64,7 +70,8 @@ namespace sky::aurora {
         viewObjectAuxOffsets.clear();
         viewObjectMotionValid.clear();
         viewSet3Groups.clear();
-        cacheGraph = 0;
+        cacheGraph    = 0;
+        frameExposure = {1.f, 1.f, 1.f, 0.f};
     }
 
     void DrawBindingContext::Reset()
@@ -73,6 +80,7 @@ namespace sky::aurora {
         materialCache.Reset();
         cacheSlot         = {};
         pointClampSampler = {};
+        frameExposure     = {1.f, 1.f, 1.f, 0.f};
     }
 
     FrameOperationResult
@@ -117,7 +125,7 @@ namespace sky::aurora {
                 if (!view.skinning || auxIndex >= view.skinning->size()) {
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Prepared skinned draw is missing its skinning palette"};
                 }
-                curSkin = view.skinning->at(auxIndex);
+                curSkin  = view.skinning->at(auxIndex);
                 auto off = batchUploader.AppendSkinning(curSkin, false);
                 if (const auto *error = std::get_if<FrameError>(&off)) {
                     return *error;
@@ -127,7 +135,7 @@ namespace sky::aurora {
                 if (!view.instances || auxIndex >= view.instances->size()) {
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Prepared instanced draw is missing its instance transforms"};
                 }
-                curInst = view.instances->at(auxIndex);
+                curInst  = view.instances->at(auxIndex);
                 auto off = batchUploader.AppendInstances(curInst, false);
                 if (const auto *error = std::get_if<FrameError>(&off)) {
                     return *error;
@@ -215,7 +223,7 @@ namespace sky::aurora {
         if (tag.Empty() || !scissor.extent.width || !scissor.extent.height) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Draw resolution requires a technique tag and non-empty scissor"};
         }
-        const auto &items = (list == PreparedDrawList::SHADOW_CASTERS) ? view.preparedShadowCasters : view.preparedDraws;
+        const auto                    &items = (list == PreparedDrawList::SHADOW_CASTERS) ? view.preparedShadowCasters : view.preparedDraws;
         std::vector<PipelineSceneDraw> out;
         out.reserve(items.size());
 
@@ -242,8 +250,8 @@ namespace sky::aurora {
                 }
                 skinning = view.skinning->at(item.auxIndex);
             } else if (instanced) {
-                if (!view.instances || item.auxIndex == UINT32_MAX || item.auxIndex >= view.instances->size() ||
-                    !view.instances->at(item.auxIndex) || view.instances->at(item.auxIndex)->transforms.empty()) {
+                if (!view.instances || item.auxIndex == UINT32_MAX || item.auxIndex >= view.instances->size() || !view.instances->at(item.auxIndex) ||
+                    view.instances->at(item.auxIndex)->transforms.empty()) {
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Prepared instanced draw is missing its instance transforms"};
                 }
                 instances     = view.instances->at(item.auxIndex);
@@ -323,9 +331,7 @@ namespace sky::aurora {
         return draw;
     }
 
-    void DrawBindingContext::FillDrawPushConstants(RasterDraw                   &draw,
-                                                   const ShaderReflection       &reflection,
-                                                   const SceneDrawPushConstants &push) noexcept
+    void DrawBindingContext::FillDrawPushConstants(RasterDraw &draw, const ShaderReflection &reflection, const SceneDrawPushConstants &push) noexcept
     {
         if (reflection.pushConstants.empty()) {
             draw.pushConstants = {};
@@ -379,9 +385,8 @@ namespace sky::aurora {
         }
     }
 
-    FrameOperationResult DrawBindingContext::ValidatePerDrawAuxContracts(const FrameGraphBuildContext &context,
-                                                                         ShaderHandle                  shader,
-                                                                         const PipelineSceneDraw      &src) const
+    FrameOperationResult
+    DrawBindingContext::ValidatePerDrawAuxContracts(const FrameGraphBuildContext &context, ShaderHandle shader, const PipelineSceneDraw &src) const
     {
         const bool shaderWantsSkin = ShaderDeclaresSlot(context, shader, shared::SkinningBatchBindings::gSkinningPalette.set,
                                                         shared::SkinningBatchBindings::gSkinningPalette.binding);
@@ -399,7 +404,7 @@ namespace sky::aurora {
     FrameOperationResult DrawBindingContext::BindGlobal(FrameGraphBuildContext &context, PassResourceBindings &bindings, bool needsPointSampler)
     {
         const auto                &frame = *context.GetInputs().prepared;
-        const shared::GlobalParams params{{static_cast<float>(frame.timeSeconds), frame.deltaSeconds, 0, 0}};
+        const shared::GlobalParams params{{static_cast<float>(frame.timeSeconds), frame.deltaSeconds, 0.f, 0.f}, frameExposure};
         if (!std::isfinite(params.frameTime.x) || !std::isfinite(params.frameTime.y)) {
             return FrameError{.code = FrameErrorCode::INVALID_ARGUMENT, .message = "Frame time exceeds shader float range"};
         }
@@ -409,8 +414,8 @@ namespace sky::aurora {
         if (needsPointSampler) {
             if (!pointClampSampler.IsValid()) {
                 Sampler::Descriptor desc;
-                desc.minFilter    = desc.magFilter = Filter::NEAREST;
-                desc.mipmapMode   = MipFilter::NEAREST;
+                desc.minFilter = desc.magFilter = Filter::NEAREST;
+                desc.mipmapMode                 = MipFilter::NEAREST;
                 desc.addressModeU = desc.addressModeV = desc.addressModeW = WrapMode::CLAMP_TO_EDGE;
                 const auto created                                        = context.CreateSampler(desc);
                 if (const auto *error = std::get_if<FrameError>(&created)) {
@@ -445,8 +450,8 @@ namespace sky::aurora {
         std::array<PassBindings, 2>  passes;
         std::vector<HoistedPassSets> hoistedSets;
         PassResourceBindings         global(shared::GetGlobalBlockReflection());
-        const bool                   needsPointSampler = AnyDrawUsesSlot(
-            context, draws, shared::GlobalBlockBindings::gPointClampSampler.set, shared::GlobalBlockBindings::gPointClampSampler.binding);
+        const bool                   needsPointSampler = AnyDrawUsesSlot(context, draws, shared::GlobalBlockBindings::gPointClampSampler.set,
+                                                                         shared::GlobalBlockBindings::gPointClampSampler.binding);
         if (const auto result = BindGlobal(context, global, needsPointSampler); std::holds_alternative<FrameError>(result)) {
             return result;
         }
@@ -469,8 +474,8 @@ namespace sky::aurora {
                     return resource.set == shared::OpaquePassBindings::gOpaquePass.set &&
                            resource.binding == shared::OpaquePassBindings::gOpaquePass.binding;
                 });
-                const auto passIndex = static_cast<size_t>(passResource != reflection.resources.end() &&
-                                                           passResource->type == ShaderResourceType::UNIFORM_BUFFER_DYNAMIC);
+                const auto passIndex    = static_cast<size_t>(passResource != reflection.resources.end() &&
+                                                              passResource->type == ShaderResourceType::UNIFORM_BUFFER_DYNAMIC);
                 auto      &passBindings = passes[passIndex].bindings;
                 auto      &ready        = passes[passIndex].ready;
                 if (passResource != reflection.resources.end() && !ready) {
@@ -482,8 +487,8 @@ namespace sky::aurora {
                 }
                 const PassResourceBindings *invariantGroups[]{&global, &passBindings, &lighting, &environment, &gi};
                 FrameBindingGroups          groups{};
-                if (const auto result = PassResourceBindings::ApplySets(context, shader, kInvariantSetMask, invariantGroups, groups);
-                    const auto *error = std::get_if<FrameError>(&result)) {
+                if (const auto  result = PassResourceBindings::ApplySets(context, shader, kInvariantSetMask, invariantGroups, groups);
+                    const auto *error  = std::get_if<FrameError>(&result)) {
                     return FrameError{.code = error->code, .message = "Shader does not match the scene pass declarations: " + error->message};
                 }
                 auto set3Res = GetOrBuildSet3Group(context, shader);
@@ -533,8 +538,8 @@ namespace sky::aurora {
         };
         std::vector<HoistedPassSets> hoistedSets;
         PassResourceBindings         global(shared::GetGlobalBlockReflection());
-        const bool                   needsPointSampler = AnyDrawUsesSlot(
-            context, draws, shared::GlobalBlockBindings::gPointClampSampler.set, shared::GlobalBlockBindings::gPointClampSampler.binding);
+        const bool                   needsPointSampler = AnyDrawUsesSlot(context, draws, shared::GlobalBlockBindings::gPointClampSampler.set,
+                                                                         shared::GlobalBlockBindings::gPointClampSampler.binding);
         if (const auto result = BindGlobal(context, global, needsPointSampler); std::holds_alternative<FrameError>(result)) {
             return result;
         }
@@ -553,7 +558,7 @@ namespace sky::aurora {
             const auto &reflection = *reflPtr;
             const auto  find       = [&](auto slot) {
                 return std::find_if(reflection.resources.begin(), reflection.resources.end(),
-                                    [&](const auto &resource) { return resource.set == slot.set && resource.binding == slot.binding; });
+                                           [&](const auto &resource) { return resource.set == slot.set && resource.binding == slot.binding; });
             };
             auto hoistedIt = std::ranges::find(hoistedSets, shader, &HoistedPassSets::shader);
             if (hoistedIt == hoistedSets.end()) {
@@ -586,8 +591,8 @@ namespace sky::aurora {
                 }
                 const PassResourceBindings *invariantGroups[]{&global, &passBindings, &lighting, &environment, &gi};
                 FrameBindingGroups          groups{};
-                if (const auto result = PassResourceBindings::ApplySets(context, shader, kInvariantSetMask, invariantGroups, groups);
-                    const auto *error = std::get_if<FrameError>(&result)) {
+                if (const auto  result = PassResourceBindings::ApplySets(context, shader, kInvariantSetMask, invariantGroups, groups);
+                    const auto *error  = std::get_if<FrameError>(&result)) {
                     return FrameError{.code = error->code, .message = "Transparent shader does not match pass declarations: " + error->message};
                 }
                 auto set3Res = GetOrBuildSet3Group(context, shader);
@@ -649,7 +654,7 @@ namespace sky::aurora {
         PassResourceBindings         global(shared::GetGlobalBlockReflection());
         const bool                   needsPointSampler = std::ranges::any_of(casterIndices, [&](uint32_t idx) {
             return ShaderDeclaresSlot(context, baseCasters[idx].material.shader, shared::GlobalBlockBindings::gPointClampSampler.set,
-                                      shared::GlobalBlockBindings::gPointClampSampler.binding);
+                                                        shared::GlobalBlockBindings::gPointClampSampler.binding);
         });
         if (const auto result = BindGlobal(context, global, needsPointSampler); std::holds_alternative<FrameError>(result)) {
             return result;
@@ -676,8 +681,8 @@ namespace sky::aurora {
             if (hoistedIt == hoistedSets.end()) {
                 const PassResourceBindings *invariantGroups[]{&global, &pass};
                 FrameBindingGroups          groups{};
-                if (const auto result = PassResourceBindings::ApplySets(context, shader, kInvariantSetMask, invariantGroups, groups);
-                    const auto *error = std::get_if<FrameError>(&result)) {
+                if (const auto  result = PassResourceBindings::ApplySets(context, shader, kInvariantSetMask, invariantGroups, groups);
+                    const auto *error  = std::get_if<FrameError>(&result)) {
                     return FrameError{.code = error->code, .message = "Shadow shader does not match pass declarations: " + error->message};
                 }
                 auto set3Res = GetOrBuildSet3Group(context, shader);

@@ -18,9 +18,8 @@
 
 namespace sky::terrain {
     namespace {
-        constexpr uint32_t kMaxPayloadTiles = 16384u;
-        constexpr aurora::SceneExtensionTypeId kTerrainViewStageSlotId =
-            aurora::MakeSceneExtensionTypeId("sky::terrain::TerrainViewStageState");
+        constexpr uint32_t                     kMaxPayloadTiles        = 16384u;
+        constexpr aurora::SceneExtensionTypeId kTerrainViewStageSlotId = aurora::MakeSceneExtensionTypeId("sky::terrain::TerrainViewStageState");
 
         bool IsFiniteVec3(const Vector3 &v) noexcept
         {
@@ -58,7 +57,8 @@ namespace sky::terrain {
                     return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT, "Terrain tile height payload is incomplete"};
                 }
                 if (!std::isfinite(tile.minHeight) || !std::isfinite(tile.maxHeight) || tile.minHeight > tile.maxHeight) {
-                    return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT, "Terrain tile height bounds must be finite and ordered"};
+                    return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
+                                                 "Terrain tile height bounds must be finite and ordered"};
                 }
                 for (const float h : tile.heights) {
                     if (!std::isfinite(h)) {
@@ -96,10 +96,10 @@ namespace sky::terrain {
         }
 
         std::variant<aurora::FrameError, aurora::ShaderHandle> CompileComputeProgram(aurora::FrameFeaturePrepareContext &context,
-                                                                                  const aurora::ShaderResources      &files,
-                                                                                  aurora::API                         backend,
-                                                                                  const char                         *relPath,
-                                                                                  const char                         *csEntry)
+                                                                                     const aurora::ShaderResources      &files,
+                                                                                     aurora::API                         backend,
+                                                                                     const char                         *relPath,
+                                                                                     const char                         *csEntry)
         {
             aurora::ShaderTechnique tech;
             tech.compute        = {.relativePath = relPath, .entry = csEntry};
@@ -118,8 +118,8 @@ namespace sky::terrain {
         }
     } // namespace
 
-    std::variant<aurora::RendererError, aurora::FrameExtensionPayload>
-    EncodeTerrainRenderSnapshot(TerrainRenderSnapshot snapshot, aurora::ViewportId output)
+    std::variant<aurora::RendererError, aurora::FrameExtensionPayload> EncodeTerrainRenderSnapshot(TerrainRenderSnapshot snapshot,
+                                                                                                   aurora::ViewportId    output)
     {
         if (!output.IsValid()) {
             return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT, "Terrain payload requires valid output"};
@@ -136,8 +136,7 @@ namespace sky::terrain {
         return payload;
     }
 
-    std::variant<aurora::RendererError, aurora::FrameExtensionPayload>
-    EncodeTerrainViewportUnbind(aurora::ViewportId output)
+    std::variant<aurora::RendererError, aurora::FrameExtensionPayload> EncodeTerrainViewportUnbind(aurora::ViewportId output)
     {
         if (!output.IsValid()) {
             return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT, "Terrain unbind payload requires valid output"};
@@ -151,8 +150,7 @@ namespace sky::terrain {
         return payload;
     }
 
-    std::variant<aurora::RendererError, const TerrainRenderSnapshot *>
-    DecodeTerrainRenderPayload(const aurora::FrameExtensionPayload &payload)
+    std::variant<aurora::RendererError, const TerrainRenderSnapshot *> DecodeTerrainRenderPayload(const aurora::FrameExtensionPayload &payload)
     {
         if (payload.feature != Name("terrain")) {
             return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, "Unexpected terrain payload feature name"};
@@ -189,8 +187,8 @@ namespace sky::terrain {
 
     struct TerrainRenderFeature::ViewStageState {
         Uuid                                      worldId;
-        uint32_t                                  lodLayers          = 0u;
-        uint64_t                                  tileTableBytes     = 0u;
+        uint32_t                                  lodLayers      = 0u;
+        uint64_t                                  tileTableBytes = 0u;
         aurora::GraphBufferHandle                 blockVertexHandle{};
         aurora::GraphBufferHandle                 blockIndexHandle{};
         aurora::GraphImageHandle                  heightAtlasHandle{};
@@ -204,7 +202,9 @@ namespace sky::terrain {
         std::vector<GpuTerrainBlockInstance>      candidates;
     };
 
-    TerrainRenderFeature::TerrainRenderFeature(aurora::ShaderResources resources) : files(std::move(resources)) {}
+    TerrainRenderFeature::TerrainRenderFeature(aurora::ShaderResources resources) : files(std::move(resources))
+    {
+    }
 
     TerrainRenderFeature::~TerrainRenderFeature() = default;
 
@@ -232,8 +232,7 @@ namespace sky::terrain {
 
     aurora::FrameOperationResult TerrainRenderFeature::EnsureShaders(aurora::FrameFeaturePrepareContext &context, bool needGpuCull)
     {
-        if (clipmapShader.IsValid() && depthShader.IsValid() &&
-            (!needGpuCull || (cullResetShader.IsValid() && cullBlocksShader.IsValid()))) {
+        if (clipmapShader.IsValid() && depthShader.IsValid() && (!needGpuCull || (cullResetShader.IsValid() && cullBlocksShader.IsValid()))) {
             return aurora::FrameOperationComplete{};
         }
         if (files.mode == aurora::ShaderResourceMode::DEVELOPMENT && !files.sources) {
@@ -342,8 +341,7 @@ namespace sky::terrain {
         DestroyBlockMeshBuffers(context, world);
     }
 
-    aurora::FrameOperationResult
-    TerrainRenderFeature::EnsureBlockMeshBuffers(aurora::FrameFeaturePrepareContext &context, WorldGpuState &world)
+    aurora::FrameOperationResult TerrainRenderFeature::EnsureBlockMeshBuffers(aurora::FrameFeaturePrepareContext &context, WorldGpuState &world)
     {
         const uint32_t quads        = std::max(2u, (world.material.clipmapBlockQuads + 1u) & ~1u);
         const bool     enableSkirts = world.material.enableSkirts;
@@ -407,7 +405,7 @@ namespace sky::terrain {
         }
         const uint64_t neededBytes = std::max<uint64_t>(256u, static_cast<uint64_t>(world.cachedTileTable.size()) * sizeof(Vector4));
         if (!world.tileTableBuffer.IsValid() || world.tileTableBufferBytes < neededBytes) {
-            const uint64_t grownCap = world.tileTableBufferBytes + (world.tileTableBufferBytes / 2u);
+            const uint64_t             grownCap = world.tileTableBufferBytes + (world.tileTableBufferBytes / 2u);
             aurora::Buffer::Descriptor desc;
             desc.size   = NextBufferCapacity(std::max(neededBytes, grownCap), 4096u);
             desc.memory = aurora::MemoryType::GPU_ONLY;
@@ -428,18 +426,16 @@ namespace sky::terrain {
         return aurora::FrameOperationComplete{};
     }
 
-    void TerrainRenderFeature::ApplySnapshot(aurora::FrameFeaturePrepareContext &context,
-                                             WorldGpuState                      &world,
-                                             const TerrainRenderSnapshot        &snapshot)
+    void TerrainRenderFeature::ApplySnapshot(aurora::FrameFeaturePrepareContext &context, WorldGpuState &world, const TerrainRenderSnapshot &snapshot)
     {
         if (snapshot.revision <= world.lastAppliedRevision && !snapshot.resetAll) {
             return;
         }
         const uint32_t targetLayers = std::clamp(snapshot.meta.lodCount > 0u ? snapshot.meta.lodCount : 1u, 1u, TerrainAtlasManager::kMaxLodLayers);
         const uint32_t targetDim    = ResolveAtlasDimension(snapshot.meta, snapshot.material);
-        const bool     metaChanged  = world.atlasLayers != targetLayers || world.atlasDim != targetDim || world.meta.tileSize != snapshot.meta.tileSize;
-        world.meta                  = snapshot.meta;
-        world.material              = snapshot.material;
+        const bool metaChanged = world.atlasLayers != targetLayers || world.atlasDim != targetDim || world.meta.tileSize != snapshot.meta.tileSize;
+        world.meta             = snapshot.meta;
+        world.material         = snapshot.material;
 
         if (snapshot.resetAll || metaChanged || world.lastAppliedRevision == 0u) {
             world.atlas.Configure(snapshot.meta, targetDim, targetDim);
@@ -613,8 +609,7 @@ namespace sky::terrain {
                 DestroyWorldBuffers(context, world);
                 continue;
             }
-            const bool hadBuffers =
-                world.blockVertexBuffer.IsValid() || world.blockIndexBuffer.IsValid() || world.tileTableBuffer.IsValid();
+            const bool hadBuffers = world.blockVertexBuffer.IsValid() || world.blockIndexBuffer.IsValid() || world.tileTableBuffer.IsValid();
             if (!hadBuffers) {
                 newlyInitializedWorlds.push_back(wid);
             }
@@ -628,8 +623,7 @@ namespace sky::terrain {
             if (remaining > 0u) {
                 auto batch = world.atlas.ConsumePendingUploads(remaining);
                 if (!batch.empty()) {
-                    world.frameUploads.insert(world.frameUploads.end(), std::make_move_iterator(batch.begin()),
-                                              std::make_move_iterator(batch.end()));
+                    world.frameUploads.insert(world.frameUploads.end(), std::make_move_iterator(batch.begin()), std::make_move_iterator(batch.end()));
                     world.uploadsRecordedSeq.reset();
                 }
             }
@@ -644,10 +638,8 @@ namespace sky::terrain {
         return aurora::FrameOperationComplete{};
     }
 
-    std::variant<aurora::FrameError, std::shared_ptr<TerrainRenderFeature::ViewStageState>>
-    TerrainRenderFeature::BuildPreViewCompute(aurora::FrameGraphBuildContext      &context,
-                                              const aurora::SceneStageViewContext &viewStage,
-                                              const aurora::FrameExtensionPayload &payload)
+    std::variant<aurora::FrameError, std::shared_ptr<TerrainRenderFeature::ViewStageState>> TerrainRenderFeature::BuildPreViewCompute(
+        aurora::FrameGraphBuildContext &context, const aurora::SceneStageViewContext &viewStage, const aurora::FrameExtensionPayload &payload)
     {
         if (viewStage.view.id.IsValid() && viewStage.view.view.output.IsValid()) {
             viewBindings[{viewStage.view.id.index, viewStage.view.id.generation}] = {
@@ -710,13 +702,13 @@ namespace sky::terrain {
         }
 
         // Idempotent buffer import keyed on frame-commit status (never flips mid-graph across views/stages).
-        auto vbImp = context.ImportBuffer(world.blockVertexBuffer, aurora::CopyBufferState::COMMON, aurora::CopyBufferState::COMMON,
-                                          world.blockMeshCommitted);
+        auto vbImp =
+            context.ImportBuffer(world.blockVertexBuffer, aurora::CopyBufferState::COMMON, aurora::CopyBufferState::COMMON, world.blockMeshCommitted);
         if (const auto *err = std::get_if<aurora::FrameError>(&vbImp)) {
             return *err;
         }
-        auto ibImp = context.ImportBuffer(world.blockIndexBuffer, aurora::CopyBufferState::COMMON, aurora::CopyBufferState::COMMON,
-                                          world.blockMeshCommitted);
+        auto ibImp =
+            context.ImportBuffer(world.blockIndexBuffer, aurora::CopyBufferState::COMMON, aurora::CopyBufferState::COMMON, world.blockMeshCommitted);
         if (const auto *err = std::get_if<aurora::FrameError>(&ibImp)) {
             return *err;
         }
@@ -736,21 +728,21 @@ namespace sky::terrain {
             }
             const auto &vbRange = std::get<aurora::RasterBufferRange>(upVb);
             const auto &ibRange = std::get<aurora::RasterBufferRange>(upIb);
-            if (const auto r = context.Copy(aurora::BufferCopyPass{vbRange.buffer, blockVertexHandle, vbRange.offset, 0u, vbRange.size, true,
-                                                                   "terrain.upload.block_vb"});
+            if (const auto r = context.Copy(
+                    aurora::BufferCopyPass{vbRange.buffer, blockVertexHandle, vbRange.offset, 0u, vbRange.size, true, "terrain.upload.block_vb"});
                 const auto *err = std::get_if<aurora::FrameError>(&r)) {
                 return *err;
             }
-            if (const auto r = context.Export(aurora::GraphBufferExport{blockVertexHandle, 0u, vbRange.size});
+            if (const auto  r   = context.Export(aurora::GraphBufferExport{blockVertexHandle, 0u, vbRange.size});
                 const auto *err = std::get_if<aurora::FrameError>(&r)) {
                 return *err;
             }
-            if (const auto r = context.Copy(aurora::BufferCopyPass{ibRange.buffer, blockIndexHandle, ibRange.offset, 0u, ibRange.size, true,
-                                                                   "terrain.upload.block_ib"});
+            if (const auto r = context.Copy(
+                    aurora::BufferCopyPass{ibRange.buffer, blockIndexHandle, ibRange.offset, 0u, ibRange.size, true, "terrain.upload.block_ib"});
                 const auto *err = std::get_if<aurora::FrameError>(&r)) {
                 return *err;
             }
-            if (const auto r = context.Export(aurora::GraphBufferExport{blockIndexHandle, 0u, ibRange.size});
+            if (const auto  r   = context.Export(aurora::GraphBufferExport{blockIndexHandle, 0u, ibRange.size});
                 const auto *err = std::get_if<aurora::FrameError>(&r)) {
                 return *err;
             }
@@ -770,8 +762,8 @@ namespace sky::terrain {
             hDesc.extent      = {world.atlas.GetAtlasWidth(), world.atlas.GetAtlasHeight(), 1u};
             hDesc.mipLevels   = 1u;
             hDesc.arrayLayers = lodLayers;
-            hDesc.usage       = aurora::ImageUsageFlagBit::SAMPLED | aurora::ImageUsageFlagBit::TRANSFER_DST | aurora::ImageUsageFlagBit::RENDER_TARGET;
-            hDesc.memory      = aurora::MemoryType::GPU_ONLY;
+            hDesc.usage   = aurora::ImageUsageFlagBit::SAMPLED | aurora::ImageUsageFlagBit::TRANSFER_DST | aurora::ImageUsageFlagBit::RENDER_TARGET;
+            hDesc.memory  = aurora::MemoryType::GPU_ONLY;
             auto hCreated = context.CreatePersistentImage(hDesc);
             if (const auto *err = std::get_if<aurora::FrameError>(&hCreated)) {
                 return *err;
@@ -798,10 +790,10 @@ namespace sky::terrain {
         if (const auto *err = std::get_if<aurora::FrameError>(&sImp)) {
             return *err;
         }
-        const auto &hImported  = std::get<aurora::FrameImportedImage>(hImp);
-        const auto &sImported  = std::get<aurora::FrameImportedImage>(sImp);
-        const auto  hHandle    = hImported.image;
-        const auto  sHandle    = sImported.image;
+        const auto &hImported = std::get<aurora::FrameImportedImage>(hImp);
+        const auto &sImported = std::get<aurora::FrameImportedImage>(sImp);
+        const auto  hHandle   = hImported.image;
+        const auto  sHandle   = sImported.image;
 
         bool hWritten = false;
         bool sWritten = false;
@@ -831,8 +823,8 @@ namespace sky::terrain {
             world.atlasClearedSeq = frameSeq;
         }
 
-        auto ttImp = context.ImportBuffer(world.tileTableBuffer, aurora::CopyBufferState::COMMON, aurora::CopyBufferState::COMMON,
-                                          world.tileTableCommitted);
+        auto ttImp =
+            context.ImportBuffer(world.tileTableBuffer, aurora::CopyBufferState::COMMON, aurora::CopyBufferState::COMMON, world.tileTableCommitted);
         if (const auto *err = std::get_if<aurora::FrameError>(&ttImp)) {
             return *err;
         }
@@ -846,14 +838,14 @@ namespace sky::terrain {
                 if (const auto *err = std::get_if<aurora::FrameError>(&upH)) {
                     return *err;
                 }
-                const auto &hRange = std::get<aurora::RasterBufferRange>(upH);
+                const auto             &hRange = std::get<aurora::RasterBufferRange>(upH);
                 aurora::BufferImageCopy hRegion;
                 hRegion.bufferOffset = hRange.offset;
                 hRegion.subRange     = {0u, u.lod, 1u, aurora::AspectFlagBit::COLOR_BIT};
                 hRegion.imageOffset  = {static_cast<int32_t>(u.originX), static_cast<int32_t>(u.originY), 0};
                 hRegion.imageExtent  = {u.cellSize, u.cellSize, 1u};
-                if (const auto r = context.Copy(aurora::BufferImageCopyPass{hRange.buffer, hHandle, hRegion,
-                                                                            aurora::ImageCopyDirection::BUFFER_TO_IMAGE, true, "terrain.atlas.upload_h"});
+                if (const auto  r   = context.Copy(aurora::BufferImageCopyPass{
+                        hRange.buffer, hHandle, hRegion, aurora::ImageCopyDirection::BUFFER_TO_IMAGE, true, "terrain.atlas.upload_h"});
                     const auto *err = std::get_if<aurora::FrameError>(&r)) {
                     return *err;
                 }
@@ -863,11 +855,11 @@ namespace sky::terrain {
                 if (const auto *err = std::get_if<aurora::FrameError>(&upS)) {
                     return *err;
                 }
-                const auto &sRange = std::get<aurora::RasterBufferRange>(upS);
+                const auto             &sRange  = std::get<aurora::RasterBufferRange>(upS);
                 aurora::BufferImageCopy sRegion = hRegion;
                 sRegion.bufferOffset            = sRange.offset;
-                if (const auto r = context.Copy(aurora::BufferImageCopyPass{sRange.buffer, sHandle, sRegion,
-                                                                            aurora::ImageCopyDirection::BUFFER_TO_IMAGE, true, "terrain.atlas.upload_s"});
+                if (const auto  r   = context.Copy(aurora::BufferImageCopyPass{
+                        sRange.buffer, sHandle, sRegion, aurora::ImageCopyDirection::BUFFER_TO_IMAGE, true, "terrain.atlas.upload_s"});
                     const auto *err = std::get_if<aurora::FrameError>(&r)) {
                     return *err;
                 }
@@ -896,12 +888,12 @@ namespace sky::terrain {
                 return *err;
             }
             const auto &ttRange = std::get<aurora::RasterBufferRange>(upTT);
-            if (const auto r = context.Copy(aurora::BufferCopyPass{ttRange.buffer, tileTableHandle, ttRange.offset, 0u, ttRange.size,
-                                                                   true, "terrain.upload.tile_table"});
+            if (const auto r = context.Copy(
+                    aurora::BufferCopyPass{ttRange.buffer, tileTableHandle, ttRange.offset, 0u, ttRange.size, true, "terrain.upload.tile_table"});
                 const auto *err = std::get_if<aurora::FrameError>(&r)) {
                 return *err;
             }
-            if (const auto r = context.Export(aurora::GraphBufferExport{tileTableHandle, 0u, ttRange.size});
+            if (const auto  r   = context.Export(aurora::GraphBufferExport{tileTableHandle, 0u, ttRange.size});
                 const auto *err = std::get_if<aurora::FrameError>(&r)) {
                 return *err;
             }
@@ -916,15 +908,15 @@ namespace sky::terrain {
             return std::shared_ptr<ViewStageState>{};
         }
 
-        auto state                = std::make_shared<ViewStageState>();
-        state->worldId            = worldId;
-        state->lodLayers          = lodLayers;
-        state->tileTableBytes     = static_cast<uint64_t>(world.cachedTileTable.size()) * sizeof(Vector4);
-        state->blockVertexHandle  = blockVertexHandle;
-        state->blockIndexHandle   = blockIndexHandle;
-        state->heightAtlasHandle  = hHandle;
-        state->splatAtlasHandle   = sHandle;
-        state->tileTableHandle    = tileTableHandle;
+        auto state               = std::make_shared<ViewStageState>();
+        state->worldId           = worldId;
+        state->lodLayers         = lodLayers;
+        state->tileTableBytes    = static_cast<uint64_t>(world.cachedTileTable.size()) * sizeof(Vector4);
+        state->blockVertexHandle = blockVertexHandle;
+        state->blockIndexHandle  = blockIndexHandle;
+        state->heightAtlasHandle = hHandle;
+        state->splatAtlasHandle  = sHandle;
+        state->tileTableHandle   = tileTableHandle;
 
         const TerrainFrustumPlanes frustum    = ExtractTerrainFrustumPlanes(viewProj);
         const float                skirtDepth = world.material.enableSkirts ? std::max(0.f, world.material.skirtDepth) : 0.f;
@@ -983,8 +975,11 @@ namespace sky::terrain {
                 resetPass.dispatch     = aurora::CmdDispatch{1u, 1u, 1u};
                 draft.buffers.push_back({shared::TerrainCullPassBindings::gCull.set, shared::TerrainCullPassBindings::gCull.binding, cullUbo.range,
                                          cullUbo.dynamicOffset, aurora::FrameAccessMode::READ});
-                draft.buffers.push_back({shared::TerrainCullPassBindings::gIndirectArgs.set, shared::TerrainCullPassBindings::gIndirectArgs.binding,
-                                         {indHandle, 0u, 20u}, 0u, aurora::FrameAccessMode::WRITE});
+                draft.buffers.push_back({shared::TerrainCullPassBindings::gIndirectArgs.set,
+                                         shared::TerrainCullPassBindings::gIndirectArgs.binding,
+                                         {indHandle, 0u, 20u},
+                                         0u,
+                                         aurora::FrameAccessMode::WRITE});
                 if (const auto r = aurora::SetComputeBindings(resetPass, std::move(draft)); const auto *err = std::get_if<aurora::FrameError>(&r)) {
                     return *err;
                 }
@@ -1001,14 +996,23 @@ namespace sky::terrain {
                 cullPass.dispatch     = aurora::CmdDispatch{(static_cast<uint32_t>(candidates.size()) + 63u) / 64u, 1u, 1u};
                 draft.buffers.push_back({shared::TerrainCullPassBindings::gCull.set, shared::TerrainCullPassBindings::gCull.binding, cullUbo.range,
                                          cullUbo.dynamicOffset, aurora::FrameAccessMode::READ});
-                draft.buffers.push_back({shared::TerrainCullPassBindings::gCandidateBlocks.set, shared::TerrainCullPassBindings::gCandidateBlocks.binding,
-                                         candRange, 0u, aurora::FrameAccessMode::READ});
-                draft.buffers.push_back({shared::TerrainCullPassBindings::gTileTable.set, shared::TerrainCullPassBindings::gTileTable.binding,
-                                         {tileTableHandle, 0u, state->tileTableBytes}, 0u, aurora::FrameAccessMode::READ});
-                draft.buffers.push_back({shared::TerrainCullPassBindings::gVisibleBlocks.set, shared::TerrainCullPassBindings::gVisibleBlocks.binding,
-                                         {visHandle, 0u, visDesc.size}, 0u, aurora::FrameAccessMode::WRITE});
-                draft.buffers.push_back({shared::TerrainCullPassBindings::gIndirectArgs.set, shared::TerrainCullPassBindings::gIndirectArgs.binding,
-                                         {indHandle, 0u, 20u}, 0u, aurora::FrameAccessMode::READ_WRITE});
+                draft.buffers.push_back({shared::TerrainCullPassBindings::gCandidateBlocks.set,
+                                         shared::TerrainCullPassBindings::gCandidateBlocks.binding, candRange, 0u, aurora::FrameAccessMode::READ});
+                draft.buffers.push_back({shared::TerrainCullPassBindings::gTileTable.set,
+                                         shared::TerrainCullPassBindings::gTileTable.binding,
+                                         {tileTableHandle, 0u, state->tileTableBytes},
+                                         0u,
+                                         aurora::FrameAccessMode::READ});
+                draft.buffers.push_back({shared::TerrainCullPassBindings::gVisibleBlocks.set,
+                                         shared::TerrainCullPassBindings::gVisibleBlocks.binding,
+                                         {visHandle, 0u, visDesc.size},
+                                         0u,
+                                         aurora::FrameAccessMode::WRITE});
+                draft.buffers.push_back({shared::TerrainCullPassBindings::gIndirectArgs.set,
+                                         shared::TerrainCullPassBindings::gIndirectArgs.binding,
+                                         {indHandle, 0u, 20u},
+                                         0u,
+                                         aurora::FrameAccessMode::READ_WRITE});
                 if (const auto r = aurora::SetComputeBindings(cullPass, std::move(draft)); const auto *err = std::get_if<aurora::FrameError>(&r)) {
                     return *err;
                 }
@@ -1059,18 +1063,18 @@ namespace sky::terrain {
         if (it == worlds.end()) {
             return aurora::FrameOperationComplete{};
         }
-        const auto  &world      = it->second;
-        const float  skirtDepth = world.material.enableSkirts ? std::max(0.f, world.material.skirtDepth) : 0.f;
-        const auto   arrayView  = aurora::RasterImageView{aurora::ImageViewType::VIEW_2D_ARRAY, 0u, 1u, 0u, state->lodLayers};
-        const auto   shadowExt  = aurora::Extent2D{bb->shadowResolution, bb->shadowResolution};
-        const uint32_t cascades = std::min<uint32_t>(bb->shadowCascadeCount, 4u);
+        const auto    &world      = it->second;
+        const float    skirtDepth = world.material.enableSkirts ? std::max(0.f, world.material.skirtDepth) : 0.f;
+        const auto     arrayView  = aurora::RasterImageView{aurora::ImageViewType::VIEW_2D_ARRAY, 0u, 1u, 0u, state->lodLayers};
+        const auto     shadowExt  = aurora::Extent2D{bb->shadowResolution, bb->shadowResolution};
+        const uint32_t cascades   = std::min<uint32_t>(bb->shadowCascadeCount, 4u);
 
         std::vector<GpuTerrainBlockInstance> cascadeVisible;
         for (uint32_t c = 0u; c < cascades; ++c) {
             const Matrix4       &cascadeVp      = bb->shadowCascadeProjections[c];
             TerrainFrustumPlanes cascadeFrustum = ExtractTerrainFrustumPlanes(cascadeVp);
             // Omit near plane so upstream hills outside the camera slice still cast shadows (vertex shader pancakes z >= 0).
-            cascadeFrustum.planes[4]            = Vector4(0.f, 0.f, 0.f, 1.f);
+            cascadeFrustum.planes[4] = Vector4(0.f, 0.f, 0.f, 1.f);
             cascadeVisible.clear();
             world.atlas.CullBlocksCpu(state->candidates, cascadeFrustum, skirtDepth, cascadeVisible, true);
             if (cascadeVisible.empty()) {
@@ -1084,14 +1088,15 @@ namespace sky::terrain {
 
             shared::TerrainPassParams params{};
             params.viewProjection = cascadeVp;
-            params.cameraPosition = {viewStage.view.view.cameraPosition.x, viewStage.view.view.cameraPosition.y,
-                                     viewStage.view.view.cameraPosition.z, skirtDepth};
+            params.cameraPosition = {viewStage.view.view.cameraPosition.x, viewStage.view.view.cameraPosition.y, viewStage.view.view.cameraPosition.z,
+                                     skirtDepth};
             params.terrainOrigin  = {world.meta.origin.x, world.meta.origin.y, world.meta.origin.z, world.meta.GetTileWorldSize()};
             params.gridParams     = {world.meta.resolution, static_cast<float>(world.meta.tileSize), static_cast<float>(state->lodLayers),
                                      static_cast<float>(world.cachedBlockQuads)};
             params.atlasParams    = {static_cast<float>(world.atlas.GetAtlasWidth()), static_cast<float>(world.atlas.GetAtlasHeight()),
                                      static_cast<float>(world.tileTableCapacity), world.material.enableGeomorph ? 1.f : 0.f};
             params.morphParams    = {world.material.geomorphStart, world.meta.heightScale, world.meta.heightOffset, 1.f};
+            params.exposure       = {1.f, 1.f, 0.f, 0.f};
 
             aurora::PassResourceBindings bindings(shared::GetTerrainClipmapPassReflection());
             if (const auto r = bindings.UniformData(shared::TerrainClipmapPassBindings::gTerrain, params);
@@ -1145,12 +1150,12 @@ namespace sky::terrain {
             aurora::FrameRasterPass shadowPass;
             shadowPass.profileLabel = "terrain.shadow.csm";
             shadowPass.depth        = aurora::RasterDepthAttachment{
-                .image    = bb->shadowAtlas,
-                .load     = aurora::LoadOp::LOAD,
-                .store    = aurora::StoreOp::STORE,
-                .clear    = 1.f,
-                .view     = {.mip = 0u, .layer = c},
-                .readOnly = false,
+                       .image    = bb->shadowAtlas,
+                       .load     = aurora::LoadOp::LOAD,
+                       .store    = aurora::StoreOp::STORE,
+                       .clear    = 1.f,
+                       .view     = {.mip = 0u, .layer = c},
+                       .readOnly = false,
             };
             shadowPass.draws.push_back(std::move(draw));
             if (const auto r = context.Raster(std::move(shadowPass)); std::holds_alternative<aurora::FrameError>(r)) {
@@ -1160,10 +1165,10 @@ namespace sky::terrain {
         return aurora::FrameOperationComplete{};
     }
 
-    aurora::FrameOperationResult TerrainRenderFeature::BuildOpaqueStage(aurora::FrameGraphBuildContext        &context,
-                                                                        const aurora::SceneStageViewContext   &viewStage,
-                                                                        const aurora::FrameExtensionPayload   &payload,
-                                                                        std::shared_ptr<const ViewStageState>  precomputed)
+    aurora::FrameOperationResult TerrainRenderFeature::BuildOpaqueStage(aurora::FrameGraphBuildContext       &context,
+                                                                        const aurora::SceneStageViewContext  &viewStage,
+                                                                        const aurora::FrameExtensionPayload  &payload,
+                                                                        std::shared_ptr<const ViewStageState> precomputed)
     {
         const auto *bb = aurora::BlackboardFromStageContext(viewStage);
         if (!precomputed && bb) {
@@ -1198,19 +1203,24 @@ namespace sky::terrain {
         bool    hasDirLight  = false;
         for (const auto &light : viewStage.view.lights) {
             if (light.light.kind == aurora::RenderLightKind::DIRECTIONAL && light.light.intensity > 0.f) {
-                sunDir       = -light.light.direction;
-                sunColor     = light.light.color;
-                sunIntensity = light.light.intensity;
-                hasDirLight  = true;
+                sunDir            = -light.light.direction;
+                sunColor          = light.light.color;
+                const float scale = light.light.unit == aurora::RenderLightUnit::PHOTOMETRIC ? (1.f / aurora::PHYSICAL_LUMINANCE_SCALE) : 1.f;
+                sunIntensity      = light.light.intensity * scale;
+                hasDirLight       = true;
                 break;
             }
         }
-        const auto &mediumOpt = bb ? bb->medium : std::optional<aurora::SceneHeightFog>{};
-        const auto  fog       = mediumOpt.value_or(aurora::SceneHeightFog{});
+        const auto &mediumOpt         = bb ? bb->medium : std::optional<aurora::SceneHeightFog>{};
+        const auto  fog               = mediumOpt.value_or(aurora::SceneHeightFog{});
+        const bool  suppressInlineFog = viewStage.sceneMediumPassActive || (bb && bb->sceneMediumPassActive);
         if (!hasDirLight && mediumOpt.has_value() && fog.volume.sunDirection.Length() > 1e-4f) {
             sunDir = fog.volume.sunDirection;
         }
         sunDir.Normalize();
+
+        const float preExp    = bb ? bb->frameExposure.preExposure : viewStage.preExposure;
+        const float invPreExp = bb ? bb->frameExposure.invPreExposure : viewStage.invPreExposure;
 
         shared::TerrainPassParams params{};
         params.viewProjection = viewStage.jitteredViewProjection;
@@ -1220,12 +1230,13 @@ namespace sky::terrain {
                                  static_cast<float>(world.cachedBlockQuads)};
         params.atlasParams    = {static_cast<float>(world.atlas.GetAtlasWidth()), static_cast<float>(world.atlas.GetAtlasHeight()),
                                  static_cast<float>(world.tileTableCapacity), world.material.enableGeomorph ? 1.f : 0.f};
-        params.morphParams    = {world.material.geomorphStart, world.meta.heightScale, world.meta.heightOffset,
-                                 viewStage.reverseDepth ? 1.f : 0.f};
+        params.morphParams    = {world.material.geomorphStart, world.meta.heightScale, world.meta.heightOffset, viewStage.reverseDepth ? 1.f : 0.f};
         params.sunDirection   = {sunDir.x, sunDir.y, sunDir.z, sunIntensity};
         params.sunColor       = {sunColor.x, sunColor.y, sunColor.z, ambientInt};
-        params.medium         = {fog.extinction, fog.baseHeight, fog.scaleHeight > 1e-4f ? (1.f / fog.scaleHeight) : 0.f, fog.maxDistance};
+        params.medium         = {suppressInlineFog ? 0.f : fog.extinction, fog.baseHeight, fog.scaleHeight > 1e-4f ? (1.f / fog.scaleHeight) : 0.f,
+                         fog.maxDistance};
         params.mediumColor    = {fog.color.x, fog.color.y, fog.color.z, 1.f};
+        params.exposure       = {preExp, invPreExp, 0.f, 0.f};
         for (uint32_t i = 0u; i < 4u; ++i) {
             params.layerColors[i] = world.material.layerColors[i];
         }
@@ -1272,9 +1283,8 @@ namespace sky::terrain {
         draw.indexed = aurora::RasterIndexedDraw{
             .range   = {precomputed->blockIndexHandle, 0u, world.blockIndexBytes},
             .type    = aurora::IndexType::U32,
-            .command = precomputed->indirectDraw
-                           ? aurora::CmdDrawIndexed{}
-                           : aurora::CmdDrawIndexed{world.blockIndexCount, precomputed->directInstanceCount, 0u, 0, 0u},
+            .command = precomputed->indirectDraw ? aurora::CmdDrawIndexed{}
+                                                 : aurora::CmdDrawIndexed{world.blockIndexCount, precomputed->directInstanceCount, 0u, 0, 0u},
         };
         if (precomputed->indirectDraw) {
             draw.indirect = *precomputed->indirectDraw;
@@ -1291,11 +1301,11 @@ namespace sky::terrain {
         rasterPass.load         = aurora::LoadOp::LOAD;
         rasterPass.store        = aurora::StoreOp::STORE;
         rasterPass.depth        = aurora::RasterDepthAttachment{
-            .image    = viewStage.depth,
-            .load     = aurora::LoadOp::LOAD,
-            .store    = aurora::StoreOp::STORE,
-            .clear    = viewStage.reverseDepth ? 0.f : 1.f,
-            .readOnly = false,
+                   .image    = viewStage.depth,
+                   .load     = aurora::LoadOp::LOAD,
+                   .store    = aurora::StoreOp::STORE,
+                   .clear    = viewStage.reverseDepth ? 0.f : 1.f,
+                   .readOnly = false,
         };
         rasterPass.draws.push_back(std::move(draw));
         return context.Raster(std::move(rasterPass));
@@ -1330,9 +1340,9 @@ namespace sky::terrain {
         if (!target) {
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Terrain scene target is unavailable"};
         }
-        auto sceneToLogical = aurora::RenderIdentityMatrix();
-        sceneToLogical.v[5] = -1.f;
-        const Matrix4 viewProj = target->logicalToClip * sceneToLogical * stage.view.view.projection * stage.view.view.view;
+        auto sceneToLogical                          = aurora::RenderIdentityMatrix();
+        sceneToLogical.v[5]                          = -1.f;
+        const Matrix4                       viewProj = target->logicalToClip * sceneToLogical * stage.view.view.projection * stage.view.view.view;
         const aurora::SceneStageViewContext viewStage{
             .view                   = stage.view,
             .color                  = stage.color,
@@ -1344,6 +1354,9 @@ namespace sky::terrain {
             .stableViewProjection   = viewProj,
             .reverseDepth           = stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE,
             .blackboard             = stage.blackboard,
+            .preExposure            = stage.preExposure,
+            .invPreExposure         = stage.invPreExposure,
+            .sceneMediumPassActive  = stage.sceneMediumPassActive,
         };
         auto pre = BuildPreViewCompute(context, viewStage, payload);
         if (const auto *err = std::get_if<aurora::FrameError>(&pre)) {

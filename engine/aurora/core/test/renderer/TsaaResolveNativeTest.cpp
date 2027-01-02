@@ -8,9 +8,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <aurora/renderer/RendererHost.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/renderer/PassResourceBindings.h>
+#include <aurora/renderer/RendererHost.h>
 #include <aurora/renderer/RendererProvider.h>
 #include <aurora/rhi/Instance.h>
 #include <bit>
@@ -69,12 +69,8 @@ namespace {
         return fullscreen ? context.Fullscreen(std::move(pass)) : context.Raster(std::move(pass));
     }
 
-    FrameOperationResult Sample(FrameGraphBuildContext &context,
-                                ShaderHandle            shader,
-                                GraphImageHandle        source,
-                                GraphImageHandle        target,
-                                float                   scale,
-                                Extent2D                size = extent)
+    FrameOperationResult Sample(
+        FrameGraphBuildContext &context, ShaderHandle shader, GraphImageHandle source, GraphImageHandle target, float scale, Extent2D size = extent)
     {
         PassResourceBindings bindings(shared::GetTextureToScreenPassReflection());
         for (const auto &result :
@@ -143,10 +139,10 @@ float4 VSMain(uint id : SV_VertexID) : SV_Position {
         bool                  produceHistoryDepth = false;
         float                 producerReactive    = 0;
         Vector2               jitter{};
-        ReconstructionPattern pattern   = ReconstructionPattern::CONSTANT;
-        bool                  readFloat = false;
-        bool                  grazingDepthRamp    = false;
-        bool                  skySilhouette       = false;
+        ReconstructionPattern pattern          = ReconstructionPattern::CONSTANT;
+        bool                  readFloat        = false;
+        bool                  grazingDepthRamp = false;
+        bool                  skySilhouette    = false;
     };
 
     class ResolveProbe final : public IFrameGraphFeature {
@@ -229,7 +225,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
             const auto output = context.GetOutput({0, 1});
             if (!output)
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Missing resolve probe output"};
-            const Extent2D                   size = output->output.extent;
+            const Extent2D                  size = output->output.extent;
             std::array<GraphImageHandle, 8> images;
             for (size_t index = 0; index < images.size(); ++index) {
                 const auto format = index == 1 || index == 4 ? PixelFormat::R32_SFLOAT
@@ -247,8 +243,8 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
                                                     {input.historyDepth, 0, 0, 0},
                                                     {input.reactive, 0, 0, 0}}};
             for (size_t index = 0; index < constants.size(); ++index) {
-                const auto result =
-                    Fill(context, index == 1 || index == 4 ? shaders.scalar : shaders.fill, images[index], constants[index], LoadOp::CLEAR, {{0, 0}, size});
+                const auto result = Fill(context, index == 1 || index == 4 ? shaders.scalar : shaders.fill, images[index], constants[index],
+                                         LoadOp::CLEAR, {{0, 0}, size});
                 if (std::holds_alternative<FrameError>(result))
                     return result;
             }
@@ -260,7 +256,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
             if (input.grazingDepthRamp) {
                 // Smooth 5%-per-row grazing depth ramp (exceeds flat 1% tolerance) with matching motion.z and historyDepth.
                 for (uint32_t row = 0; row < size.height; ++row) {
-                    const float z = 0.25f + 0.05f * float(row);
+                    const float  z = 0.25f + 0.05f * float(row);
                     const Rect2D strip{{0, int32_t(row)}, {size.width, 1}};
                     for (const auto result : {Fill(context, shaders.scalar, images[1], {z, 0, 0, 0}, LoadOp::LOAD, strip),
                                               Fill(context, shaders.fill, images[2], {0, 0, z, 1}, LoadOp::LOAD, strip),
@@ -293,7 +289,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
             params.options      = {input.hasHistory, input.unknown, 0, 0};
             params.temporal     = {0, 0, 0, input.skySilhouette ? 1.f : 0.f};
             params.exposure     = input.exposure;
-            const auto execute = [&](ShaderHandle shader, std::initializer_list<RasterColorAttachment> destinations,
+            const auto execute  = [&](ShaderHandle shader, std::initializer_list<RasterColorAttachment> destinations,
                                      const std::array<GraphImageHandle, 8> &sources, const char *label) -> FrameOperationResult {
                 PassResourceBindings bindings(shared::GetTsaaPassReflection());
                 auto                 result = bindings.UniformData(shared::TsaaPassBindings::gTsaa, params);
@@ -339,7 +335,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
                     return *error;
                 auto previousInputs = images;
                 previousInputs[5]   = std::get<GraphImageHandle>(response);
-                auto result         = Fill(context, shaders.fill, previousInputs[5], {input.producerReactive, 0, 0, 0}, LoadOp::CLEAR, {{0, 0}, size});
+                auto result = Fill(context, shaders.fill, previousInputs[5], {input.producerReactive, 0, 0, 0}, LoadOp::CLEAR, {{0, 0}, size});
                 if (std::holds_alternative<FrameError>(result))
                     return result;
                 const auto produced = std::get<GraphImageHandle>(depth);
@@ -564,7 +560,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
         FrameOperationResult Build(FrameGraphBuildContext &context, const SceneRenderStageContext &stage, const FrameExtensionPayload &) override
         {
             source            = stage.color;
-            const float value = measure ? .125f : .25f;
+            const float value = (measure ? .125f : .25f) * stage.preExposure;
             return Fill(context, shaders.fill, stage.color, {value, value, value, 1}, LoadOp::LOAD);
         }
         FrameOperationResult
@@ -594,7 +590,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
                 pass.depth = RasterDepthAttachment{.image = stage.depth, .load = LoadOp::CLEAR};
                 return context.Raster(std::move(pass));
             }
-            const auto result = Sample(context, shaders.sample, stage.color, measured, 1);
+            const auto result = Sample(context, shaders.sample, stage.color, measured, stage.invPreExposure);
             if (std::holds_alternative<FrameError>(result))
                 return result;
             return context.CollectImageStatistics({measured,

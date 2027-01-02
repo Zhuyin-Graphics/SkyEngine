@@ -55,14 +55,17 @@ namespace sky::aurora {
         bool                    tsaaActive             = false;
         bool                    tbdrSkipDepthPrepass   = false;
         void                   *blackboard             = nullptr;
+        float                   preExposure            = 1.f;
+        float                   invPreExposure         = 1.f;
+        bool                    sceneMediumPassActive  = false;
     };
 
     // Multi-stage scene contributor with deterministic stage ordering and complete lifecycle notifications.
     class IRenderStageContributor {
     public:
         virtual ~IRenderStageContributor() = default;
-        virtual Name            GetName() const = 0;
-        virtual uint32_t        GetOrder() const
+        virtual Name     GetName() const   = 0;
+        virtual uint32_t GetOrder() const
         {
             return 0;
         }
@@ -89,14 +92,13 @@ namespace sky::aurora {
             return false;
         }
         virtual std::optional<RendererError> Validate(const FrameExtensionPayload &) const = 0;
-        virtual FrameOperationResult OnPrepare(FrameFeaturePrepareContext &)
+        virtual FrameOperationResult         OnPrepare(FrameFeaturePrepareContext &)
         {
             return FrameOperationComplete{};
         }
         virtual FrameOperationResult
         OnBuildStage(RenderStage stage, FrameGraphBuildContext &, const SceneStageViewContext &, const FrameExtensionPayload &) = 0;
-        virtual FrameOperationResult
-        OnMeasureSceneColor(FrameGraphBuildContext &, const SceneStageViewContext &, const FrameExtensionPayload &)
+        virtual FrameOperationResult OnMeasureSceneColor(FrameGraphBuildContext &, const SceneStageViewContext &, const FrameExtensionPayload &)
         {
             return FrameOperationComplete{};
         }

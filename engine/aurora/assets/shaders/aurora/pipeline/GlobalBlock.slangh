@@ -1,5 +1,5 @@
 // Generated from aurora/pipeline/GlobalBlock.h; do not edit.
-// Inputs: 0429fef94871fab56459f8024e96679bb94a59ef9cf0bc0fa80a91da3d2b010d; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+// Inputs: 987836e145447cdc86b2055c8a0e9da848bc8ccebbe7da44e332db450483d340; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES
@@ -13,6 +13,7 @@ struct AuroraFieldAttribute { string path; };
 struct GlobalParams
 {
     [AuroraField("frameTime")] float4 frameTime;
+    [AuroraField("exposureParams")] float4 exposureParams;
 };
 [AuroraResource(0, 0, "aurora/pipeline/GlobalBlock.h")]
 [[vk::binding(0, 0)]] ConstantBuffer<GlobalParams> gGlobal

@@ -9,8 +9,11 @@ if (SKY_BUILD_TEST)
     file(GLOB TEST_FILES test/*.cpp)
     sky_add_test(TARGET Weather.RenderTest
         SOURCES ${TEST_FILES}
-        INCS src
-        LIBS Weather.Render.Static 3rdParty::googletest)
+        INCS src decl
+        LIBS Weather.Render.Static Aurora.ShaderCompiler.Static 3rdParty::googletest)
+    target_compile_definitions(Weather.RenderTest PRIVATE
+        AURORA_SHADER_ASSET_DIR="${PROJECT_SOURCE_DIR}/engine/aurora/assets/shaders"
+        WEATHER_SHADER_ASSET_DIR="${PROJECT_SOURCE_DIR}/engine/weather/assets/shaders")
 endif ()
 
 if (SKY_BUILD_TEST AND WIN32)

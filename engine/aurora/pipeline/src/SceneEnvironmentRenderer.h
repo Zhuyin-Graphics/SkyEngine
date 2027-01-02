@@ -5,6 +5,7 @@
 
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/renderer/PassResourceBindings.h>
+#include <vector>
 
 namespace sky::aurora {
     class SceneEnvironmentRenderer {
@@ -46,7 +47,7 @@ namespace sky::aurora {
             END
         };
         enum class Lookup : uint32_t { TRANSMITTANCE, CLOUD_OPTICAL_DEPTH, ATMOSPHERE_INCIDENT, CLOUD_SCATTERING, END };
-        using LookupKey = std::array<float, 32>;
+        using LookupKey = std::vector<float>;
         struct CachedImage {
             LookupKey            key{};
             Image::Descriptor    descriptor;
@@ -63,6 +64,7 @@ namespace sky::aurora {
             GraphImageHandle image;
         };
         LookupKey                                MakeLookupKey(Lookup, const SceneVolume &) const;
+        LookupKey                                MakeSkyIblKey(const Vector3 &cameraPos, const SceneHeightFog &medium) const;
         uint32_t                                 SampleCount(Program) const;
         std::variant<FrameError, CachedImageUse> AcquireCachedImage(FrameGraphBuildContext &, Program, const LookupKey &, const Image::Descriptor &);
         FrameOperationResult                     PublishCachedImage(FrameGraphBuildContext &, const CachedImageUse &);

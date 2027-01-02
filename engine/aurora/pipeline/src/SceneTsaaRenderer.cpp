@@ -133,10 +133,13 @@ namespace sky::aurora {
                                                                                   const FrameRenderTarget &target,
                                                                                   const SceneTsaaSettings &settings,
                                                                                   PixelFormat              format,
-                                                                                  RenderExposureMode       units)
+                                                                                  RenderExposureMode       units,
+                                                                                  float                    preExposure)
     {
         if (!resolve.IsValid() || !debug.IsValid() || !sharpen.IsValid() || !statistics.IsValid())
             return FrameError{FrameErrorCode::INVALID_STATE, "TSAA programs have not been prepared"};
+        if (!std::isfinite(preExposure) || preExposure <= 0.f)
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "TSAA requires a finite positive pre-exposure"};
         ReclaimDeadStorage();
         if (auto error = ValidateSceneTsaa(settings))
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, error->message};
@@ -199,6 +202,7 @@ namespace sky::aurora {
         version->mapping             = mapping;
         version->viewProjection      = mapping * view.view.projection * view.view.view;
         version->units               = units;
+        version->preExposure         = preExposure;
         version->sequence            = sequence;
         version->surfaceRevision     = target.output.surfaceRevision;
         version->settings            = settings;
@@ -219,7 +223,7 @@ namespace sky::aurora {
         session.params.filter                 = {settings.historyWeight, settings.varianceGamma, .01f, .01f};
         session.params.temporal               = {view.view.depthMode == RenderDepthMode::REVERSE ? 1.f : 0.f, float(reset), float(version->phase), 0};
         session.params.options                = {session.previous ? 1.f : 0.f, 0.f, float(settings.debug), settings.sharpen};
-        session.params.exposure               = {1, 1, 0, 0};
+        session.params.exposure               = {preExposure, session.previous ? session.previous->preExposure : preExposure, 0.f, 0.f};
         bool stableOrthographic               = view.view.projection.v[3] == 0 && view.view.projection.v[7] == 0 && view.view.projection.v[11] == 0;
         if (session.previous)
             for (const size_t index : {0u, 1u, 2u, 4u, 5u, 6u, 8u, 9u, 10u})
@@ -369,10 +373,13 @@ namespace sky::aurora {
         PassResourceBindings       params(shared::GetMotionPassReflection()), global(shared::GetGlobalBlockReflection());
         const shared::MotionParams values{session.rasterViewProjection, session.current->viewProjection, session.params.previousViewProjection,
                                           session.params.previousView};
-        const auto                &frame = *context.GetInputs().prepared;
+        const auto                &frame   = *context.GetInputs().prepared;
+        const float                currExp = session.params.exposure.x;
+        const float                invExp  = currExp > 0.f ? 1.f / currExp : 1.f;
         if (auto error = Failure({params.UniformData(shared::MotionPassBindings::gMotionPass, values),
                                   global.UniformData(shared::GlobalBlockBindings::gGlobal,
-                                                     shared::GlobalParams{{float(frame.timeSeconds), frame.deltaSeconds, 0, 0}})}))
+                                                     shared::GlobalParams{{float(frame.timeSeconds), frame.deltaSeconds, 0.f, 0.f},
+                                                                          {currExp, invExp, session.params.exposure.y, 0.f}})}))
             return *error;
         const bool motionUsesPointSampler = DrawBindingContext::AnyDrawUsesSlot(context, draws, shared::GlobalBlockBindings::gPointClampSampler.set,
                                                                                 shared::GlobalBlockBindings::gPointClampSampler.binding);

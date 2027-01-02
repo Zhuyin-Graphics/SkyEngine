@@ -68,7 +68,9 @@ float4 ShadeLitSurfacePass(float3 worldPosition,
     float3 radiance = diffuse * baseColor * (1.0 - metallic) * SurfaceDiffuseTransmission(NoV) * incidentDiffuseTransmission;
     float3 indirect = SampleSceneGi(worldPosition, normal) * baseColor * (1.0 - metallic) * SurfaceDiffuseTransmission(NoV)
         * SURFACE_DIFFUSE_AVERAGE_TRANSMISSION;
-    if (gSceneGi.controls.w > 0.5) return float4(indirect, tint.a);
+    float preExp = gGlobal.exposureParams.x > 0.0 ? gGlobal.exposureParams.x : 1.0;
+    if (gSceneGi.controls.w > 0.5)
+        return float4(min(max(indirect * preExp, 0.0), 65000.0), tint.a);
     radiance += indirect;
     if (gSceneLighting.lightCount.y > 0.5) {
         uint dirCount = (uint)gSceneLighting.clusterGrid.w;
@@ -112,7 +114,7 @@ float4 ShadeLitSurfacePass(float3 worldPosition,
     float3 prefiltered = gSpecularEnvironment.SampleLevel(gEnvironmentSampler, EnvironmentUv(reflect(-eye, normal)), roughness * (levels - 1)).rgb;
     float2 brdf = gBrdfIntegration.SampleLevel(gBrdfSampler, float2(NoV, roughness), 0).rg;
     float3 specular = prefiltered * (f0 * brdf.x + brdf.y) * environmentIntensity;
-    return float4(radiance + specular, tint.a);
+    return float4(min(max((radiance + specular) * preExp, 0.0), 65000.0), tint.a);
 }
 
 #endif

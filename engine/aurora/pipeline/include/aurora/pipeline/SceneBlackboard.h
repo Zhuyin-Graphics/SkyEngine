@@ -35,40 +35,41 @@ namespace sky::aurora {
 
     // Per-view transient blackboard owned by SceneRenderPipeline during a single BuildView pass.
     struct SceneBlackboard {
-        FrameRenderTarget            target{};
-        Extent2D                     extent{};
-        PixelFormat                  hdrFormat                      = PixelFormat::RGBA16_SFLOAT;
-        bool                         hdr                            = false;
-        bool                         fullPrecision                  = false;
-        bool                         reverseDepth                   = false;
-        bool                         tsaaActive                     = false;
-        bool                         tbdrSkipDepthPrepass           = false;
-        bool                         dynamicSky                     = false;
-        bool                         unknownTemporalResponse        = false;
-        bool                         stableDepthBuilt               = false;
-        bool                         transparentUsesSceneColor      = false;
-        bool                         transparentUsesSceneDepth      = false;
-        bool                         transparentUsesDepthAttachment = false;
-        bool                         transparentWritesDepth         = false;
+        FrameRenderTarget  target{};
+        Extent2D           extent{};
+        PixelFormat        hdrFormat = PixelFormat::RGBA16_SFLOAT;
+        bool               hdr       = false;
+        SceneFrameExposure frameExposure{};
+        bool               sceneMediumPassActive          = false;
+        bool               reverseDepth                   = false;
+        bool               tsaaActive                     = false;
+        bool               tbdrSkipDepthPrepass           = false;
+        bool               dynamicSky                     = false;
+        bool               unknownTemporalResponse        = false;
+        bool               stableDepthBuilt               = false;
+        bool               transparentUsesSceneColor      = false;
+        bool               transparentUsesSceneDepth      = false;
+        bool               transparentUsesDepthAttachment = false;
+        bool               transparentWritesDepth         = false;
 
-        Matrix4                      sceneToLogical         = RenderIdentityMatrix();
-        Matrix4                      stableProjection       = RenderIdentityMatrix();
-        Matrix4                      jitteredProjection     = RenderIdentityMatrix();
-        Matrix4                      stableViewProjection   = RenderIdentityMatrix();
-        Matrix4                      jitteredViewProjection = RenderIdentityMatrix();
-        Vector4                      cameraPosition{0.f, 0.f, 0.f, 1.f};
+        Matrix4 sceneToLogical         = RenderIdentityMatrix();
+        Matrix4 stableProjection       = RenderIdentityMatrix();
+        Matrix4 jitteredProjection     = RenderIdentityMatrix();
+        Matrix4 stableViewProjection   = RenderIdentityMatrix();
+        Matrix4 jitteredViewProjection = RenderIdentityMatrix();
+        Vector4 cameraPosition{0.f, 0.f, 0.f, 1.f};
 
-        GraphImageHandle             color{};
-        GraphImageHandle             sceneDepth{};
-        GraphImageHandle             stableDepth{};
-        GraphImageHandle             motionVectors{};
-        GraphImageHandle             reactiveMask{};
-        GraphImageHandle             sceneColorCopy{};
-        GraphImageHandle             shadowAtlas{};
-        uint32_t                     shadowResolution = 0;
-        uint32_t                     shadowCascadeCount = 0;
-        std::array<Matrix4, 4>       shadowCascadeProjections{};
-        HiZPyramidResult             hiZ{};
+        GraphImageHandle       color{};
+        GraphImageHandle       sceneDepth{};
+        GraphImageHandle       stableDepth{};
+        GraphImageHandle       motionVectors{};
+        GraphImageHandle       reactiveMask{};
+        GraphImageHandle       sceneColorCopy{};
+        GraphImageHandle       shadowAtlas{};
+        uint32_t               shadowResolution   = 0;
+        uint32_t               shadowCascadeCount = 0;
+        std::array<Matrix4, 4> shadowCascadeProjections{};
+        HiZPyramidResult       hiZ{};
 
         std::optional<SceneHeightFog> medium;
         SceneMediumLightingResources  mediumLighting{};
@@ -131,6 +132,9 @@ namespace sky::aurora {
                 .tsaaActive             = tsaaActive,
                 .tbdrSkipDepthPrepass   = tbdrSkipDepthPrepass,
                 .blackboard             = this,
+                .preExposure            = frameExposure.preExposure,
+                .invPreExposure         = frameExposure.invPreExposure,
+                .sceneMediumPassActive  = sceneMediumPassActive,
             };
         }
 

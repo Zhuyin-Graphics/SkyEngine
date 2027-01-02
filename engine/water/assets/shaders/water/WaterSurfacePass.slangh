@@ -1,5 +1,5 @@
 // Generated from water/WaterSurfacePass.h; do not edit.
-// Inputs: ee6b58f467084833b2b8a5c29aa9cf23d567883f267a31c86f211cd51adb64a7; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+// Inputs: 015764945078c6e9a17a8918040e0337f442a792c6fb039afc0b29c9ffb8387a; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES
@@ -26,6 +26,7 @@ struct WaterSurfaceParams
     [AuroraField("sunColorAndHasSceneColor")] float4 sunColorAndHasSceneColor;
     [AuroraField("skyZenithAndAmbient")] float4 skyZenithAndAmbient;
     [AuroraField("skyHorizonAndTime")] float4 skyHorizonAndTime;
+    [AuroraField("exposure")] float4 exposure;
     [AuroraField("bodyScattering")] float4 bodyScattering[8];
     [AuroraField("bodyShallowAndAbsorb")] float4 bodyShallowAndAbsorb[8];
     [AuroraField("bodySubsurfaceAndClarity")] float4 bodySubsurfaceAndClarity[8];

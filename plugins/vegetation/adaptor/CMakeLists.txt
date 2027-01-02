@@ -48,6 +48,8 @@ if (SKY_BUILD_TEST)
     sky_add_test(TARGET VegetationAdaptorTest
         SOURCES
             ${TEST_FILES}
+        INCS
+            decl
         LIBS
             Vegetation.Adaptor
             Vegetation.Static

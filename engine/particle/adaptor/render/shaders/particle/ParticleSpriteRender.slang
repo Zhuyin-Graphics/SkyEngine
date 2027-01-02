@@ -154,6 +154,8 @@ float4 FSMain(VSOut input) : SV_Target
         color.rgb += scattering;
     else if (gParticleSprite.mediumColor.w < 1.5)
         color.rgb += scattering * color.a;
+    float preExp = gParticleSprite.exposure.x > 0.0 ? gParticleSprite.exposure.x : 1.0;
+    color.rgb    = min(max(color.rgb * preExp, float3(0.0, 0.0, 0.0)), float3(65000.0, 65000.0, 65000.0));
     return color;
 }
 

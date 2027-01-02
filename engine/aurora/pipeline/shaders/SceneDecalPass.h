@@ -7,7 +7,8 @@
     F(T, MAT4, worldToDecal)                                                                                                                         \
     F(T, FLOAT4, baseColor)                                                                                                                          \
     F(T, FLOAT4, surface)                                                                                                                            \
-    F(T, FLOAT4, control)
+    F(T, FLOAT4, control)                                                                                                                            \
+    F(T, FLOAT4, exposure)
 
 #define AURORA_SCENE_DECAL_PASS_RESOURCES(R)                                                                                                         \
     R(UNIFORM, SceneDecalParams, gSceneDecal, 1, 0, AURORA_SCENE_DECAL_PASS_FIELDS)                                                                  \

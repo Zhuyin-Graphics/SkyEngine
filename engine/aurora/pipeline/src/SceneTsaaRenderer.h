@@ -32,23 +32,24 @@ namespace sky::aurora {
             GraphImageHandle               motion;
             bool                           unknownMotion = false;
         };
-        FrameOperationResult              Prepare(FrameFeaturePrepareContext &, const ShaderResources &);
-        std::variant<FrameError, Session> Begin(FrameGraphBuildContext &,
-                                                const PreparedViewData &,
-                                                const FrameRenderTarget &,
-                                                const SceneTsaaSettings &,
-                                                PixelFormat,
-                                                RenderExposureMode);
-        ViewObjectMotionInfo LookupObjectMotion(const Session                                   &session,
-                                                const PreparedObjectData                        &obj,
-                                                const std::shared_ptr<const RenderSkinningData> &skin,
-                                                const std::shared_ptr<const RenderInstanceData> &instances) const;
-        FrameOperationResult Motion(FrameGraphBuildContext            &context,
-                                    const PreparedViewData            &view,
-                                    Session                           &session,
-                                    GraphImageHandle                   depth,
-                                    std::span<const PipelineSceneDraw> opaque,
-                                    DrawBindingContext                &drawBindings);
+        FrameOperationResult                       Prepare(FrameFeaturePrepareContext &, const ShaderResources &);
+        std::variant<FrameError, Session>          Begin(FrameGraphBuildContext &,
+                                                         const PreparedViewData &,
+                                                         const FrameRenderTarget &,
+                                                         const SceneTsaaSettings &,
+                                                         PixelFormat,
+                                                         RenderExposureMode,
+                                                         float preExposure = 1.f);
+        ViewObjectMotionInfo                       LookupObjectMotion(const Session                                   &session,
+                                                                      const PreparedObjectData                        &obj,
+                                                                      const std::shared_ptr<const RenderSkinningData> &skin,
+                                                                      const std::shared_ptr<const RenderInstanceData> &instances) const;
+        FrameOperationResult                       Motion(FrameGraphBuildContext            &context,
+                                                          const PreparedViewData            &view,
+                                                          Session                           &session,
+                                                          GraphImageHandle                   depth,
+                                                          std::span<const PipelineSceneDraw> opaque,
+                                                          DrawBindingContext                &drawBindings);
         std::variant<FrameError, GraphImageHandle> Resolve(FrameGraphBuildContext &,
                                                            Session &,
                                                            GraphImageHandle color,
@@ -56,12 +57,12 @@ namespace sky::aurora {
                                                            GraphImageHandle reactive,
                                                            bool             unknownResponse,
                                                            bool             detachDisplayOutput = false);
-        void Disable(uint64_t sequence, ViewId);
-        void OnFrameSubmitted(uint64_t);
-        void OnFrameDiscarded(uint64_t);
-        void OnViewDestroyed(ViewId);
-        void OnSceneDestroyed(SceneId);
-        void Reset();
+        void                                       Disable(uint64_t sequence, ViewId);
+        void                                       OnFrameSubmitted(uint64_t);
+        void                                       OnFrameDiscarded(uint64_t);
+        void                                       OnViewDestroyed(ViewId);
+        void                                       OnSceneDestroyed(SceneId);
+        void                                       Reset();
 
     private:
         using ViewKey   = std::pair<uint32_t, uint32_t>;
@@ -88,6 +89,7 @@ namespace sky::aurora {
             ViewId                      id;
             Matrix4                     mapping, viewProjection;
             RenderExposureMode          units;
+            float                       preExposure     = 1.f;
             uint64_t                    sequence        = 0;
             uint64_t                    surfaceRevision = 0;
             uint64_t                    snapshotBytes   = 0;

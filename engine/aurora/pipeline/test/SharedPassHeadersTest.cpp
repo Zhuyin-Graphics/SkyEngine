@@ -4,30 +4,30 @@
 #include "GpuCullPass.h"
 #include "GtaoPass.h"
 #include "HiZPass.h"
+#include "InstanceBatch.h"
 #include "MaterialBlock.h"
 #include "OpaquePass.h"
 #include "PbrMaterialBlock.h"
+#include "PreviousInstanceBatch.h"
 #include "SceneCopyPass.h"
 #include "SceneDecalPass.h"
-#include "SceneObjectBatch.h"
-#include "SsrPass.h"
-#include "WaterMaterialBlock.h"
 #include "SceneEnvironmentPass.h"
 #include "SceneGiPass.h"
 #include "SceneGiTracePass.h"
 #include "SceneLightingPass.h"
+#include "SceneObjectBatch.h"
 #include "SceneSkyProbePass.h"
 #include "SelectionMaskPass.h"
 #include "SelectionOutlinePass.h"
 #include "ShaderSourcesFixture.h"
 #include "ShadowPass.h"
 #include "SharedShaderFixture.h"
-#include "InstanceBatch.h"
-#include "PreviousInstanceBatch.h"
 #include "SkinningBatch.h"
+#include "SsrPass.h"
 #include "TextureToScreenPass.h"
 #include "ToneMapPass.h"
 #include "TransparentPass.h"
+#include "WaterMaterialBlock.h"
 #include <algorithm>
 #include <aurora/shader/ShaderCompilerSlang.h>
 #include <aurora/shader/ShaderFileSystem.h>
@@ -94,7 +94,7 @@ TEST_P(SharedPassHeaders, EveryDeclarationMatchesNativeCppLayoutAndResourceShape
     const Declaration declarations[]{
         {.header     = "GlobalBlock.h",
          .schema     = shared::GetGlobalBlockReflection(),
-         .expression = "gGlobal.frameTime + gDummyGlobalTex.Sample(gPointClampSampler, uv)"},
+         .expression = "gGlobal.frameTime + gGlobal.exposureParams + gDummyGlobalTex.Sample(gPointClampSampler, uv)"},
         {.header = "MaterialBlock.h", .schema = shared::GetMaterialBlockReflection(), .expression = "gMaterial.tint"},
         {.header     = "SceneGiPass.h",
          .schema     = shared::GetSceneGiPassReflection(),
@@ -112,15 +112,14 @@ TEST_P(SharedPassHeaders, EveryDeclarationMatchesNativeCppLayoutAndResourceShape
         {.header     = "OpaquePass.h",
          .schema     = shared::GetOpaquePassReflection(),
          .expression = "mul(gOpaquePass.viewProjection, gOpaquePass.cameraPosition)"},
-        {.header     = "SceneObjectBatch.h",
-         .schema     = shared::GetSceneObjectBatchReflection(),
-         .expression = "gSceneObjects[uint(uv.x) % 10]"},
+        {.header = "SceneObjectBatch.h", .schema = shared::GetSceneObjectBatchReflection(), .expression = "gSceneObjects[uint(uv.x) % 10]"},
         {.header     = "TextureToScreenPass.h",
          .schema     = shared::GetTextureToScreenPassReflection(),
          .expression = "gSourceTexture.Sample(gSourceSampler, uv) * gTextureToScreen.Misc"},
-        {.header     = "SceneLightingPass.h",
-         .schema     = shared::GetSceneLightingPassReflection(),
-         .expression = "gSceneLighting.positions[uint(uv.x) % 8] + gShadowImage.Sample(gShadowSampler, float3(uv, 0)) + gSceneLights[0] + gLightClusters[0]"},
+        {.header = "SceneLightingPass.h",
+         .schema = shared::GetSceneLightingPassReflection(),
+         .expression =
+             "gSceneLighting.positions[uint(uv.x) % 8] + gShadowImage.Sample(gShadowSampler, float3(uv, 0)) + gSceneLights[0] + gLightClusters[0]"},
         {.header = "SceneEnvironmentPass.h",
          .schema = shared::GetSceneEnvironmentPassReflection(),
          .expression =
@@ -137,7 +136,8 @@ TEST_P(SharedPassHeaders, EveryDeclarationMatchesNativeCppLayoutAndResourceShape
          .expression = "mul(gShadowPass.lightViewProjection, float4(uv, 0, 1))"},
         {.header     = "ToneMapPass.h",
          .schema     = shared::GetToneMapPassReflection(),
-         .expression = "gHdrColor.Sample(gHdrSampler, uv) * gToneMap.display + float(gToneMap.mode)"},
+         .expression = "gHdrColor.Sample(gHdrSampler, uv) * gToneMap.display + gBloomColor.Sample(gBloomSampler, uv) * gToneMap.bloomParams + "
+                       "float(gToneMap.mode)"},
         {.header     = "BloomPass.h",
          .schema     = shared::GetBloomPassReflection(),
          .expression = "gBloomSource.Load(int3(0, 0, 0)) * gBloom.texelSize + gBloomSecondary.Sample(gBloomSampler, uv) * gBloom.curve + "
@@ -159,7 +159,7 @@ TEST_P(SharedPassHeaders, EveryDeclarationMatchesNativeCppLayoutAndResourceShape
         {.header     = "SceneDecalPass.h",
          .schema     = shared::GetSceneDecalPassReflection(),
          .expression = "mul(gSceneDecal.inverseViewProjection, mul(gSceneDecal.worldToDecal, gSceneDecal.baseColor)) + gSceneDecal.surface + "
-                       "gSceneDecal.control * gDecalSceneDepth.Load(int3(0, 0, 0))"},
+                       "gSceneDecal.exposure + gSceneDecal.control * gDecalSceneDepth.Load(int3(0, 0, 0))"},
         {.header     = "PbrMaterialBlock.h",
          .schema     = shared::GetPbrMaterialBlockReflection(),
          .expression = "gPbrMaterial.baseColorFactor + gPbrMaterial.surfaceFactors + gPbrMaterial.emissiveFactor + gPbrMaterial.uvAndDetail + "
@@ -187,13 +187,12 @@ TEST_P(SharedPassHeaders, EveryDeclarationMatchesNativeCppLayoutAndResourceShape
     for (const auto &declaration : declarations) {
         SCOPED_TRACE(declaration.header);
         ShaderCompileDesc desc;
-        const auto exported = std::filesystem::path(declaration.header).replace_extension(".slangh").generic_string();
-        const std::string preamble =
-            std::string_view(declaration.header) == "GlobalBlock.h"
-                ? "[AuroraResource(2, 0, \"GlobalBlockTest\")] [[vk::binding(0, 2)]] Texture2D<float4> gDummyGlobalTex\n"
-                  "#if !AURORA_TARGET_MSL\n    : register(t0, space2)\n#endif\n;\n"
-                : "";
-        desc.source = std::string("#include <aurora/pipeline/") + exported + ">\n" + preamble +
+        const auto        exported = std::filesystem::path(declaration.header).replace_extension(".slangh").generic_string();
+        const std::string preamble = std::string_view(declaration.header) == "GlobalBlock.h"
+                                         ? "[AuroraResource(2, 0, \"GlobalBlockTest\")] [[vk::binding(0, 2)]] Texture2D<float4> gDummyGlobalTex\n"
+                                           "#if !AURORA_TARGET_MSL\n    : register(t0, space2)\n#endif\n;\n"
+                                         : "";
+        desc.source                = std::string("#include <aurora/pipeline/") + exported + ">\n" + preamble +
                       "float4 mainFS(float2 uv : TEXCOORD0) : SV_Target { return " + declaration.expression + "; }\n";
         desc.entry      = "mainFS";
         desc.stage      = ShaderStageFlagBit::FS;
@@ -213,10 +212,9 @@ TEST_P(SharedPassHeaders, PackagedSourcesCompileWithoutFilesystemSearchPaths)
     const auto files = TestShaderSources();
     ASSERT_TRUE(files);
     ShaderCompilerSlang compiler;
-    for (const char *file :
-         {"aurora/materials/Unlit.slang", "aurora/materials/Lit.slang", "aurora/materials/Shadow.slang", "aurora/materials/Motion.slang",
-          "aurora/pipeline/ToneMap.slang", "aurora/pipeline/SceneCopy.slang", "aurora/pipeline/SelectionMask.slang",
-          "aurora/pipeline/SelectionOutline.slang", "aurora/pipeline/Decal.slang"}) {
+    for (const char *file : {"aurora/materials/Unlit.slang", "aurora/materials/Lit.slang", "aurora/materials/Shadow.slang",
+                             "aurora/materials/Motion.slang", "aurora/pipeline/ToneMap.slang", "aurora/pipeline/SceneCopy.slang",
+                             "aurora/pipeline/SelectionMask.slang", "aurora/pipeline/SelectionOutline.slang", "aurora/pipeline/Decal.slang"}) {
         const bool material = std::string_view(file).starts_with("aurora/materials/");
         for (const int mode : {0, 1, 2}) { // 0 = static, 1 = skinned, 2 = instanced
             const bool skinned   = mode == 1;
@@ -271,8 +269,8 @@ TEST_P(SharedPassHeaders, LitUsesGiSamplingResourcesWithoutUpdateBuffers)
     const auto files = TestShaderSources();
     ASSERT_TRUE(files);
     ShaderCompilerSlang compiler;
-    const char *sampled[]{"gSceneGi", "gGiIrradiance", "gGiDistance", "gGiVctVolume", "gGiSampler"};
-    std::string source;
+    const char         *sampled[]{"gSceneGi", "gGiIrradiance", "gGiDistance", "gGiVctVolume", "gGiSampler"};
+    std::string         source;
     ASSERT_TRUE(files->ReadFile("aurora/materials/Lit.slang", source));
     for (const bool skinned : {false, true}) {
         for (const bool vertex : {false, true}) {
@@ -291,9 +289,8 @@ TEST_P(SharedPassHeaders, LitUsesGiSamplingResourcesWithoutUpdateBuffers)
             ShaderCompileResult result;
             ASSERT_TRUE(compiler.Compile(desc, result)) << result.errorInfo;
             for (const auto &resource : shared::GetSceneGiPassReflection().resources) {
-                const auto active   = std::ranges::find_if(result.reflection.resources, [&](const auto &value) {
-                    return value.set == resource.set && value.binding == resource.binding;
-                });
+                const auto active = std::ranges::find_if(
+                    result.reflection.resources, [&](const auto &value) { return value.set == resource.set && value.binding == resource.binding; });
                 const bool required = !vertex && std::ranges::any_of(sampled, [&](const char *name) { return resource.name == name; });
                 EXPECT_EQ(active != result.reflection.resources.end(), required) << resource.name;
                 if (active != result.reflection.resources.end())
@@ -524,8 +521,7 @@ TEST_P(SharedPassHeaders, BloomProgramsCompileForEachTargetWithExplicitEntries)
     ShaderCompilerSlang compiler;
     std::string         source;
     ASSERT_TRUE(files->ReadFile("aurora/pipeline/Bloom.slang", source));
-    for (const char *entry : {"VSMain", "FSPrefilter", "FSPrefilter32F", "FSDownsample", "FSAnamorphicBlur", "FSAnamorphicCombine", "FSUpsample",
-                              "FSComposite", "FSComposite32F"}) {
+    for (const char *entry : {"VSMain", "FSPrefilter", "FSDownsample", "FSAnamorphicBlur", "FSAnamorphicCombine", "FSUpsample"}) {
         SCOPED_TRACE(entry);
         ShaderCompileDesc desc;
         desc.sourcePath = "aurora/pipeline/Bloom.slang";
@@ -536,11 +532,6 @@ TEST_P(SharedPassHeaders, BloomProgramsCompileForEachTargetWithExplicitEntries)
         desc.fileSystem = files.get();
         ShaderCompileResult result;
         ASSERT_TRUE(compiler.Compile(desc, result)) << result.errorInfo;
-        if (std::string_view(entry) == "FSPrefilter32F" || std::string_view(entry) == "FSComposite32F") {
-            const bool hasSampler = std::ranges::any_of(result.reflection.resources,
-                                                        [](const auto &res) { return res.type == ShaderResourceType::SAMPLER; });
-            EXPECT_FALSE(hasSampler) << entry << " must remain sampler-free for unfilterable RGBA32F targets";
-        }
     }
 }
 

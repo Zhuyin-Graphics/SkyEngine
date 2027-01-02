@@ -3,9 +3,7 @@
 ## Purpose
 
 Define SkyEngine's engine-owned weather foundation (`engine/weather`): Core-only value contracts, layered override blending, spatial `WeatherVolume` sampling, and simulation host (`Weather.Interface` / `Weather`), transactional `.wpreset` preset and checkpoint codecs with sole metadata ownership and offline `Weather.Builder` (`Weather.Assets.Static` / `Weather.Metadata` / `Weather.Builder`), World-scoped session and `WeatherVolumeComponent` isolation (`Weather.Adaptor.Static` / `Weather.World`), authored or spatially sampled physical environment rendering (`Weather.Render.Static` / `Weather.RenderAdaptor.Static` / `Weather.Render`), and non-destructive `Weather.Editor` live preview authoring, governed by `SKY_BUILD_WEATHER`.
-
 ## Requirements
-
 ### Requirement: Layered Headless Weather Foundation & Interface Isolation
 
 `engine/weather/core` SHALL split read-only snapshot, physical environment, and validation contracts (`Weather.Interface`, STATIC, linking only `Core`) from the concrete simulation host (`Weather`, exposing `WeatherSession.h`), ensuring `Weather.Interface`, `Weather.Assets.Static`, and public `Weather.Adaptor.Static` headers never expose `WeatherSession`, `Framework` (in core), Aurora, editor, builder, or plugin types. When `SKY_BUILD_WEATHER` is `OFF`, `Weather.Interface` and `Weather` SHALL remain buildable and testable while asset, World, and render modules are omitted.
@@ -35,12 +33,16 @@ Define SkyEngine's engine-owned weather foundation (`engine/weather`): Core-only
 
 ### Requirement: Physical Environment Rendering, Analytic/Volumetric Fog & Celestial Lighting
 
-`Weather.Render.Static` (`EnvironmentRenderFeature`), `Weather.RenderAdaptor.Static` (`EnvironmentComponent`, `CelestialLightComponent`, `EnvironmentRenderSource`, `EnvironmentFrameEvaluator`, `WeatherLightInputs`), and `Weather.Render` SHALL render authored gradient/physical sky, atmospheric scattering, bounded volumetric cloud density, and SI-unit exponential analytic or explicit volumetric height fog from frozen renderer-neutral `EnvironmentFrame` and `PhysicalEnvironmentSettings` without accessing a live World/session during execution or double-counting fog/atmosphere across opaque and transparent depth. `CelestialLightComponent` and `Singleton<CelestialLightRegistry>` SHALL enforce at most one sun and one moon binding per World, supply photometric lux/EV100 lighting via `ISceneLightInputProvider` without mutating authored light or transform data, validate reflected edits and JSON loads atomically (preserving prior state and undo stacks on conflict), and register Weather shaders (`VSMain`, `FSMain`, `FSIntegrate`, `FSResolve`) in project cook/staging inventories and standard game templates.
+`Weather.Render.Static` (`EnvironmentRenderFeature`), `Weather.RenderAdaptor.Static` (`EnvironmentComponent`, `CelestialLightComponent`, `EnvironmentRenderSource`, `EnvironmentFrameEvaluator`, `WeatherLightInputs`), and `Weather.Render` SHALL render authored gradient/physical sky, atmospheric scattering, bounded volumetric cloud density, and SI-unit exponential analytic or explicit volumetric height fog from frozen renderer-neutral `EnvironmentFrame` and `PhysicalEnvironmentSettings` without accessing a live World/session during execution or double-counting fog/atmosphere across opaque and transparent depth.
+- `EnvironmentPass` (`gEnvironment`) SHALL expose `FLOAT4 exposure` (`{preExposure, invPreExposure, 0, 0}`) populated by `EnvironmentRenderFeature` from `SceneBlackboard::frameExposure` (falling back to `stage.preExposure` / `stage.invPreExposure`).
+- `Environment.slang` SHALL multiply emitted scattering, analytic sky/fog color, and physical celestial disk radiance by `preExposure` (defaulting to `1.0` when `<= 0`) clamped to `[0.0, 65000.0]` with non-finite sanitization, while keeping transmittance outputs and blend alpha unscaled so already-pre-exposed scene color is attenuated accurately without double exposure. Reduced-resolution `FSIntegrate` SHALL retain `RGBA32_SFLOAT` (for world-space distance guide precision in `.w`) and apply `preExposure` once during `FSResolve`/`EnvironmentComposite`.
+- `Environment.slang` SHALL guard projective homogeneous divides (`abs(nearPoint.w) > 1e-6`, `abs(world.w) > 1e-6`) in `EnvironmentViewRay` and `EnvironmentGuideAtDepth`, and treat non-finite transmittance as reactive in `FSReactive` so Reverse-Z and far-plane boundary depths never generate `NaN`.
+- `CelestialLightComponent` and `Singleton<CelestialLightRegistry>` SHALL enforce at most one sun and one moon binding per World, supply photometric lux/EV100 lighting via `ISceneLightInputProvider` without mutating authored light or transform data, validate reflected edits and JSON loads atomically (preserving prior state and undo stacks on conflict), and register Weather shaders (`VSMain`, `FSMain`, `FSIntegrate`, `FSResolve`, `FSReactive`) in project cook/staging inventories and standard game templates.
 
-#### Scenario: Depth-correct physical medium composition and atomic celestial binding validation
+#### Scenario: Depth-correct physical medium composition with pre-exposure and Reverse-Z homogeneous guards
 
-- **WHEN** opaque and transparent surfaces intersect physical clouds and atmosphere-lit analytic or volumetric height fog, or a reflected edit/JSON load introduces invalid values or a duplicate sun/moon role
-- **THEN** each surface segment receives depth-clipped scattering and fog transmittance exactly once before tonemap, conflicting celestial edits fail atomically without modifying live state or undo history, and project staging cooks/delivers all four Weather shader entry points
+- **WHEN** `EnvironmentRenderFeature` composites physical sky, celestial disk, volumetric scattering, and height fog onto an `RGBA16_SFLOAT` pre-exposed HDR scene target under `EV100` and extreme `RELATIVE_STOPS` exposures (including Reverse-Z near-zero depth samples)
+- **THEN** emitted sky and scattering radiance are pre-exposed and clamped cleanly within FP16 safe bounds (`<= 65000.0`), transmittance attenuates pre-exposed scene color without double scaling, projective `w` guards prevent `NaN` on Reverse-Z boundary depths, and `FSReactive` handles non-finite transmittance conservatively
 
 ### Requirement: Packet-Scoped Weather Presentation Binding & Readiness Contract
 
@@ -68,3 +70,4 @@ Define SkyEngine's engine-owned weather foundation (`engine/weather`): Core-only
 
 - **WHEN** a user edits time-of-day, pause, time scale, or a preview preset layer in `WeatherPreviewPanelProvider` for an active World
 - **THEN** commands dispatch to the live `IWeatherSession` without modifying authored scene components or dirtying the scene document
+

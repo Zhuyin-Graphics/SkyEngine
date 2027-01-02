@@ -15,12 +15,11 @@ namespace sky::aurora {
             return renderer.Prepare(context, shaders);
         }
 
-        std::variant<FrameError, SceneTsaaRenderer::Session> Begin(FrameGraphBuildContext &context,
-                                                                   const PreparedViewData &view,
-                                                                   SceneBlackboard        &blackboard)
+        std::variant<FrameError, SceneTsaaRenderer::Session>
+        Begin(FrameGraphBuildContext &context, const PreparedViewData &view, SceneBlackboard &blackboard)
         {
             auto session = renderer.Begin(context, view, blackboard.target, blackboard.viewSettings.tsaa, blackboard.hdrFormat,
-                                          blackboard.viewSettings.exposureMode);
+                                          blackboard.viewSettings.exposureMode, blackboard.frameExposure.preExposure);
             if (const auto *error = std::get_if<FrameError>(&session)) {
                 return *error;
             }
@@ -51,10 +50,8 @@ namespace sky::aurora {
                                                         DrawBindingContext                &drawBindings,
                                                         std::span<const PipelineSceneDraw> temporalDraws);
 
-        FrameOperationResult Resolve(FrameGraphBuildContext     &context,
-                                     SceneTsaaRenderer::Session &session,
-                                     SceneBlackboard            &blackboard,
-                                     bool                        detachDisplayOutput);
+        FrameOperationResult
+        Resolve(FrameGraphBuildContext &context, SceneTsaaRenderer::Session &session, SceneBlackboard &blackboard, bool detachDisplayOutput);
 
         void OnFrameSubmitted(uint64_t sequence)
         {

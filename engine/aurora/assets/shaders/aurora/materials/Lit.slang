@@ -76,7 +76,9 @@ float4 FSMain(SceneVarying input) : SV_Target
 #if SKINNED
     float3 normal = SkinSafeDirection(input.worldNormal, float3(0, 1, 0));
 #else
-    float3 normal = normalize(cross(ddx(input.worldPosition), ddy(input.worldPosition)));
+    float3 dCross = cross(ddx(input.worldPosition), ddy(input.worldPosition));
+    float  dMax   = max(abs(dCross.x), max(abs(dCross.y), abs(dCross.z)));
+    float3 normal = dMax > 1e-12 ? normalize(dCross / dMax) : float3(0.0, 1.0, 0.0);
 #endif
     if (dot(normal, toEye) < 0)
         normal = -normal;

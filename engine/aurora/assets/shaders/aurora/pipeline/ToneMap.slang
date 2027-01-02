@@ -115,6 +115,23 @@ float3 FilmicCalibrated(float3 color)
     return saturate(mul(toOutput, mapped));
 }
 
+float3 SanitizeHdr(float3 c)
+{
+    return select(isfinite(c), max(c, 0.0), float3(0.0, 0.0, 0.0));
+}
+
+float3 LinearToSrgb(float3 c)
+{
+    float3 s = select(c <= 0.0031308, c * 12.92, 1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055);
+    return select(c >= 1.0, float3(1.0, 1.0, 1.0), select(c <= 0.0, float3(0.0, 0.0, 0.0), saturate(s)));
+}
+
+float3 SrgbToLinear(float3 s)
+{
+    float3 c = select(s <= 0.04045, s / 12.92, pow(max((s + 0.055) / 1.055, 0.0), 2.4));
+    return select(s >= 1.0, float3(1.0, 1.0, 1.0), select(s <= 0.0, float3(0.0, 0.0, 0.0), saturate(c)));
+}
+
 float4 VSMain(uint id : SV_VertexID) : SV_Position
 {
     float2 p = float2((id << 1) & 2, id & 2);
@@ -123,10 +140,25 @@ float4 VSMain(uint id : SV_VertexID) : SV_Position
 
 float4 FSMain(float4 position : SV_Position) : SV_Target
 {
-    float3 color = max(gHdrColor.SampleLevel(gHdrSampler, position.xy * gToneMap.display.xy, 0).rgb, 0);
-    color *= exp2(gToneMap.display.z);
-    color = gToneMap.mode == 2 ? FilmicCalibrated(color) : gToneMap.mode == 1 ? ACESFitted(color) : color / (1 + color);
-    if (gToneMap.display.w > 0)
-        color = select(color <= .0031308, color * 12.92, 1.055 * pow(color, 1 / 2.4) - .055);
-    return float4(color, 1);
+    float2 uv    = position.xy * gToneMap.display.xy;
+    float3 color = SanitizeHdr(gHdrColor.SampleLevel(gHdrSampler, uv, 0).rgb);
+    color        = SanitizeHdr(color * exp2(gToneMap.display.z));
+    if (gToneMap.bloomParams.x > 0.0) {
+        float3 bloom = SanitizeHdr(gBloomColor.SampleLevel(gBloomSampler, uv, 0).rgb);
+        color        = SanitizeHdr(color + bloom * gToneMap.bloomParams.x);
+    }
+    color = gToneMap.mode == 2 ? FilmicCalibrated(color) : gToneMap.mode == 1 ? ACESFitted(color) : color / (1.0 + color);
+    color = saturate(SanitizeHdr(color));
+    if (gToneMap.bloomParams.y > 0.0) {
+        float3 s      = LinearToSrgb(color);
+        float  ign    = frac(52.9829189 * frac(dot(floor(position.xy), float2(0.06711056, 0.00583715))));
+        float  dither = (ign - 0.5) * gToneMap.bloomParams.y;
+        s             = select(color > 0.0 && color < 1.0, saturate(s + dither), select(color >= 1.0, float3(1.0, 1.0, 1.0), float3(0.0, 0.0, 0.0)));
+        float3 outRgb = gToneMap.display.w > 0.0 ? s : SrgbToLinear(s);
+        outRgb        = select(color >= 1.0, float3(1.0, 1.0, 1.0), select(color <= 0.0, float3(0.0, 0.0, 0.0), outRgb));
+        return float4(outRgb, 1.0);
+    }
+    if (gToneMap.display.w > 0.0)
+        color = LinearToSrgb(color);
+    return float4(color, 1.0);
 }

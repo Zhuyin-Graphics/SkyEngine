@@ -77,18 +77,19 @@ namespace sky::aurora {
             }
             blackboard.color = std::get<GraphImageHandle>(out);
         }
+        GraphImageHandle bloomImage{};
         if (blackboard.viewSettings.bloom.enabled && blackboard.viewSettings.bloom.intensity > 0.f) {
-            const auto bloomed = bloomRenderer.Apply(context, blackboard.color, blackboard.extent, blackboard.hdrFormat,
-                                                     blackboard.viewSettings.bloom, SceneExposureLog2(blackboard.viewSettings));
+            const auto bloomed = bloomRenderer.Apply(context, blackboard.color, blackboard.extent, blackboard.viewSettings.bloom,
+                                                     blackboard.frameExposure.residualExposureLog2);
             if (const auto *error = std::get_if<FrameError>(&bloomed)) {
                 return *error;
             }
-            blackboard.color = std::get<GraphImageHandle>(bloomed);
+            bloomImage = std::get<GraphImageHandle>(bloomed);
         }
-        return ToneMap(context, blackboard);
+        return ToneMap(context, blackboard, bloomImage);
     }
 
-    FrameOperationResult PostProcessStage::ToneMap(FrameGraphBuildContext &context, SceneBlackboard &blackboard)
+    FrameOperationResult PostProcessStage::ToneMap(FrameGraphBuildContext &context, SceneBlackboard &blackboard, GraphImageHandle bloomImage)
     {
         if (!toneMapShader.IsValid()) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "ToneMap program was not prepared before graph construction"};
@@ -104,11 +105,48 @@ namespace sky::aurora {
             }
             toneMapSampler = std::get<SamplerHandle>(created);
         }
-        const auto                  format = blackboard.target.output.format;
-        const bool                  srgb   = format == PixelFormat::RGBA8_SRGB || format == PixelFormat::BGRA8_SRGB;
+        if (!bloomSampler.IsValid()) {
+            Sampler::Descriptor desc;
+            desc.minFilter = desc.magFilter = Filter::LINEAR;
+            desc.mipmapMode                 = MipFilter::NEAREST;
+            desc.addressModeU = desc.addressModeV = desc.addressModeW = WrapMode::CLAMP_TO_EDGE;
+            const auto created                                        = context.CreateSampler(desc);
+            if (const auto *error = std::get_if<FrameError>(&created)) {
+                return *error;
+            }
+            bloomSampler = std::get<SamplerHandle>(created);
+        }
+        const bool       hasBloom        = bloomImage.graph != 0;
+        GraphImageHandle boundBloomImage = bloomImage;
+        if (!hasBloom) {
+            Image::Descriptor desc;
+            desc.format        = PixelFormat::RGBA16_SFLOAT;
+            desc.extent        = {1u, 1u, 1u};
+            desc.usage         = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
+            const auto created = context.CreateImage(desc);
+            if (const auto *error = std::get_if<FrameError>(&created)) {
+                return *error;
+            }
+            boundBloomImage = std::get<GraphImageHandle>(created);
+            ClearImagePass clear;
+            clear.image        = boundBloomImage;
+            clear.color        = {0.f, 0.f, 0.f, 0.f};
+            clear.profileLabel = "scene.tonemap.bloom.fallback";
+            if (const auto cleared = context.ClearImage(std::move(clear)); std::holds_alternative<FrameError>(cleared)) {
+                return cleared;
+            }
+        }
+        const auto format = blackboard.target.output.format;
+        const bool srgb   = format == PixelFormat::RGBA8_SRGB || format == PixelFormat::BGRA8_SRGB;
+        const bool is8Bit = format == PixelFormat::RGBA8_UNORM || format == PixelFormat::RGBA8_SRGB || format == PixelFormat::BGRA8_UNORM ||
+                            format == PixelFormat::BGRA8_SRGB;
+        const float bloomIntensity = hasBloom ? blackboard.viewSettings.bloom.intensity : 0.f;
+        const float ditherScale    = is8Bit ? (1.f / 255.f) : 0.f;
+
         const shared::ToneMapParams params{static_cast<uint32_t>(blackboard.viewSettings.toneMap),
                                            {1.f / static_cast<float>(blackboard.extent.width), 1.f / static_cast<float>(blackboard.extent.height),
-                                            SceneExposureLog2(blackboard.viewSettings), srgb ? 0.f : 1.f}};
+                                            blackboard.frameExposure.residualExposureLog2, srgb ? 0.f : 1.f},
+                                           {bloomIntensity, ditherScale, 0.f, 0.f}};
         PassResourceBindings        bindings(shared::GetToneMapPassReflection());
         if (const auto result = bindings.UniformData(shared::ToneMapPassBindings::gToneMap, params); std::holds_alternative<FrameError>(result)) {
             return result;
@@ -118,6 +156,14 @@ namespace sky::aurora {
             return result;
         }
         if (const auto result = bindings.Sampler(shared::ToneMapPassBindings::gHdrSampler, toneMapSampler);
+            std::holds_alternative<FrameError>(result)) {
+            return result;
+        }
+        if (const auto result = bindings.Image(shared::ToneMapPassBindings::gBloomColor, boundBloomImage);
+            std::holds_alternative<FrameError>(result)) {
+            return result;
+        }
+        if (const auto result = bindings.Sampler(shared::ToneMapPassBindings::gBloomSampler, bloomSampler);
             std::holds_alternative<FrameError>(result)) {
             return result;
         }
@@ -147,6 +193,7 @@ namespace sky::aurora {
         bloomRenderer.Reset();
         toneMapShader  = {};
         toneMapSampler = {};
+        bloomSampler   = {};
     }
 
 } // namespace sky::aurora

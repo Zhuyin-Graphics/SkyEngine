@@ -27,5 +27,6 @@ float4 VSMain(float3 position : POSITION) : SV_Position
 
 float4 FSMain() : SV_Target
 {
-    return gMaterial.tint;
+    float preExp = gGlobal.exposureParams.x > 0.0 ? gGlobal.exposureParams.x : 1.0;
+    return float4(min(max(gMaterial.tint.rgb * preExp, 0.0), 65000.0), gMaterial.tint.a);
 }

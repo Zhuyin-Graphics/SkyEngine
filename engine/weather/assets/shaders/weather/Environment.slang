@@ -36,6 +36,13 @@ struct EnvironmentRay {
     bool   background;
     float  depth;
 };
+float3 PreExposeRadiance(float3 c)
+{
+    float  preExp = gEnvironment.exposure.x > 0.0 ? gEnvironment.exposure.x : 1.0;
+    float3 scaled = c * preExp;
+    return select(isfinite(scaled), min(max(scaled, 0.0), 65000.0), float3(0.0, 0.0, 0.0));
+}
+
 EnvironmentRay EnvironmentViewRay(float2 position, MediumParameters medium)
 {
     HeightFogParameters heightFog = DecodeHeightFogParameters(gEnvironment.medium);
@@ -44,11 +51,17 @@ EnvironmentRay EnvironmentViewRay(float2 position, MediumParameters medium)
     float4              farPoint  = mul(gEnvironment.inverseViewProjection, float4(clip, gEnvironment.depthPolicy.x > .5 ? 0 : 1, 1));
     float4              nearPoint = mul(gEnvironment.inverseViewProjection, float4(clip, gEnvironment.depthPolicy.x > .5 ? 1 : 0, 1));
     float3              origin    = gEnvironment.camera.xyz;
-    float3              direction = normalize(farPoint.xyz - origin * farPoint.w);
+    float3              rawFar    = farPoint.xyz - origin * farPoint.w;
+    float               farLen    = length(rawFar);
+    float3              direction = farLen > 1e-6 ? (rawFar / farLen) : float3(0.0, 1.0, 0.0);
     if (gEnvironment.camera.w > 0.5) {
-        float3 nearWorld = nearPoint.xyz / nearPoint.w;
-        direction        = normalize(farPoint.xyz - nearWorld * farPoint.w);
-        origin           = nearWorld + direction * dot(origin - nearWorld, direction);
+        if (abs(nearPoint.w) > 1e-6) {
+            float3 nearWorld = nearPoint.xyz / nearPoint.w;
+            float3 rawDir    = farPoint.xyz - nearWorld * farPoint.w;
+            float  rawLen    = length(rawDir);
+            direction        = rawLen > 1e-6 ? (rawDir / rawLen) : direction;
+            origin           = nearWorld + direction * dot(origin - nearWorld, direction);
+        }
     }
     bool   background = gEnvironment.depthPolicy.x > .5 ? depth <= 0.0 : depth >= 1.0;
     float3 endpoint   = origin + direction * heightFog.maxDistance;
@@ -56,7 +69,13 @@ EnvironmentRay EnvironmentViewRay(float2 position, MediumParameters medium)
         endpoint = origin + direction * MediumBackgroundDistance(medium, origin, direction);
     if (!background) {
         float4 world = mul(gEnvironment.inverseViewProjection, float4(clip, depth, 1));
-        endpoint     = world.xyz / world.w;
+        if (abs(world.w) > 1e-6) {
+            endpoint = world.xyz / world.w;
+        } else {
+            background = true;
+            if (medium.viewSteps > 0.5)
+                endpoint = origin + direction * MediumBackgroundDistance(medium, origin, direction);
+        }
     }
     EnvironmentRay ray;
     ray.origin     = origin;
@@ -100,7 +119,7 @@ float4 EnvironmentComposite(EnvironmentRay ray, MediumParameters medium, MediumT
             transmission = IntegrateMedium(medium, ray.origin, ray.endpoint, false).transmittance;
         radiance += sky * transmission;
     }
-    return float4(radiance, 0);
+    return float4(PreExposeRadiance(radiance), 0);
 }
 float4 FSMain(float4 position : SV_Position) : SV_Target
 {
@@ -120,7 +139,7 @@ float4 FSMain(float4 position : SV_Position) : SV_Target
     float  t          = HeightFogTransmittance(heightFog, origin, endpoint);
     float3 scattering = gEnvironment.mediumColor.xyz * (1.0 - t);
     if (!background || gEnvironment.display.w < 0.5)
-        return float4(scattering, 1.0 - t);
+        return float4(PreExposeRadiance(scattering), 1.0 - t);
     float3 sky           = direction.y >= 0.0 ? lerp(gEnvironment.horizon.xyz, gEnvironment.zenith.xyz, sqrt(direction.y))
                                               : lerp(gEnvironment.horizon.xyz, gEnvironment.ground.xyz, sqrt(-direction.y));
     float  cloudDistance = (gEnvironment.cloud.x - origin.y) / (abs(direction.y) > 0.001 ? direction.y : 0.001);
@@ -132,7 +151,7 @@ float4 FSMain(float4 position : SV_Position) : SV_Target
         cloud *= smoothstep(0.001, 0.05, abs(direction.y));
         sky = lerp(sky, gEnvironment.cloudColor.xyz, cloud);
     }
-    return float4(sky * t + scattering, 1);
+    return float4(PreExposeRadiance(sky * t + scattering), 1);
 }
 
 float EnvironmentDepthGuide(EnvironmentRay ray, MediumParameters medium)
@@ -160,6 +179,8 @@ float EnvironmentGuideAtDepth(float2 position, float depth, float3 origin)
 {
     float2 clip  = (position * gEnvironment.display.xy * 2.0 - 1.0) * float2(1, gEnvironment.display.z);
     float4 world = mul(gEnvironment.inverseViewProjection, float4(clip, depth, 1));
+    if (abs(world.w) <= 1e-6)
+        return 1e30;
     return length(world.xyz / world.w - origin);
 }
 float4 FSResolve(float4 position : SV_Position) : SV_Target
@@ -239,7 +260,7 @@ float4 FSReactive(float4 position : SV_Position) : SV_Target
     HeightFogParameters fog = DecodeHeightFogParameters(gEnvironment.medium);
     float transmittance = HeightFogTransmittance(fog, ray.origin, ray.endpoint);
     // Media without previous transport/lighting data conservatively reject their affected coverage.
-    bool affected = transmittance < .9999 || medium.viewSteps > .5 || (ray.background && gEnvironment.display.w > .5);
+    bool affected = !isfinite(transmittance) || transmittance < .9999 || medium.viewSteps > .5 || (ray.background && gEnvironment.display.w > .5);
     if (!affected) discard;
     return 1;
 }

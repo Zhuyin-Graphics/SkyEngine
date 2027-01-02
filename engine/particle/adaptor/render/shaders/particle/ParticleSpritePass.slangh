@@ -1,5 +1,5 @@
 // Generated from particle/ParticleSpritePass.h; do not edit.
-// Inputs: 560f8d1a8dc1e654c3fc1090c6af57b0a8822bef46467b615db87f08a65c5710; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+// Inputs: c68481a467b10a5fb6085f1fb48b5974320d41ad10c36038b0645f4f78c8830b; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES
@@ -26,6 +26,7 @@ struct ParticleSpriteParams
     [AuroraField("facingAxis")] float4 facingAxis;
     [AuroraField("softParams")] float4 softParams;
     [AuroraField("projParams")] float4 projParams;
+    [AuroraField("exposure")] float4 exposure;
     [AuroraField("volume")] float4 volume[SCENE_MEDIUM_VECTOR_COUNT];
 };
 [AuroraResource(1, 0, "particle/ParticleSpritePass.h")]

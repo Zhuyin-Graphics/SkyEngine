@@ -33,12 +33,13 @@ namespace sky::aurora {
         void Reset();
 
     private:
-        FrameOperationResult ToneMap(FrameGraphBuildContext &context, SceneBlackboard &blackboard);
+        FrameOperationResult ToneMap(FrameGraphBuildContext &context, SceneBlackboard &blackboard, GraphImageHandle bloomImage);
 
         ScenePostProcessRenderer postProcessRenderer;
         SceneBloomRenderer       bloomRenderer;
         ShaderHandle             toneMapShader;
         SamplerHandle            toneMapSampler;
+        SamplerHandle            bloomSampler;
     };
 
 } // namespace sky::aurora

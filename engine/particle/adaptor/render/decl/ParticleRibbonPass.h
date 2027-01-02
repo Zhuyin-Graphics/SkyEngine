@@ -11,6 +11,7 @@
     F(T, FLOAT4, medium)                                                                                                                             \
     F(T, FLOAT4, mediumColor)                                                                                                                        \
     F(T, FLOAT4, ribbonParams)                                                                                                                       \
+    F(T, FLOAT4, exposure)                                                                                                                           \
     A(T, FLOAT4, volume, ::sky::aurora::SCENE_MEDIUM_VECTOR_COUNT)
 
 #define AURORA_PARTICLE_RIBBON_RESOURCES(R)                                                                                                          \

@@ -18,24 +18,6 @@ float Luminance(float3 c)
     return dot(c, float3(0.2126, 0.7152, 0.0722));
 }
 
-// Software 2x2 bilinear via .Load() preserves filtering quality without any sampler on RGBA32F passes.
-float3 SampleBilinearLoad(Texture2D<float4> tex, int2 dim, float2 uv)
-{
-    int2   maxIdx = dim - int2(1, 1);
-    float2 tc     = uv * float2(dim) - 0.5;
-    int2   i0     = int2(floor(tc));
-    float2 f      = tc - float2(i0);
-    int2   p00    = clamp(i0,                int2(0, 0), maxIdx);
-    int2   p10    = clamp(i0 + int2(1, 0),   int2(0, 0), maxIdx);
-    int2   p01    = clamp(i0 + int2(0, 1),   int2(0, 0), maxIdx);
-    int2   p11    = clamp(i0 + int2(1, 1),   int2(0, 0), maxIdx);
-    float3 c00    = SanitizeHdr(tex.Load(int3(p00, 0)).rgb);
-    float3 c10    = SanitizeHdr(tex.Load(int3(p10, 0)).rgb);
-    float3 c01    = SanitizeHdr(tex.Load(int3(p01, 0)).rgb);
-    float3 c11    = SanitizeHdr(tex.Load(int3(p11, 0)).rgb);
-    return lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);
-}
-
 float3 ApplyThresholdAndClamp(float3 c)
 {
     // Threshold and clamp operate in post-exposure space; cap finite FP32 before peak division to avoid Inf*0=NaN.
@@ -97,30 +79,6 @@ float4 FSPrefilter(float4 position : SV_Position) : SV_Target
     float3 k = ApplyThresholdAndClamp(gBloomSource.SampleLevel(gBloomSampler, uv + float2(-2.0,  2.0) * t, 0.0).rgb);
     float3 l = ApplyThresholdAndClamp(gBloomSource.SampleLevel(gBloomSampler, uv + float2( 0.0,  2.0) * t, 0.0).rgb);
     float3 m = ApplyThresholdAndClamp(gBloomSource.SampleLevel(gBloomSampler, uv + float2( 2.0,  2.0) * t, 0.0).rgb);
-
-    return float4(KarisCombine13(a, b, c, d, e, f, g, h, i, j, k, l, m), 1.0);
-}
-
-// 13-tap Karis prefilter using sampler-free .Load() bilinear filtering for RGBA32F HDR targets.
-float4 FSPrefilter32F(float4 position : SV_Position) : SV_Target
-{
-    float2 uv     = position.xy * gBloom.texelSize.zw;
-    float2 t      = gBloom.texelSize.xy;
-    int2   srcDim = max(int2(round(1.0 / max(t, float2(1e-6, 1e-6)))), int2(1, 1));
-
-    float3 a = ApplyThresholdAndClamp(SampleBilinearLoad(gBloomSource, srcDim, uv + float2(-2.0, -2.0) * t));
-    float3 b = ApplyThresholdAndClamp(SampleBilinearLoad(gBloomSource, srcDim, uv + float2( 0.0, -2.0) * t));
-    float3 c = ApplyThresholdAndClamp(SampleBilinearLoad(gBloomSource, srcDim, uv + float2( 2.0, -2.0) * t));
-    float3 d = ApplyThresholdAndClamp(SampleBilinearLoad(gBloomSource, srcDim, uv + float2(-1.0, -1.0) * t));
-    float3 e = ApplyThresholdAndClamp(SampleBilinearLoad(gBloomSource, srcDim, uv + float2( 1.0, -1.0) * t));
-    float3 f = ApplyThresholdAndClamp(SampleBilinearLoad(gBloomSource, srcDim, uv + float2(-2.0,  0.0) * t));
-    float3 g = ApplyThresholdAndClamp(SampleBilinearLoad(gBloomSource, srcDim, uv));
-    float3 h = ApplyThresholdAndClamp(SampleBilinearLoad(gBloomSource, srcDim, uv + float2( 2.0,  0.0) * t));
-    float3 i = ApplyThresholdAndClamp(SampleBilinearLoad(gBloomSource, srcDim, uv + float2(-1.0,  1.0) * t));
-    float3 j = ApplyThresholdAndClamp(SampleBilinearLoad(gBloomSource, srcDim, uv + float2( 1.0,  1.0) * t));
-    float3 k = ApplyThresholdAndClamp(SampleBilinearLoad(gBloomSource, srcDim, uv + float2(-2.0,  2.0) * t));
-    float3 l = ApplyThresholdAndClamp(SampleBilinearLoad(gBloomSource, srcDim, uv + float2( 0.0,  2.0) * t));
-    float3 m = ApplyThresholdAndClamp(SampleBilinearLoad(gBloomSource, srcDim, uv + float2( 2.0,  2.0) * t));
 
     return float4(KarisCombine13(a, b, c, d, e, f, g, h, i, j, k, l, m), 1.0);
 }
@@ -199,25 +157,4 @@ float4 FSAnamorphicCombine(float4 position : SV_Position) : SV_Target
     float  ratio  = saturate(gBloom.params.w);
     float3 outRgb = iso * (1.0 - 0.30 * ratio) + streak * gBloom.anamorphicTint.rgb * (ratio * 1.45);
     return float4(ClampFp16(outRgb), 1.0);
-}
-
-// Add post-exposure bloom back into pre-exposure HDR scene color prior to ToneMap (RGBA16F path).
-float4 FSComposite(float4 position : SV_Position) : SV_Target
-{
-    float2 uv    = position.xy * gBloom.texelSize.zw;
-    float4 hdr   = gBloomSource.Load(int3(int2(position.xy), 0));
-    float3 bloom = SanitizeHdr(gBloomSecondary.SampleLevel(gBloomSampler, uv, 0.0).rgb);
-    float3 rgb   = ClampFp16(SanitizeHdr(hdr.rgb) + bloom * (gBloom.params.y * gBloom.exposure.y));
-    return float4(rgb, hdr.a);
-}
-
-// Sampler-free composite for RGBA32F HDR targets (avoids float32 filtering restrictions across backends).
-float4 FSComposite32F(float4 position : SV_Position) : SV_Target
-{
-    float2 uv       = position.xy * gBloom.texelSize.zw;
-    int2   bloomDim = max(int2(round(1.0 / max(gBloom.texelSize.xy, float2(1e-6, 1e-6)))), int2(1, 1));
-    float4 hdr      = gBloomSource.Load(int3(int2(position.xy), 0));
-    float3 bloom    = SampleBilinearLoad(gBloomSecondary, bloomDim, uv);
-    float3 rgb      = SanitizeHdr(SanitizeHdr(hdr.rgb) + bloom * (gBloom.params.y * gBloom.exposure.y));
-    return float4(rgb, hdr.a);
 }

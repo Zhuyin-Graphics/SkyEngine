@@ -14,6 +14,7 @@
     F(T, FLOAT4, meshScaleEmissive)                                                                                                                  \
     F(T, FLOAT4, meshFlags)                                                                                                                          \
     F(T, FLOAT4, lightDir)                                                                                                                           \
+    F(T, FLOAT4, exposure)                                                                                                                           \
     A(T, FLOAT4, volume, ::sky::aurora::SCENE_MEDIUM_VECTOR_COUNT)
 
 #define AURORA_PARTICLE_MESH_RESOURCES(R)                                                                                                            \

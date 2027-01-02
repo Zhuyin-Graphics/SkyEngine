@@ -19,7 +19,7 @@ namespace sky::aurora {
                 return FrameOperationComplete{};
             }
             return renderer.Render(context, blackboard.color, blackboard.sceneDepth, blackboard.extent, blackboard.jitteredViewProjection,
-                                   view.view.depthMode, blackboard.decals);
+                                   view.view.depthMode, blackboard.decals, blackboard.frameExposure.preExposure);
         }
 
         void Reset()

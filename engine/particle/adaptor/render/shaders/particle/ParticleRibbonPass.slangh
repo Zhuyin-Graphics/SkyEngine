@@ -1,5 +1,5 @@
 // Generated from particle/ParticleRibbonPass.h; do not edit.
-// Inputs: b72c74bf0f7eeddd09cbab0536e6af8400a5ae9c0b31b7c6eae606f270d26857; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+// Inputs: 6a1a13030ada4cce1e1fa8d64d8085dcf7a976a95d5d4ceb589815f0bbfa16a1; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES
@@ -20,6 +20,7 @@ struct ParticleRibbonParams
     [AuroraField("medium")] float4 medium;
     [AuroraField("mediumColor")] float4 mediumColor;
     [AuroraField("ribbonParams")] float4 ribbonParams;
+    [AuroraField("exposure")] float4 exposure;
     [AuroraField("volume")] float4 volume[SCENE_MEDIUM_VECTOR_COUNT];
 };
 [AuroraResource(1, 0, "particle/ParticleRibbonPass.h")]

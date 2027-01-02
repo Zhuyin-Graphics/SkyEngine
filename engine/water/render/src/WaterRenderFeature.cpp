@@ -2858,6 +2858,10 @@ namespace sky::water {
 
         ResolveLighting(stage, cameraPos, surfaceParams.sunDirectionAndIntensity, surfaceParams.sunColorAndHasSceneColor,
                         surfaceParams.skyZenithAndAmbient, surfaceParams.skyHorizonAndTime, hasSceneColor, wire.wavePhaseSeconds);
+        const auto *bb         = aurora::BlackboardFromStageContext(stage);
+        const float preExp     = bb ? bb->frameExposure.preExposure : stage.preExposure;
+        const float invPreExp  = bb ? bb->frameExposure.invPreExposure : stage.invPreExposure;
+        surfaceParams.exposure = {preExp, invPreExp, 0.f, 0.f};
 
         for (uint32_t i = 0; i < WaterStateLimits::MAX_RENDER_WATER_BODIES; ++i) {
             const auto &bs                            = (i < activeDraws) ? wire.draws[i].shading : shading;

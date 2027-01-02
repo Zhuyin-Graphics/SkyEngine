@@ -11,15 +11,15 @@
 #include <aurora/rdg/FrameBindings.h>
 #include <aurora/renderer/PassResourceBindings.h>
 
+#include "RenderThreadSystem.h"
 #include "graph/FrameGraphBuilder.h"
 #include "prepare/PreparedScene.h"
 #include "resource/RenderResourceManager.h"
-#include "RenderThreadSystem.h"
+#include <D3D12Device.h>
+#include <VulkanInstance.h>
 #include <aurora/pipeline/MaterialBindingCache.h>
 #include <aurora/pipeline/SceneDynamicBatchUploader.h>
 #include <aurora/renderer/RenderResourceHost.h>
-#include <D3D12Device.h>
-#include <VulkanInstance.h>
 #include <aurora/shader/ShaderCompilerSlang.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <common/FrameTransientPool.h>
@@ -333,7 +333,7 @@ namespace {
             const auto bytes = TakeReadbackBytes(*frameContext, requestId);
             CheckPixels(bytes, blueRight);
         }
-        Device                                *device      = nullptr;
+        Device                                *device = nullptr;
         RenderBackendInit                      info;
         FrameContextInit                       fcInfo;
         uint32_t                               workerCount = 3;
@@ -627,13 +627,12 @@ TEST_P(IndexedRaster, DepthClippingMatchesWithDepthTestDisabled)
 TEST_P(IndexedRaster, FirstResourceUploadFeedsIndexedDrawBeforeResident)
 {
     InitResourceManager();
-    const std::array<Vector3, 3> positions{Vector3{-1.f, -1.f, 0.f}, Vector3{-1.f, 3.f, 0.f}, Vector3{3.f, -1.f, 0.f}};
-    const std::array<Vector4, 3> colors{Vector4{1, 1, 1, 1}, Vector4{1, 1, 1, 1}, Vector4{1, 1, 1, 1}};
+    const std::array<Vector3, 3>  positions{Vector3{-1.f, -1.f, 0.f}, Vector3{-1.f, 3.f, 0.f}, Vector3{3.f, -1.f, 0.f}};
+    const std::array<Vector4, 3>  colors{Vector4{1, 1, 1, 1}, Vector4{1, 1, 1, 1}, Vector4{1, 1, 1, 1}};
     const std::array<uint16_t, 3> indices{0, 1, 2};
-    auto built = MeshBuilder().SetPositions(positions).SetColors(colors).SetIndices(indices).Build();
+    auto                          built = MeshBuilder().SetPositions(positions).SetColors(colors).SetIndices(indices).Build();
     ASSERT_TRUE(std::holds_alternative<MeshGeometryData>(built));
-    auto meshProxy = resourceHost->CreateMeshWithMetadata(
-        std::get<MeshGeometryData>(std::move(built)), Uuid::CreateWithSeed(127), 1u, 1u);
+    auto meshProxy = resourceHost->CreateMeshWithMetadata(std::get<MeshGeometryData>(std::move(built)), Uuid::CreateWithSeed(127), 1u, 1u);
     ownedMeshes.push_back(meshProxy);
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(resourceManager->ApplyResourceOps(resourceHost->DrainPendingOps())));
     context->WaitIdle();
@@ -648,16 +647,16 @@ TEST_P(IndexedRaster, FirstResourceUploadFeedsIndexedDrawBeforeResident)
     FrameGraphBuilder builder;
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, shaders[0])));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, shaders[1])));
-    const auto vbuf     = Import(builder, slot->vertexBuffer, CopyBufferState::COMMON, true);
-    const auto ibuf     = Import(builder, slot->indexBuffer, CopyBufferState::COMMON, true);
-    const auto left     = Uniform(lease, {0, 0, .2f, 0});
-    const auto right    = Uniform(lease, {0, 0, .6f, 0});
-    const auto middle   = Uniform(lease, {0, 0, .4f, 0});
-    const auto red      = Uniform(lease, {1, 0, 0, 1});
-    const auto green    = Uniform(lease, {0, 1, 0, 1});
-    const auto blue     = Uniform(lease, {0, 0, 1, 1});
-    const auto scale    = Uniform(lease, {1, 1, 0, 0});
-    const auto uniforms = Import(builder, left.buffer, CopyBufferState::HOST_WRITE, true);
+    const auto      vbuf     = Import(builder, slot->vertexBuffer, CopyBufferState::COMMON, true);
+    const auto      ibuf     = Import(builder, slot->indexBuffer, CopyBufferState::COMMON, true);
+    const auto      left     = Uniform(lease, {0, 0, .2f, 0});
+    const auto      right    = Uniform(lease, {0, 0, .6f, 0});
+    const auto      middle   = Uniform(lease, {0, 0, .4f, 0});
+    const auto      red      = Uniform(lease, {1, 0, 0, 1});
+    const auto      green    = Uniform(lease, {0, 1, 0, 1});
+    const auto      blue     = Uniform(lease, {0, 0, 1, 1});
+    const auto      scale    = Uniform(lease, {1, 1, 0, 0});
+    const auto      uniforms = Import(builder, left.buffer, CopyBufferState::HOST_WRITE, true);
     FrameRasterPass pass;
     pass.color       = ImageOf(builder, false);
     pass.depth       = RasterDepthAttachment{ImageOf(builder, true)};
@@ -667,7 +666,7 @@ TEST_P(IndexedRaster, FirstResourceUploadFeedsIndexedDrawBeforeResident)
         const auto &view      = i == 0 ? left : i == 1 ? right : middle;
         const auto &tint      = i == 0 ? red : i == 1 ? green : blue;
         RasterDraw  draw;
-        draw.shader     = shaders[alternate];
+        draw.shader = shaders[alternate];
         ASSERT_FALSE(slot->renderMeshData.streams.empty());
         draw.vertices   = {{{vbuf, slot->vertexBufferOffset, slot->vertexBufferSize}, slot->renderMeshData.streams.front().stride}};
         draw.attributes = {{0, 0, 0, Format::F_RG32, "POSITION", 0}, {1, 0, 12, Format::F_RGBA32, "COLOR", 0}};
@@ -880,28 +879,28 @@ TEST_P(IndexedRaster, SparseShaderSetsKeepTheirActualSetNumbers)
 
 TEST_P(IndexedRaster, PreparedSceneViewsResolveExactFallbackAndDrawOwnedPackets)
 {
-    auto           materialSource = HostMaterialData({device->GetAPI()});
-    const SceneId  scene{0, 1};
-    const ViewportId viewport{0, 1};
+    auto                    materialSource = HostMaterialData({device->GetAPI()});
+    const SceneId           scene{0, 1};
+    const ViewportId        viewport{0, 1};
     const RenderResourceKey mesh{Uuid::CreateWithSeed(751), 1, 1};
     const RenderResourceKey red{Uuid::CreateWithSeed(752), 1, 1}, blue{Uuid::CreateWithSeed(753), 1, 1};
 
     InitResourceManager();
     const std::array<Vector3, 4>  positions{Vector3{-0.8f, -0.8f, 0}, Vector3{-0.8f, 0.8f, 0}, Vector3{0.8f, -0.8f, 0}, Vector3{0.8f, 0.8f, 0}};
     const std::array<uint32_t, 6> indices{0, 1, 2, 2, 1, 3};
-    auto built = MeshBuilder().SetPositions(positions).SetIndices(indices).AddLod(indices, 0.5f).Build();
+    auto                          built = MeshBuilder().SetPositions(positions).SetIndices(indices).AddLod(indices, 0.5f).Build();
     ASSERT_TRUE(std::holds_alternative<MeshGeometryData>(built));
-    auto meshProxy = resourceHost->CreateMeshWithMetadata(
-        std::get<MeshGeometryData>(std::move(built)), mesh.product, mesh.revision, mesh.usageVariant, {2.f});
+    auto meshProxy =
+        resourceHost->CreateMeshWithMetadata(std::get<MeshGeometryData>(std::move(built)), mesh.product, mesh.revision, mesh.usageVariant, {2.f});
     ownedMeshes.push_back(meshProxy);
 
-    auto redMatProxy = resourceHost->CreateMaterialWithData(
-        std::make_shared<RenderMaterialData>(materialSource), red.product, red.revision, red.usageVariant);
-    auto redInstProxy = redMatProxy.GetDefaultInstance();
-    auto blueMatData  = materialSource;
+    auto redMatProxy =
+        resourceHost->CreateMaterialWithData(std::make_shared<RenderMaterialData>(materialSource), red.product, red.revision, red.usageVariant);
+    auto redInstProxy                                         = redMatProxy.GetDefaultInstance();
+    auto blueMatData                                          = materialSource;
     blueMatData.techniques.front().parameters.values[0].value = MakeShaderData(Vector4{0.f, 0.f, 1.f, 1.f});
-    auto blueInstProxy = resourceHost->CreateMaterialInstanceWithData(
-        redMatProxy, std::make_shared<RenderMaterialData>(std::move(blueMatData)), blue.product, blue.revision, blue.usageVariant);
+    auto blueInstProxy = resourceHost->CreateMaterialInstanceWithData(redMatProxy, std::make_shared<RenderMaterialData>(std::move(blueMatData)),
+                                                                      blue.product, blue.revision, blue.usageVariant);
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(resourceManager->ApplyResourceOps(resourceHost->DrainPendingOps())));
     context->WaitIdle();
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(resourceManager->BeginFrameBoundary()));
@@ -979,7 +978,7 @@ TEST_P(IndexedRaster, PreparedSceneViewsResolveExactFallbackAndDrawOwnedPackets)
         ASSERT_EQ(prepared->views[i].preparedDraws.size(), 1u);
         const auto &item = prepared->views[i].preparedDraws[0];
         EXPECT_EQ(item.lodIndex, i);
-        const auto &obj = prepared->views[i].preparedObjects[item.objectIndex];
+        const auto        &obj = prepared->views[i].preparedObjects[item.objectIndex];
         SceneObjectGpuData gpuObj;
         gpuObj.world     = obj.world;
         gpuObj.prevWorld = obj.world;
@@ -1024,6 +1023,10 @@ TEST_P(IndexedRaster, PreparedSceneViewsResolveExactFallbackAndDrawOwnedPackets)
         auto set3Res = batchUploader.BuildSet3Group(composer, mat.shader, batchUpload);
         ASSERT_TRUE(std::holds_alternative<FrameBindingGroupUse>(set3Res));
 
+        shared::GlobalParams globalParams{};
+        globalParams.exposureParams = {1.f, 1.f, 1.f, 0.f};
+        PassResourceBindings globalValues(shared::GetGlobalBlockReflection());
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(globalValues.UniformData(shared::GlobalBlockBindings::gGlobal, globalParams)));
         const auto                    &view = prepared->views[i].view;
         const shared::OpaquePassParams params{view.projection * view.view, {view.cameraPosition.x, view.cameraPosition.y, view.cameraPosition.z, 1}};
         PassResourceBindings           passValues(shared::GetOpaquePassReflection());
@@ -1035,9 +1038,9 @@ TEST_P(IndexedRaster, PreparedSceneViewsResolveExactFallbackAndDrawOwnedPackets)
         draw.attributes = meshDraw.attributes;
         draw.indexed    = meshDraw.indexed;
         draw.scissor    = {{int32_t(i * 4), 0}, {4, 8}};
-        const PassResourceBindings *set1Groups[]{&passValues};
+        const PassResourceBindings *set01Groups[]{&globalValues, &passValues};
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
-            PassResourceBindings::ApplySets(composer, draw.shader, 1u << 1, set1Groups, draw.groups)));
+            PassResourceBindings::ApplySets(composer, draw.shader, (1u << 0) | (1u << 1), set01Groups, draw.groups)));
         draw.groups[2] = std::get<FrameBindingGroupUse>(set2Res);
         draw.groups[3] = std::get<FrameBindingGroupUse>(set3Res);
 
@@ -1385,9 +1388,9 @@ TEST_P(IndexedRaster, SkeletalStorageUsesIntegerSlotsExactRangesAndTwoInflightPo
             pass.draws.push_back(std::move(draw));
         }
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(pass))));
-        const auto readbackMem       = GetParam() == 2 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
-        probe.readbackSize           = 8 * 8 * 4;
-        probe.readback               = CreateBackendBuffer(*context, probe.readbackSize, BufferUsageFlagBit::TRANSFER_DST, readbackMem);
+        const auto readbackMem = GetParam() == 2 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
+        probe.readbackSize     = 8 * 8 * 4;
+        probe.readback         = CreateBackendBuffer(*context, probe.readbackSize, BufferUsageFlagBit::TRANSFER_DST, readbackMem);
         const auto      outputBuffer = Import(builder, probe.readback, CopyBufferState::HOST_READ, false);
         BufferImageCopy region;
         region.imageExtent = {8, 8, 1};
@@ -1468,7 +1471,7 @@ float4 FSMain(VSOut input) : SV_Target
     return input.color;
 }
 )";
-    const auto shader = CompileGpuGraphicsShader(*context, kYUpSource, "VSMain", "FSMain");
+    const auto            shader     = CompileGpuGraphicsShader(*context, kYUpSource, "VSMain", "FSMain");
     ASSERT_TRUE(shader.IsValid());
 
     const auto        lease = Begin();
@@ -1476,10 +1479,10 @@ float4 FSMain(VSOut input) : SV_Target
     FrameGraphBuilder builder;
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, shader)));
     Image::Descriptor colorDesc{};
-    colorDesc.format   = PixelFormat::RGBA8_UNORM;
-    colorDesc.extent   = {8, 8, 1};
-    colorDesc.usage    = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
-    const auto colorV  = builder.CreateTransient(colorDesc);
+    colorDesc.format  = PixelFormat::RGBA8_UNORM;
+    colorDesc.extent  = {8, 8, 1};
+    colorDesc.usage   = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+    const auto colorV = builder.CreateTransient(colorDesc);
     ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(colorV));
     const auto color = std::get<GraphImageHandle>(colorV);
 
@@ -1622,9 +1625,9 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
     rasterPass.clear = ClearValue(0.f, 0.f, 0.f, 1.f);
     {
         RasterDraw leftDraw;
-        leftDraw.shader               = gfxShader;
-        leftDraw.command              = {3, 1, 0, 0};
-        leftDraw.scissor              = {{0, 0}, {4, 4}};
+        leftDraw.shader  = gfxShader;
+        leftDraw.command = {3, 1, 0, 0};
+        leftDraw.scissor = {{0, 0}, {4, 4}};
         const DrawPushData leftPush{{1.f, 0.25f, 0.f, 1.f}, {1u, 0u, 0u, 0u}};
         leftDraw.pushConstants.size   = sizeof(leftPush);
         leftDraw.pushConstants.stages = ShaderStageFlagBit::FS;
@@ -1632,9 +1635,9 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         rasterPass.draws.push_back(std::move(leftDraw));
 
         RasterDraw rightDraw;
-        rightDraw.shader               = gfxShader;
-        rightDraw.command              = {3, 1, 0, 0};
-        rightDraw.scissor              = {{4, 0}, {4, 4}};
+        rightDraw.shader  = gfxShader;
+        rightDraw.command = {3, 1, 0, 0};
+        rightDraw.scissor = {{4, 0}, {4, 4}};
         const DrawPushData rightPush{{0.f, 0.5f, 1.f, 1.f}, {2u, 0u, 0u, 0u}};
         rightDraw.pushConstants.size   = sizeof(rightPush);
         rightDraw.pushConstants.stages = ShaderStageFlagBit::FS;
@@ -1676,8 +1679,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
     const auto cmpReadback = CreateBackendBuffer(*context, sizeof(ComputePushData), BufferUsageFlagBit::TRANSFER_DST, readbackMem);
     ASSERT_TRUE(cmpReadback.IsValid());
 
-    const auto imgOutHandle = Import(builder, probe.readback, CopyBufferState::HOST_READ, false);
-    const auto cmpOutHandle = Import(builder, cmpReadback, CopyBufferState::HOST_READ, false);
+    const auto      imgOutHandle = Import(builder, probe.readback, CopyBufferState::HOST_READ, false);
+    const auto      cmpOutHandle = Import(builder, cmpReadback, CopyBufferState::HOST_READ, false);
     BufferImageCopy region{};
     region.imageExtent = {8, 4, 1};
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
