@@ -8,10 +8,21 @@ sky_add_library(TARGET Water.Render.Static STATIC
 if (SKY_BUILD_TEST)
     file(GLOB TEST_FILES test/*.cpp)
     sky_add_test(TARGET Water.RenderTest
+        NO_TEST
         SOURCES ${TEST_FILES}
         INCS src
         LIBS Water.Render.Static Aurora.ShaderCompiler.Static 3rdParty::googletest
         WORKING_DIR $<TARGET_FILE_DIR:Water.RenderTest>)
+    # Split heavy Slang compilation suites so each CTest process stays well within the 180s CI timeout.
+    add_test(NAME Water.RenderTest
+        COMMAND Water.RenderTest --gtest_filter=-WaterAnomalyRender.*:WaterR11G11B10TileBudgetTest.*
+        WORKING_DIRECTORY $<TARGET_FILE_DIR:Water.RenderTest>)
+    add_test(NAME Water.RenderTest.Anomaly
+        COMMAND Water.RenderTest --gtest_filter=WaterAnomalyRender.*
+        WORKING_DIRECTORY $<TARGET_FILE_DIR:Water.RenderTest>)
+    add_test(NAME Water.RenderTest.TileBudget
+        COMMAND Water.RenderTest --gtest_filter=WaterR11G11B10TileBudgetTest.*
+        WORKING_DIRECTORY $<TARGET_FILE_DIR:Water.RenderTest>)
     target_compile_definitions(Water.RenderTest PRIVATE
         WATER_TEST_BUNDLE="$<TARGET_FILE_DIR:Water.RenderTest>")
 endif ()

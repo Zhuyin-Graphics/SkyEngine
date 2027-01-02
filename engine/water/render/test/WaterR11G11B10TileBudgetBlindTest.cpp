@@ -222,6 +222,8 @@ namespace {
 
         void ClearFrameOutputs()
         {
+            imageDescs.clear();
+            transientImages.clear();
             createdImages.clear();
             rasterPasses.clear();
             computePasses.clear();
@@ -404,23 +406,62 @@ namespace {
         }
     }
 
+    struct PreparedWaterBackend {
+        WaterTileBudgetBuildContext         ctx;
+        std::unique_ptr<WaterRenderFeature> feature;
+    };
+
     class WaterR11G11B10TileBudgetTest : public testing::Test {
     protected:
-        void SetUp() override
+        static void SetUpTestSuite()
         {
             static aurora::ShaderCompilerSlang sharedCompiler;
             previousCompiler = aurora::ShaderCompilerFactory::Get().GetCompiler();
             aurora::ShaderCompilerFactory::Get().Register(&sharedCompiler);
         }
 
-        void TearDown() override
+        static void TearDownTestSuite()
         {
+            for (auto *slot : {&metalSession, &vulkanSession}) {
+                if (*slot && (*slot)->feature) {
+                    (*slot)->feature->OnRetired();
+                }
+                slot->reset();
+            }
             aurora::ShaderCompilerFactory::Get().Register(previousCompiler);
+            previousCompiler = nullptr;
+        }
+
+        // Compile and prepare Water shaders once per backend across the suite to stay well under Debug CI budgets.
+        static PreparedWaterBackend *AcquireBackend(aurora::API backend)
+        {
+            auto &slot = backend == aurora::API::METAL ? metalSession : vulkanSession;
+            if (!slot) {
+                NativeFileSystem bundle{FilePath(WATER_TEST_BUNDLE)};
+                auto             loaded = aurora::LoadShaderResources(bundle, backend, aurora::ShaderResourceMode::DEVELOPMENT);
+                EXPECT_TRUE(std::holds_alternative<aurora::ShaderResources>(loaded))
+                    << (std::holds_alternative<std::string>(loaded) ? std::get<std::string>(loaded) : "");
+                if (!std::holds_alternative<aurora::ShaderResources>(loaded)) {
+                    return nullptr;
+                }
+                auto created              = std::make_unique<PreparedWaterBackend>();
+                created->ctx.info.backend = backend;
+                created->feature          = std::make_unique<WaterRenderFeature>(std::get<aurora::ShaderResources>(std::move(loaded)));
+                const auto prep           = created->feature->Prepare(created->ctx);
+                EXPECT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(prep))
+                    << (std::holds_alternative<aurora::FrameError>(prep) ? std::get<aurora::FrameError>(prep).message : "");
+                if (!std::holds_alternative<aurora::FrameOperationComplete>(prep)) {
+                    return nullptr;
+                }
+                slot = std::move(created);
+            }
+            return slot.get();
         }
 
         void ConfigureTbdrCaps(WaterTileBudgetBuildContext &ctx, aurora::API backend, uint32_t maxTileColorBytes) const
         {
             ctx.info.backend                           = backend;
+            ctx.caps                                   = {};
             ctx.caps.supportsMemoryless                = true;
             ctx.caps.supportsTileLocalRead             = true;
             ctx.caps.supportsDepthTileLocalRead        = false;
@@ -428,27 +469,25 @@ namespace {
             ctx.caps.maxTileColorBytesPerPixel         = maxTileColorBytes;
         }
 
-        aurora::IShaderCompiler *previousCompiler = nullptr;
+        inline static aurora::IShaderCompiler              *previousCompiler = nullptr;
+        inline static std::unique_ptr<PreparedWaterBackend> metalSession;
+        inline static std::unique_ptr<PreparedWaterBackend> vulkanSession;
     };
 } // namespace
 
 TEST_F(WaterR11G11B10TileBudgetTest, Budget32BytesEnablesR11G11B10AndRgba16FAndRejectsRgba32FAndUnknownFormats)
 {
-    NativeFileSystem bundle{FilePath(WATER_TEST_BUNDLE)};
-    const auto       encoded = EncodeWaterFrame(MakeRiverFrame(WaterDebugView::NONE), {0, 1});
+    const auto encoded = EncodeWaterFrame(MakeRiverFrame(WaterDebugView::NONE), {0, 1});
     ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(encoded));
     const auto &payload = std::get<aurora::FrameExtensionPayload>(encoded);
 
     for (const aurora::API backend : {aurora::API::METAL, aurora::API::VULKAN}) {
         SCOPED_TRACE(static_cast<uint32_t>(backend));
-        auto loaded = aurora::LoadShaderResources(bundle, backend, aurora::ShaderResourceMode::DEVELOPMENT);
-        ASSERT_TRUE(std::holds_alternative<aurora::ShaderResources>(loaded)) << std::get<std::string>(loaded);
-
-        WaterTileBudgetBuildContext ctx;
+        auto *session = AcquireBackend(backend);
+        ASSERT_NE(session, nullptr);
+        auto &ctx     = session->ctx;
+        auto &feature = *session->feature;
         ConfigureTbdrCaps(ctx, backend, 32u);
-
-        WaterRenderFeature feature(std::get<aurora::ShaderResources>(std::move(loaded)));
-        ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Prepare(ctx)));
 
         aurora::SceneRenderStageContext stage{ctx.view};
         stage.color            = {1, 0};
@@ -485,21 +524,17 @@ TEST_F(WaterR11G11B10TileBudgetTest, Budget32BytesEnablesR11G11B10AndRgba16FAndR
 
 TEST_F(WaterR11G11B10TileBudgetTest, Budget24BytesAcceptsR11G11B10FourBytesAndRejectsRgba16FEightBytes)
 {
-    NativeFileSystem bundle{FilePath(WATER_TEST_BUNDLE)};
-    const auto       encoded = EncodeWaterFrame(MakeRiverFrame(WaterDebugView::NONE), {0, 1});
+    const auto encoded = EncodeWaterFrame(MakeRiverFrame(WaterDebugView::NONE), {0, 1});
     ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(encoded));
     const auto &payload = std::get<aurora::FrameExtensionPayload>(encoded);
 
     for (const aurora::API backend : {aurora::API::METAL, aurora::API::VULKAN}) {
         SCOPED_TRACE(static_cast<uint32_t>(backend));
-        auto loaded = aurora::LoadShaderResources(bundle, backend, aurora::ShaderResourceMode::DEVELOPMENT);
-        ASSERT_TRUE(std::holds_alternative<aurora::ShaderResources>(loaded)) << std::get<std::string>(loaded);
-
-        WaterTileBudgetBuildContext ctx;
+        auto *session = AcquireBackend(backend);
+        ASSERT_NE(session, nullptr);
+        auto &ctx     = session->ctx;
+        auto &feature = *session->feature;
         ConfigureTbdrCaps(ctx, backend, 24u);
-
-        WaterRenderFeature feature(std::get<aurora::ShaderResources>(std::move(loaded)));
-        ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Prepare(ctx)));
 
         aurora::SceneRenderStageContext stage{ctx.view};
         stage.color            = {1, 0};
@@ -540,15 +575,11 @@ TEST_F(WaterR11G11B10TileBudgetTest, Budget24BytesAcceptsR11G11B10FourBytesAndRe
 
 TEST_F(WaterR11G11B10TileBudgetTest, InactiveTemporalResponseReducesRequiredTileBudgetByFourBytes)
 {
-    NativeFileSystem bundle{FilePath(WATER_TEST_BUNDLE)};
-    auto             loaded = aurora::LoadShaderResources(bundle, aurora::API::VULKAN, aurora::ShaderResourceMode::DEVELOPMENT);
-    ASSERT_TRUE(std::holds_alternative<aurora::ShaderResources>(loaded)) << std::get<std::string>(loaded);
-
-    WaterTileBudgetBuildContext ctx;
+    auto *session = AcquireBackend(aurora::API::VULKAN);
+    ASSERT_NE(session, nullptr);
+    auto &ctx     = session->ctx;
+    auto &feature = *session->feature;
     ConfigureTbdrCaps(ctx, aurora::API::VULKAN, 20u);
-
-    WaterRenderFeature feature(std::get<aurora::ShaderResources>(std::move(loaded)));
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Prepare(ctx)));
 
     const auto encoded = EncodeWaterFrame(MakeRiverFrame(WaterDebugView::NONE), {0, 1});
     ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(encoded));
@@ -582,15 +613,11 @@ TEST_F(WaterR11G11B10TileBudgetTest, InactiveTemporalResponseReducesRequiredTile
 
 TEST_F(WaterR11G11B10TileBudgetTest, TileLocalReadCapabilityAndZeroUnlimitedCapControls)
 {
-    NativeFileSystem bundle{FilePath(WATER_TEST_BUNDLE)};
-    auto             loaded = aurora::LoadShaderResources(bundle, aurora::API::METAL, aurora::ShaderResourceMode::DEVELOPMENT);
-    ASSERT_TRUE(std::holds_alternative<aurora::ShaderResources>(loaded)) << std::get<std::string>(loaded);
-
-    WaterTileBudgetBuildContext ctx;
+    auto *session = AcquireBackend(aurora::API::METAL);
+    ASSERT_NE(session, nullptr);
+    auto &ctx     = session->ctx;
+    auto &feature = *session->feature;
     ConfigureTbdrCaps(ctx, aurora::API::METAL, 64u);
-
-    WaterRenderFeature feature(std::get<aurora::ShaderResources>(std::move(loaded)));
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Prepare(ctx)));
 
     const auto encoded = EncodeWaterFrame(MakeRiverFrame(WaterDebugView::NONE), {0, 1});
     ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(encoded));
@@ -620,15 +647,11 @@ TEST_F(WaterR11G11B10TileBudgetTest, TileLocalReadCapabilityAndZeroUnlimitedCapC
 
 TEST_F(WaterR11G11B10TileBudgetTest, WaterSceneCopyUsesDontCareAndFullCoverageInMultiBodyTbdrAndNonTbdrFrames)
 {
-    NativeFileSystem bundle{FilePath(WATER_TEST_BUNDLE)};
-    auto             loaded = aurora::LoadShaderResources(bundle, aurora::API::VULKAN, aurora::ShaderResourceMode::DEVELOPMENT);
-    ASSERT_TRUE(std::holds_alternative<aurora::ShaderResources>(loaded)) << std::get<std::string>(loaded);
-
-    WaterTileBudgetBuildContext ctx;
+    auto *session = AcquireBackend(aurora::API::VULKAN);
+    ASSERT_NE(session, nullptr);
+    auto &ctx     = session->ctx;
+    auto &feature = *session->feature;
     ConfigureTbdrCaps(ctx, aurora::API::VULKAN, 32u);
-
-    WaterRenderFeature feature(std::get<aurora::ShaderResources>(std::move(loaded)));
-    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Prepare(ctx)));
 
     const auto encodedNone = EncodeWaterFrame(MakeOceanAndRiverFrame(WaterDebugView::NONE), {0, 1});
     ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(encodedNone));
