@@ -580,7 +580,10 @@ namespace sky::aurora {
         GraphImageHandle        depth{};
         Extent2D                extent{};
         GraphImageHandle        temporalResponse;
-        void                   *blackboard = nullptr;
+        void                   *blackboard            = nullptr;
+        float                   preExposure           = 1.f;
+        float                   invPreExposure        = 1.f;
+        bool                    sceneMediumPassActive = false;
     };
 
     class IRenderStageContributor;

@@ -1,5 +1,5 @@
 // Generated from particle/ParticleMeshPass.h; do not edit.
-// Inputs: 4da5fa9db98015041dcc5d78b0579e648c78fc12a764a6499ce39bdcfa844423; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+// Inputs: 51472a4c204a1f16c9daccbe4144248488c3fbb5c95228d79d1667e743d63bfe; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES
@@ -23,6 +23,7 @@ struct ParticleMeshParams
     [AuroraField("meshScaleEmissive")] float4 meshScaleEmissive;
     [AuroraField("meshFlags")] float4 meshFlags;
     [AuroraField("lightDir")] float4 lightDir;
+    [AuroraField("exposure")] float4 exposure;
     [AuroraField("volume")] float4 volume[SCENE_MEDIUM_VECTOR_COUNT];
 };
 [AuroraResource(1, 0, "particle/ParticleMeshPass.h")]

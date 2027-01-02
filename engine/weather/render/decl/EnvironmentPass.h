@@ -18,7 +18,11 @@
     F(T, FLOAT4, ground)                                                                                                                             \
     F(T, FLOAT4, medium)                                                                                                                             \
     F(T, FLOAT4, mediumColor)                                                                                                                        \
-    F(T, FLOAT4, cloudColor) F(T, FLOAT4, cloud) F(T, FLOAT4, cloudOffset) A(T, FLOAT4, volume, ::sky::aurora::SCENE_MEDIUM_VECTOR_COUNT)
+    F(T, FLOAT4, cloudColor)                                                                                                                         \
+    F(T, FLOAT4, cloud)                                                                                                                              \
+    F(T, FLOAT4, cloudOffset)                                                                                                                        \
+    F(T, FLOAT4, exposure)                                                                                                                           \
+    A(T, FLOAT4, volume, ::sky::aurora::SCENE_MEDIUM_VECTOR_COUNT)
 #define WEATHER_ENVIRONMENT_RESOURCES(R)                                                                                                             \
     R(UNIFORM, EnvironmentParams, gEnvironment, 1, 0, WEATHER_ENVIRONMENT_FIELDS)                                                                    \
     R(TEXTURE, TEXTURE2D, FLOAT, gSceneDepth, 1, 1)                                                                                                  \

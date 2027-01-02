@@ -16,6 +16,7 @@
     F(T, FLOAT4, sunColor)                                                                                                                           \
     F(T, FLOAT4, medium)                                                                                                                             \
     F(T, FLOAT4, mediumColor)                                                                                                                        \
+    F(T, FLOAT4, exposure)                                                                                                                           \
     A(T, FLOAT4, speciesBaseColor, 4)                                                                                                                \
     A(T, FLOAT4, speciesTipColor, 4)                                                                                                                 \
     A(T, FLOAT4, speciesDims, 4)                                                                                                                     \

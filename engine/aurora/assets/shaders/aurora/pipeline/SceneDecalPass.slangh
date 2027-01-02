@@ -1,5 +1,5 @@
 // Generated from aurora/pipeline/SceneDecalPass.h; do not edit.
-// Inputs: 930c1ee60c1f0474a3aeec885f7db95f3f4938e271aaeca34179ca408ed44fed; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+// Inputs: 9f3a058e6549a2b0d176b9c3ee11690009c18d86a73aa87915db6b3e56a5e571; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES
@@ -17,6 +17,7 @@ struct SceneDecalParams
     [AuroraField("baseColor")] float4 baseColor;
     [AuroraField("surface")] float4 surface;
     [AuroraField("control")] float4 control;
+    [AuroraField("exposure")] float4 exposure;
 };
 [AuroraResource(1, 0, "aurora/pipeline/SceneDecalPass.h")]
 [[vk::binding(0, 1)]] ConstantBuffer<SceneDecalParams> gSceneDecal

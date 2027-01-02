@@ -195,5 +195,6 @@ float4 FSMain(FacadeVarying input) : SV_Target
             * colInt.rgb * (colInt.w * lightScale) * saturate(dot(N, toLight)) * shadow * transmission;
     }
 
-    return float4(radiance + envSpec, 1.0);
+    float preExp = gGlobal.exposureParams.x > 0.0 ? gGlobal.exposureParams.x : 1.0;
+    return float4(min(max((radiance + envSpec) * preExp, 0.0), 65000.0), 1.0);
 }

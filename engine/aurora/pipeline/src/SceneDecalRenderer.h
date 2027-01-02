@@ -13,10 +13,9 @@
 
 namespace sky::aurora {
 
-    bool                                        IsSceneDecalInput(const FrameExtensionPayload &input);
-    std::optional<RendererError>                ValidateSceneDecalInput(const FrameExtensionPayload &input);
-    std::variant<FrameError, std::vector<SceneDecalDesc>>
-    ReadSceneDecalInput(const FrameGraphBuildContext &context, Name feature, ViewportId output);
+    bool                                                  IsSceneDecalInput(const FrameExtensionPayload &input);
+    std::optional<RendererError>                          ValidateSceneDecalInput(const FrameExtensionPayload &input);
+    std::variant<FrameError, std::vector<SceneDecalDesc>> ReadSceneDecalInput(const FrameGraphBuildContext &context, Name feature, ViewportId output);
 
     class SceneDecalRenderer {
     public:
@@ -27,7 +26,8 @@ namespace sky::aurora {
                                     Extent2D                        extent,
                                     const Matrix4                  &viewProjection,
                                     RenderDepthMode                 depthMode,
-                                    std::span<const SceneDecalDesc> decals);
+                                    std::span<const SceneDecalDesc> decals,
+                                    float                           preExposure = 1.f);
         void                 Reset();
 
     private:

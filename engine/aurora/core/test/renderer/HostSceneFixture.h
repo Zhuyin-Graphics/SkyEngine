@@ -2,6 +2,7 @@
 // Created on 2026/10/17.
 //
 #pragma once
+#include "GlobalBlock.h"
 #include "MaterialBlock.h"
 #include "OpaquePass.h"
 #include "SceneObjectBatch.h"
@@ -34,12 +35,12 @@ namespace sky::aurora {
     };
 
     struct HostResourceSet {
-        std::vector<RenderMesh>                                                                   meshes;
-        std::vector<RenderTexture>                                                                textures;
-        std::vector<RenderMaterial>                                                               materials;
-        std::vector<RenderMaterialInstance>                                                       instances;
-        std::unordered_map<RenderResourceKey, MeshResHandle, HostResourceKeyHash>                 meshHandles;
-        std::unordered_map<RenderResourceKey, MaterialInstanceResHandle, HostResourceKeyHash>     materialHandles;
+        std::vector<RenderMesh>                                                               meshes;
+        std::vector<RenderTexture>                                                            textures;
+        std::vector<RenderMaterial>                                                           materials;
+        std::vector<RenderMaterialInstance>                                                   instances;
+        std::unordered_map<RenderResourceKey, MeshResHandle, HostResourceKeyHash>             meshHandles;
+        std::unordered_map<RenderResourceKey, MaterialInstanceResHandle, HostResourceKeyHash> materialHandles;
 
         MeshResHandle FindMeshHandle(const RenderResourceKey &key) const noexcept
         {
@@ -82,11 +83,8 @@ namespace sky::aurora {
         return std::holds_alternative<MeshGeometryData>(built) ? std::get<MeshGeometryData>(std::move(built)) : MeshGeometryData{};
     }
 
-    inline RenderMesh PublishMesh(RenderResourceHost     &host,
-                                  const RenderResourceKey &key,
-                                  MeshGeometryData         geom,
-                                  HostResourceSet         &retain,
-                                  std::vector<float>       lodDistances = {})
+    inline RenderMesh PublishMesh(
+        RenderResourceHost &host, const RenderResourceKey &key, MeshGeometryData geom, HostResourceSet &retain, std::vector<float> lodDistances = {})
     {
         auto proxy = host.CreateMeshWithMetadata(std::move(geom), key.product, key.revision, key.usageVariant, std::move(lodDistances));
         if (proxy.IsValid()) {
@@ -96,23 +94,17 @@ namespace sky::aurora {
         return proxy;
     }
 
-    inline RenderTexture PublishTexture(RenderResourceHost     &host,
-                                        const RenderResourceKey &key,
-                                        DecodedTextureData       data,
-                                        HostResourceSet         &retain)
+    inline RenderTexture PublishTexture(RenderResourceHost &host, const RenderResourceKey &key, DecodedTextureData data, HostResourceSet &retain)
     {
         auto proxy = host.CreateTextureWithMetadata(std::move(data), key.product, key.revision, key.usageVariant);
         retain.textures.push_back(proxy);
         return proxy;
     }
 
-    inline RenderMaterial PublishMaterial(RenderResourceHost     &host,
-                                          const RenderResourceKey &key,
-                                          RenderMaterialData       data,
-                                          HostResourceSet         &retain)
+    inline RenderMaterial PublishMaterial(RenderResourceHost &host, const RenderResourceKey &key, RenderMaterialData data, HostResourceSet &retain)
     {
-        auto proxy = host.CreateMaterialWithData(
-            std::make_shared<const RenderMaterialData>(std::move(data)), key.product, key.revision, key.usageVariant);
+        auto proxy =
+            host.CreateMaterialWithData(std::make_shared<const RenderMaterialData>(std::move(data)), key.product, key.revision, key.usageVariant);
         if (proxy.IsValid()) {
             retain.materialHandles[key] = proxy.GetDefaultInstance().GetHandle();
         }
@@ -133,7 +125,7 @@ struct AuroraFieldAttribute { string path; };
     {
         const char       *overrideRoot = std::getenv("SKY_SHADER_TEST_SOURCE_ROOT");
         const std::string key          = std::to_string(static_cast<uint32_t>(info.backend)) + '\0' +
-                                         std::string(overrideRoot ? overrideRoot : SHADER_TEST_SOURCE_ROOT) + '\0' + source;
+                                std::string(overrideRoot ? overrideRoot : SHADER_TEST_SOURCE_ROOT) + '\0' + source;
         static std::mutex                                           cacheMutex;
         static std::unordered_map<std::string, RenderTechniqueData> cache;
         {
@@ -198,7 +190,7 @@ struct AuroraFieldAttribute { string path; };
             desc.stage      = vertex ? ShaderStageFlagBit::VS : ShaderStageFlagBit::FS;
             desc.target     = target;
             ShaderCompileResult compiled;
-            const bool success = compiler.Compile(desc, compiled);
+            const bool          success = compiler.Compile(desc, compiled);
             EXPECT_TRUE(success) << compiled.errorInfo;
             if (!success)
                 return {};
@@ -221,21 +213,25 @@ struct AuroraFieldAttribute { string path; };
     inline RenderMaterialData HostMaterialData(RendererInfo info, bool withView = true, bool dynamicPass = false, bool /*dynamicBatch*/ = true)
     {
         RenderMaterialData result;
-        const std::string  source = std::string("#include <aurora/materials/DrawPushConstants.slangh>\n#include <aurora/pipeline/MaterialBlock.slangh>\n") +
-                                   (withView ? "#include <aurora/pipeline/OpaquePass.slangh>\n" : "") +
-                                   "float4 VSMain(float3 position : POSITION) : SV_Position { return " +
-                                   (withView ? "mul(gOpaquePass.viewProjection, mul(LoadSceneObjectWorld(gDrawPush.objectIndex), float4(position, 1)))"
-                                             : "mul(LoadSceneObjectWorld(gDrawPush.objectIndex), float4(position, 1))") +
-                                   "; }\nfloat4 FSMain() : SV_Target { return gMaterial.tint; }";
-        auto &technique = result.techniques.emplace_back();
-        technique.tag   = Name("opaque");
-        auto &material  = technique.program;
-        material        = CompileHostRaster(info, source);
+        const std::string  source =
+            std::string("#include <aurora/materials/DrawPushConstants.slangh>\n#include <aurora/pipeline/MaterialBlock.slangh>\n") +
+            (withView ? "#include <aurora/pipeline/GlobalBlock.slangh>\n#include <aurora/pipeline/OpaquePass.slangh>\n" : "") +
+            "float4 VSMain(float3 position : POSITION) : SV_Position { return " +
+            (withView ? "mul(gOpaquePass.viewProjection, mul(LoadSceneObjectWorld(gDrawPush.objectIndex), float4(position, 1)))"
+                      : "mul(LoadSceneObjectWorld(gDrawPush.objectIndex), float4(position, 1))") +
+            "; }\nfloat4 FSMain() : SV_Target { " +
+            (withView ? "float preExp = gGlobal.exposureParams.x > 0.0 ? gGlobal.exposureParams.x : 1.0; return float4(min(max(gMaterial.tint.rgb * "
+                        "preExp, 0.0), 65000.0), gMaterial.tint.a);"
+                      : "return gMaterial.tint;") +
+            " }";
+        auto &technique           = result.techniques.emplace_back();
+        technique.tag             = Name("opaque");
+        auto &material            = technique.program;
+        material                  = CompileHostRaster(info, source);
         material.parameterAliases = {{"tint", "gMaterial.tint"}, {"surface", "gMaterial.surface"}};
         const shared::MaterialBlockParams tint{{1, 0, 0, 1}, {.5f, 0, 0, 0}};
         technique.parameters.set    = shared::MaterialBlockBindings::gMaterial.set;
-        technique.parameters.values = {{Name("tint"), MakeShaderData(tint.tint)},
-                                       {Name("surface"), MakeShaderData(tint.surface)}};
+        technique.parameters.values = {{Name("tint"), MakeShaderData(tint.tint)}, {Name("surface"), MakeShaderData(tint.surface)}};
         for (auto &resource : material.reflection.resources) {
             const bool dynamic = resource.set == shared::GetOpaquePassParamsLayout().set && dynamicPass;
             if (dynamic && resource.type == ShaderResourceType::UNIFORM_BUFFER) {
@@ -249,13 +245,12 @@ struct AuroraFieldAttribute { string path; };
     inline RenderMaterialData TestSceneMaterial(RenderTechniqueData program, const Vector4 &tint)
     {
         RenderMaterialData material;
-        auto              &technique = material.techniques.emplace_back();
-        technique.tag                = Name("opaque");
-        technique.program            = std::move(program);
+        auto              &technique       = material.techniques.emplace_back();
+        technique.tag                      = Name("opaque");
+        technique.program                  = std::move(program);
         technique.program.parameterAliases = {{"tint", "gMaterial.tint"}, {"surface", "gMaterial.surface"}};
-        technique.parameters.set          = shared::MaterialBlockBindings::gMaterial.set;
-        technique.parameters.values  = {{Name("tint"), MakeShaderData(tint)},
-                                        {Name("surface"), MakeShaderData(Vector4{.5f, 0, 0, 0})}};
+        technique.parameters.set           = shared::MaterialBlockBindings::gMaterial.set;
+        technique.parameters.values        = {{Name("tint"), MakeShaderData(tint)}, {Name("surface"), MakeShaderData(Vector4{.5f, 0, 0, 0})}};
         return material;
     }
 
@@ -266,8 +261,8 @@ struct AuroraFieldAttribute { string path; };
         const RenderResourceKey matKey{Uuid::CreateWithSeed(1202), 1, 1};
         auto                    host = renderer.GetResourceHost();
         ASSERT_TRUE(host);
-        auto meshProxy = PublishMesh(*host, meshKey, HostMeshGeometry(), retain);
-        auto matProxy  = PublishMaterial(*host, matKey, HostMaterialData(info), retain);
+        auto               meshProxy = PublishMesh(*host, meshKey, HostMeshGeometry(), retain);
+        auto               matProxy  = PublishMaterial(*host, matKey, HostMaterialData(info), retain);
         CreateRenderEntity entity;
         entity.id   = {scene, {0, 1}};
         entity.mesh = RenderMeshDesc{.mesh           = {meshKey, 1},

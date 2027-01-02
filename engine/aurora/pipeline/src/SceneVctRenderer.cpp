@@ -196,6 +196,7 @@ namespace sky::aurora {
                 return *error;
 
             Image::Descriptor atlasDesc = surfaceDesc;
+            atlasDesc.format            = PixelFormat::RGBA16_SFLOAT;
             atlasDesc.extent            = {atlasExtent.width, atlasExtent.height, 1};
             auto createdAtlas           = context.CreatePersistentImage(atlasDesc);
             if (const auto *error = std::get_if<FrameError>(&createdAtlas))
@@ -262,7 +263,7 @@ namespace sky::aurora {
             for (size_t i = 0; i < LEVEL_COUNT; ++i) {
                 const Extent2D    ext = SceneVctAtlasExtent(std::max(1u, n >> i));
                 Image::Descriptor desc;
-                desc.format  = PixelFormat::RGBA32_SFLOAT;
+                desc.format  = PixelFormat::RGBA16_SFLOAT;
                 desc.extent  = {ext.width, ext.height, 1};
                 desc.usage   = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
                 auto created = context.CreateImage(desc);

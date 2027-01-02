@@ -172,8 +172,9 @@ float4 FSMain(PbrVarying input) : SV_Target
     float3 radiance = diffuseEnv * baseColor * (1.0 - metallic) * SurfaceDiffuseTransmission(NoV) * incidentDiffuseTransmission * ao;
     float3 indirect = SampleSceneGi(input.worldPosition, N) * baseColor * (1.0 - metallic) * SurfaceDiffuseTransmission(NoV)
         * SURFACE_DIFFUSE_AVERAGE_TRANSMISSION * ao;
+    float preExp = gGlobal.exposureParams.x > 0.0 ? gGlobal.exposureParams.x : 1.0;
     if (gSceneGi.controls.w > 0.5)
-        return float4(indirect, alpha);
+        return float4(min(max(indirect * preExp, 0.0), 65000.0), alpha);
     radiance += indirect;
 
     if (gSceneLighting.lightCount.y > 0.5) {
@@ -220,5 +221,5 @@ float4 FSMain(PbrVarying input) : SV_Target
     float3 prefiltered = gSpecularEnvironment.SampleLevel(gEnvironmentSampler, PbrEnvironmentUv(reflect(-eye, N)), roughness * (levels - 1)).rgb;
     float2 brdf = gBrdfIntegration.SampleLevel(gBrdfSampler, float2(NoV, roughness), 0).rg;
     float3 specular = prefiltered * (f0 * brdf.x + brdf.y) * environmentIntensity * lerp(0.5, 1.0, ao);
-    return float4(radiance + specular, alpha);
+    return float4(min(max((radiance + specular) * preExp, 0.0), 65000.0), alpha);
 }

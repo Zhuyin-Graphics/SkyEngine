@@ -30,13 +30,10 @@ namespace sky::aurora {
     void SceneBloomRenderer::Reset()
     {
         prefilter         = {};
-        prefilter32f      = {};
         downsample        = {};
         anamorphicBlur    = {};
         anamorphicCombine = {};
         upsample          = {};
-        composite         = {};
-        composite32f      = {};
         linearSampler     = {};
         preparedInfo.reset();
     }
@@ -49,11 +46,11 @@ namespace sky::aurora {
         if (shaders.mode == ShaderResourceMode::DEVELOPMENT && !shaders.sources)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Scene bloom feature has no shader source provider"};
 
-        constexpr std::array<const char *, 8> kEntries{
-            "FSPrefilter", "FSPrefilter32F", "FSDownsample", "FSAnamorphicBlur", "FSAnamorphicCombine", "FSUpsample", "FSComposite", "FSComposite32F",
+        constexpr std::array<const char *, 5> kEntries{
+            "FSPrefilter", "FSDownsample", "FSAnamorphicBlur", "FSAnamorphicCombine", "FSUpsample",
         };
-        std::array<ShaderHandle, 8> staged{
-            prefilter, prefilter32f, downsample, anamorphicBlur, anamorphicCombine, upsample, composite, composite32f,
+        std::array<ShaderHandle, 5> staged{
+            prefilter, downsample, anamorphicBlur, anamorphicCombine, upsample,
         };
         for (size_t i = 0; i < kEntries.size(); ++i) {
             if (staged[i].IsValid())
@@ -69,13 +66,10 @@ namespace sky::aurora {
         }
         // Commit all prepared programs atomically so partial failure never leaves half-prepared shaders.
         prefilter         = std::move(staged[0]);
-        prefilter32f      = std::move(staged[1]);
-        downsample        = std::move(staged[2]);
-        anamorphicBlur    = std::move(staged[3]);
-        anamorphicCombine = std::move(staged[4]);
-        upsample          = std::move(staged[5]);
-        composite         = std::move(staged[6]);
-        composite32f      = std::move(staged[7]);
+        downsample        = std::move(staged[1]);
+        anamorphicBlur    = std::move(staged[2]);
+        anamorphicCombine = std::move(staged[3]);
+        upsample          = std::move(staged[4]);
         preparedInfo      = info;
         return FrameOperationComplete{};
     }
@@ -103,7 +97,6 @@ namespace sky::aurora {
                                                            const shared::BloomParams &params,
                                                            GraphImageHandle           source,
                                                            GraphImageHandle           secondary,
-                                                           bool                       bindSampler,
                                                            GraphImageHandle           destination,
                                                            Extent2D                   destinationExtent,
                                                            const char                *profileLabel)
@@ -117,11 +110,8 @@ namespace sky::aurora {
             if (const auto result = bindings.Image(shared::BloomPassBindings::gBloomSecondary, secondary); std::holds_alternative<FrameError>(result))
                 return result;
         }
-        if (bindSampler) {
-            if (const auto result = bindings.Sampler(shared::BloomPassBindings::gBloomSampler, linearSampler);
-                std::holds_alternative<FrameError>(result))
-                return result;
-        }
+        if (const auto result = bindings.Sampler(shared::BloomPassBindings::gBloomSampler, linearSampler); std::holds_alternative<FrameError>(result))
+            return result;
 
         RasterDraw draw;
         draw.shader              = shader;
@@ -139,17 +129,12 @@ namespace sky::aurora {
         return context.Fullscreen(std::move(pass));
     }
 
-    std::variant<FrameError, GraphImageHandle> SceneBloomRenderer::Apply(FrameGraphBuildContext   &context,
-                                                                         GraphImageHandle          hdrColor,
-                                                                         Extent2D                  extent,
-                                                                         PixelFormat               hdrFormat,
-                                                                         const SceneBloomSettings &settings,
-                                                                         float                     exposureLog2)
+    std::variant<FrameError, GraphImageHandle> SceneBloomRenderer::Apply(
+        FrameGraphBuildContext &context, GraphImageHandle hdrColor, Extent2D extent, const SceneBloomSettings &settings, float residualExposureLog2)
     {
         if (!settings.enabled || settings.intensity <= 0.f || extent.width < 2u || extent.height < 2u)
-            return hdrColor;
-        if (!prefilter.IsValid() || !prefilter32f.IsValid() || !downsample.IsValid() || !anamorphicBlur.IsValid() || !anamorphicCombine.IsValid() ||
-            !upsample.IsValid() || !composite.IsValid() || !composite32f.IsValid())
+            return GraphImageHandle{};
+        if (!prefilter.IsValid() || !downsample.IsValid() || !anamorphicBlur.IsValid() || !anamorphicCombine.IsValid() || !upsample.IsValid())
             return FrameError{FrameErrorCode::INVALID_STATE, "Bloom programs were not prepared before graph construction"};
         if (const auto result = EnsureSampler(context); const auto *error = std::get_if<FrameError>(&result))
             return *error;
@@ -173,8 +158,7 @@ namespace sky::aurora {
             mipH = std::max(1u, mipH / 2u);
         }
 
-        const bool  isFloat32Hdr = hdrFormat == PixelFormat::RGBA32_SFLOAT;
-        const float safeExpLog2  = std::isfinite(exposureLog2) ? std::clamp(exposureLog2, -32.f, 32.f) : 0.f;
+        const float safeExpLog2  = std::isfinite(residualExposureLog2) ? std::clamp(residualExposureLog2, -32.f, 32.f) : 0.f;
         const float exposureGain = std::exp2(safeExpLog2);
         const float invExposure  = std::exp2(-safeExpLog2);
         const float threshold    = settings.threshold;
@@ -186,11 +170,10 @@ namespace sky::aurora {
             .curve          = {threshold, threshold - knee, 2.f * knee, 0.25f / knee},
             .params         = {settings.scatter, settings.intensity, settings.clamp, settings.anamorphicRatio},
             .anamorphicTint = {settings.anamorphicTint.x, settings.anamorphicTint.y, settings.anamorphicTint.z, 1.f},
-            .exposure       = {exposureGain, invExposure, isFloat32Hdr ? 1.f : 0.f, 0.f},
+            .exposure       = {exposureGain, invExposure, 0.f, 0.f},
         };
-        if (const auto  result = RunFullscreen(context, isFloat32Hdr ? prefilter32f : prefilter, prefilterParams, hdrColor, {}, !isFloat32Hdr,
-                                               downMips[0], mipExtents[0], "scene.bloom.prefilter");
-            const auto *error  = std::get_if<FrameError>(&result))
+        if (const auto result = RunFullscreen(context, prefilter, prefilterParams, hdrColor, {}, downMips[0], mipExtents[0], "scene.bloom.prefilter");
+            const auto *error = std::get_if<FrameError>(&result))
             return *error;
 
         for (size_t i = 1; i < downMips.size(); ++i) {
@@ -198,7 +181,7 @@ namespace sky::aurora {
             downParams.texelSize           = {1.f / static_cast<float>(mipExtents[i - 1].width), 1.f / static_cast<float>(mipExtents[i - 1].height),
                                               1.f / static_cast<float>(mipExtents[i].width), 1.f / static_cast<float>(mipExtents[i].height)};
             if (const auto result =
-                    RunFullscreen(context, downsample, downParams, downMips[i - 1], {}, true, downMips[i], mipExtents[i], "scene.bloom.downsample");
+                    RunFullscreen(context, downsample, downParams, downMips[i - 1], {}, downMips[i], mipExtents[i], "scene.bloom.downsample");
                 const auto *error = std::get_if<FrameError>(&result))
                 return *error;
         }
@@ -214,9 +197,9 @@ namespace sky::aurora {
             shared::BloomParams upParams  = prefilterParams;
             upParams.texelSize            = {1.f / static_cast<float>(mipExtents[srcIdx].width), 1.f / static_cast<float>(mipExtents[srcIdx].height),
                                              1.f / static_cast<float>(mipExtents[dstIdx].width), 1.f / static_cast<float>(mipExtents[dstIdx].height)};
-            if (const auto  result = RunFullscreen(context, upsample, upParams, bloomImage, downMips[dstIdx], true, dstHandle, mipExtents[dstIdx],
-                                                   "scene.bloom.upsample");
-                const auto *error  = std::get_if<FrameError>(&result))
+            if (const auto result =
+                    RunFullscreen(context, upsample, upParams, bloomImage, downMips[dstIdx], dstHandle, mipExtents[dstIdx], "scene.bloom.upsample");
+                const auto *error = std::get_if<FrameError>(&result))
                 return *error;
             bloomImage = dstHandle;
         }
@@ -240,14 +223,14 @@ namespace sky::aurora {
             blurParams.texelSize           = {1.f / static_cast<float>(streakExtent.width), 1.f / static_cast<float>(streakExtent.height),
                                               1.f / static_cast<float>(streakExtent.width), 1.f / static_cast<float>(streakExtent.height)};
             blurParams.exposure.w          = 1.15f;
-            if (const auto  result = RunFullscreen(context, anamorphicBlur, blurParams, downMips[streakIdx], {}, true, streakA, streakExtent,
+            if (const auto  result = RunFullscreen(context, anamorphicBlur, blurParams, downMips[streakIdx], {}, streakA, streakExtent,
                                                    "scene.bloom.anamorphic.blur0");
                 const auto *error  = std::get_if<FrameError>(&result))
                 return *error;
 
             blurParams.exposure.w = 2.65f;
             if (const auto result =
-                    RunFullscreen(context, anamorphicBlur, blurParams, streakA, {}, true, streakB, streakExtent, "scene.bloom.anamorphic.blur1");
+                    RunFullscreen(context, anamorphicBlur, blurParams, streakA, {}, streakB, streakExtent, "scene.bloom.anamorphic.blur1");
                 const auto *error = std::get_if<FrameError>(&result))
                 return *error;
 
@@ -258,24 +241,13 @@ namespace sky::aurora {
             shared::BloomParams combineParams  = prefilterParams;
             combineParams.texelSize            = {1.f / static_cast<float>(mipExtents[0].width), 1.f / static_cast<float>(mipExtents[0].height),
                                                   1.f / static_cast<float>(mipExtents[0].width), 1.f / static_cast<float>(mipExtents[0].height)};
-            if (const auto result = RunFullscreen(context, anamorphicCombine, combineParams, bloomImage, streakB, true, combinedHandle, mipExtents[0],
-                                                  "scene.bloom.anamorphic.combine");
-                const auto *error = std::get_if<FrameError>(&result))
+            if (const auto  result = RunFullscreen(context, anamorphicCombine, combineParams, bloomImage, streakB, combinedHandle, mipExtents[0],
+                                                   "scene.bloom.anamorphic.combine");
+                const auto *error  = std::get_if<FrameError>(&result))
                 return *error;
             bloomImage = combinedHandle;
         }
 
-        const auto compositedImg = context.CreateImage(BloomImageDesc(extent, hdrFormat));
-        if (const auto *error = std::get_if<FrameError>(&compositedImg))
-            return *error;
-        const auto          compositedHandle = std::get<GraphImageHandle>(compositedImg);
-        shared::BloomParams compositeParams  = prefilterParams;
-        compositeParams.texelSize            = {1.f / static_cast<float>(mipExtents[0].width), 1.f / static_cast<float>(mipExtents[0].height),
-                                                1.f / static_cast<float>(extent.width), 1.f / static_cast<float>(extent.height)};
-        if (const auto  result = RunFullscreen(context, isFloat32Hdr ? composite32f : composite, compositeParams, hdrColor, bloomImage, !isFloat32Hdr,
-                                               compositedHandle, extent, "scene.bloom.composite");
-            const auto *error  = std::get_if<FrameError>(&result))
-            return *error;
-        return compositedHandle;
+        return bloomImage;
     }
 } // namespace sky::aurora

@@ -2,7 +2,9 @@
 
 #include <aurora/shader/SharedShader.h>
 
-#define AURORA_GLOBAL_BLOCK_FIELDS(F, A, T) F(T, FLOAT4, frameTime)
+#define AURORA_GLOBAL_BLOCK_FIELDS(F, A, T)                                                                                                          \
+    F(T, FLOAT4, frameTime)                                                                                                                          \
+    F(T, FLOAT4, exposureParams)
 
 // Frame-global invariant Set 0 resources shared across scene passes (including NEAREST clamp sampler for D32 reads).
 #define AURORA_GLOBAL_BLOCK_RESOURCES(R)                                                                                                             \

@@ -13,10 +13,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <aurora/pipeline/SceneHighlight.h>
-#include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/backend/IFrameContext.h>
 #include <aurora/backend/IRenderBackend.h>
+#include <aurora/pipeline/SceneHighlight.h>
+#include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <aurora/renderer/RendererProvider.h>
 #include <aurora/rhi/Instance.h>
@@ -246,8 +246,12 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
             PassResourceBindings display(shared::GetToneMapPassReflection());
             for (const auto &binding :
                  {display.UniformData(shared::ToneMapPassBindings::gToneMap,
-                                      shared::ToneMapParams{uint32_t(RenderToneMapMode::REINHARD), {1.f / qualityWidth, 1.f / qualityHeight, 0, 1}}),
-                  display.Image(shared::ToneMapPassBindings::gHdrColor, reduced), display.Sampler(shared::ToneMapPassBindings::gHdrSampler, sampler)})
+                                      shared::ToneMapParams{uint32_t(RenderToneMapMode::REINHARD),
+                                                            {1.f / qualityWidth, 1.f / qualityHeight, 0.f, 1.f},
+                                                            {0.f, 0.f, 0.f, 0.f}}),
+                  display.Image(shared::ToneMapPassBindings::gHdrColor, reduced), display.Sampler(shared::ToneMapPassBindings::gHdrSampler, sampler),
+                  display.Image(shared::ToneMapPassBindings::gBloomColor, reduced),
+                  display.Sampler(shared::ToneMapPassBindings::gBloomSampler, sampler)})
                 if (std::holds_alternative<FrameError>(binding))
                     return binding;
             return execute(toneMap, target->color, display, "test.tsaa.reference.tonemap");
@@ -674,7 +678,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
             auto motion  = CompileHostRaster(renderer->GetInfo(), prefix + "#include <aurora/materials/Motion.slang>\n");
             opaque.depth = {true, true, CompareOp::LESS_OR_EQUAL};
             motion.depth = {true, false, CompareOp::EQUAL};
-            auto result  = TestSceneMaterial(std::move(opaque), tint);
+            auto  result = TestSceneMaterial(std::move(opaque), tint);
             auto &first  = result.techniques.front();
             first.parameters.values[1].value = MakeShaderData(Vector4{lit ? .06f : .5f, lit ? 1.f : 0.f, 0, 0});
             motion.parameterAliases          = first.program.parameterAliases;
@@ -692,17 +696,13 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
         }
         MeshGeometryData SkinMesh()
         {
-            const std::array<Vector3, 4> positions = {
-                Vector3{-.8f, -.8f, 0.f}, Vector3{-.8f, .8f, 0.f}, Vector3{.8f, -.8f, 0.f}, Vector3{.8f, .8f, 0.f}};
-            const std::array<std::array<uint8_t, 4>, 4> joints = {
-                std::array<uint8_t, 4>{0, 0, 0, 0},
-                std::array<uint8_t, 4>{1, 0, 0, 0},
-                std::array<uint8_t, 4>{0, 0, 0, 0},
-                std::array<uint8_t, 4>{1, 0, 0, 0}};
-            const std::array<Vector4, 4> weights = {
-                Vector4{1, 0, 0, 0}, Vector4{1, 0, 0, 0}, Vector4{1, 0, 0, 0}, Vector4{1, 0, 0, 0}};
+            const std::array<Vector3, 4>                positions = {Vector3{-.8f, -.8f, 0.f}, Vector3{-.8f, .8f, 0.f}, Vector3{.8f, -.8f, 0.f},
+                                                                     Vector3{.8f, .8f, 0.f}};
+            const std::array<std::array<uint8_t, 4>, 4> joints    = {std::array<uint8_t, 4>{0, 0, 0, 0}, std::array<uint8_t, 4>{1, 0, 0, 0},
+                                                                     std::array<uint8_t, 4>{0, 0, 0, 0}, std::array<uint8_t, 4>{1, 0, 0, 0}};
+            const std::array<Vector4, 4>  weights = {Vector4{1, 0, 0, 0}, Vector4{1, 0, 0, 0}, Vector4{1, 0, 0, 0}, Vector4{1, 0, 0, 0}};
             const std::array<uint16_t, 6> indices{0, 1, 2, 2, 1, 3};
-            auto built = MeshBuilder().SetPositions(positions).SetSkinWeights(joints, weights).SetIndices(indices).Build();
+            auto                          built = MeshBuilder().SetPositions(positions).SetSkinWeights(joints, weights).SetIndices(indices).Build();
             EXPECT_TRUE(std::holds_alternative<MeshGeometryData>(built));
             auto geom   = std::holds_alternative<MeshGeometryData>(built) ? std::get<MeshGeometryData>(std::move(built)) : MeshGeometryData{};
             geom.bounds = AABB{{-1, -1, -.1f}, {1, 1, .1f}};
@@ -755,8 +755,8 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
             (void)PublishMaterial(*host, Key(9203), Material({3, 3, 3, 1}), ownedResources);
             (void)PublishMaterial(*host, Key(9204), Material({.8f, .7f, .6f, 1}, true), ownedResources);
             (void)PublishMaterial(*host, Key(9205), Material({.1f, .8f, .2f, 1}, false, true), ownedResources);
-            const auto object = [&](uint32_t index, uint32_t material, Matrix4 transform,
-                                    uint32_t meshSeed = 1201, std::shared_ptr<const RenderSkinningData> skinning = nullptr) {
+            const auto object = [&](uint32_t index, uint32_t material, Matrix4 transform, uint32_t meshSeed = 1201,
+                                    std::shared_ptr<const RenderSkinningData> skinning = nullptr) {
                 const auto     meshKey = Key(meshSeed);
                 const auto     matKey  = Key(material);
                 RenderMeshDesc meshDesc;
@@ -844,13 +844,13 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
         void NativeClear(Extent2D extent, bool expectedSuccess)
         {
             RenderBackendInit backendInit{};
-            auto backendResult = Instance::Get()->GetDevice()->CreateRenderBackend(backendInit);
+            auto              backendResult = Instance::Get()->GetDevice()->CreateRenderBackend(backendInit);
             ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(backendResult));
             auto backend = std::move(std::get<std::unique_ptr<IRenderBackend>>(backendResult));
             ASSERT_TRUE(backend);
             FrameContextInit fcInit{};
             fcInit.inflightFrames = 1;
-            auto ctxResult = backend->CreateFrameContext(fcInit);
+            auto ctxResult        = backend->CreateFrameContext(fcInit);
             ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IFrameContext>>(ctxResult));
             auto frameContext = std::move(std::get<std::unique_ptr<IFrameContext>>(ctxResult));
             ASSERT_TRUE(frameContext);
@@ -1090,8 +1090,8 @@ TEST_P(TsaaAcceptanceDx12, ValidationCallbackSurvivesQueueOverflowAndFiltering)
 
 TEST_P(TsaaAcceptance, Quality)
 {
-    const char *fullQuality = std::getenv("SKY_TSAA_QUALITY");
-    const bool  exportFull  = fullQuality && std::string_view(fullQuality) == "1";
+    const char                   *fullQuality = std::getenv("SKY_TSAA_QUALITY");
+    const bool                    exportFull  = fullQuality && std::string_view(fullQuality) == "1";
     const std::array<Extent2D, 3> sizes{
         {{qualityWidth, qualityHeight}, {qualityWidth, qualityHeight}, {qualityWidth * referenceScale, qualityHeight * referenceScale}}};
     ASSERT_TRUE(Initialize(sizes, true));
@@ -1116,7 +1116,8 @@ TEST_P(TsaaAcceptance, Quality)
                 if (scenario == 5 && frame == smokeWarm)
                     EXPECT_EQ(result.statistics.front().channelSums[1], 0u);
                 for (uint32_t view : {0u, 1u, referenceViewport.index}) {
-                    const auto found = std::ranges::find_if(result.images, [view](const auto &image) { return image.viewport == ViewportId{view, 1}; });
+                    const auto found =
+                        std::ranges::find_if(result.images, [view](const auto &image) { return image.viewport == ViewportId{view, 1}; });
                     ASSERT_NE(found, result.images.end());
                     ASSERT_EQ(found->extent.width, qualityWidth);
                     ASSERT_EQ(found->extent.height, qualityHeight);

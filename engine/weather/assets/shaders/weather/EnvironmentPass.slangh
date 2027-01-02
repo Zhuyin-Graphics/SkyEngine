@@ -1,5 +1,5 @@
 // Generated from weather/EnvironmentPass.h; do not edit.
-// Inputs: bfe2501e76783cd59534c2ee027470f74bd5b61a792f791ae65a485bacb6596b; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+// Inputs: d4bcc4647606f4ecb7ce5735118f8c2e5ed18661fdc04cdd5adfb2cba2192f52; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES
@@ -27,6 +27,7 @@ struct EnvironmentParams
     [AuroraField("cloudColor")] float4 cloudColor;
     [AuroraField("cloud")] float4 cloud;
     [AuroraField("cloudOffset")] float4 cloudOffset;
+    [AuroraField("exposure")] float4 exposure;
     [AuroraField("volume")] float4 volume[SCENE_MEDIUM_VECTOR_COUNT];
 };
 [AuroraResource(1, 0, "weather/EnvironmentPass.h")]

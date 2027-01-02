@@ -115,7 +115,8 @@ float4 FSMain(WaterVarying input) : SV_Target
     float3 shadedBody = waterBody * waterIrradiance;
     // Tall urban structures casting shadows onto water also occlude part of the reflected sky dome.
     float3 shadedRefl = envRefl * lerp(0.55, 1.0, sunShadow);
-    float3 color = lerp(shadedBody, shadedRefl, fresnel) + directSpec;
-    float alpha = saturate(lerp(0.68, 0.98, max(fresnel, depthFactor * 0.75)));
-    return float4(color, alpha);
+    float3 color  = lerp(shadedBody, shadedRefl, fresnel) + directSpec;
+    float  preExp = gGlobal.exposureParams.x > 0.0 ? gGlobal.exposureParams.x : 1.0;
+    float  alpha  = saturate(lerp(0.68, 0.98, max(fresnel, depthFactor * 0.75)));
+    return float4(min(max(color * preExp, 0.0), 65000.0), alpha);
 }

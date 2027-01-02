@@ -511,7 +511,7 @@ TEST_F(PipelineFullscreenDontCareTest, SceneBloomRendererEmitsDontCareAndFullCov
     SceneBloomRenderer renderer;
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(renderer.Prepare(ctx, shaders)));
 
-    // FP16 path with full mip chain + anamorphic streaks.
+    // FP16 path with full mip chain + anamorphic streaks returns half-res bloom without scene.bloom.composite.
     {
         SceneBloomSettings settings;
         settings.enabled         = true;
@@ -519,9 +519,16 @@ TEST_F(PipelineFullscreenDontCareTest, SceneBloomRendererEmitsDontCareAndFullCov
         settings.anamorphicRatio = 0.5f;
 
         ctx.ClearRecordedPasses();
-        const auto out = renderer.Apply(ctx, {1, 50}, {64, 64}, PixelFormat::RGBA16_SFLOAT, settings, 0.f);
+        const auto out = renderer.Apply(ctx, {1, 50}, {64, 64}, settings, 0.f);
         ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(out))
             << (std::holds_alternative<FrameError>(out) ? std::get<FrameError>(out).message : "");
+        const auto bloomHandle = std::get<GraphImageHandle>(out);
+        EXPECT_NE(bloomHandle.graph, 0u);
+        const auto bloomDesc = ctx.GetImageDescriptor(bloomHandle);
+        ASSERT_TRUE(bloomDesc.has_value());
+        EXPECT_EQ(bloomDesc->format, PixelFormat::RGBA16_SFLOAT);
+        EXPECT_EQ(bloomDesc->extent.width, 32u);
+        EXPECT_EQ(bloomDesc->extent.height, 32u);
 
         EXPECT_EQ(FindPassesByLabel(ctx.rasterPasses, "scene.bloom.prefilter").size(), 1u);
         EXPECT_GE(FindPassesByLabel(ctx.rasterPasses, "scene.bloom.downsample").size(), 1u);
@@ -529,13 +536,13 @@ TEST_F(PipelineFullscreenDontCareTest, SceneBloomRendererEmitsDontCareAndFullCov
         EXPECT_EQ(FindPassesByLabel(ctx.rasterPasses, "scene.bloom.anamorphic.blur0").size(), 1u);
         EXPECT_EQ(FindPassesByLabel(ctx.rasterPasses, "scene.bloom.anamorphic.blur1").size(), 1u);
         EXPECT_EQ(FindPassesByLabel(ctx.rasterPasses, "scene.bloom.anamorphic.combine").size(), 1u);
-        EXPECT_EQ(FindPassesByLabel(ctx.rasterPasses, "scene.bloom.composite").size(), 1u);
+        EXPECT_TRUE(FindPassesByLabel(ctx.rasterPasses, "scene.bloom.composite").empty());
         for (const auto &pass : ctx.rasterPasses) {
             ExpectFullscreenDontCarePass(pass, pass.profileLabel.c_str());
         }
     }
 
-    // FP32 path exercises prefilter32f & composite32f entries without anamorphic streaks.
+    // Isotropic FP16 path without anamorphic streaks returns half-res bloom and emits no scene.bloom.composite.
     {
         SceneBloomSettings settings;
         settings.enabled         = true;
@@ -543,12 +550,19 @@ TEST_F(PipelineFullscreenDontCareTest, SceneBloomRendererEmitsDontCareAndFullCov
         settings.anamorphicRatio = 0.f;
 
         ctx.ClearRecordedPasses();
-        const auto out = renderer.Apply(ctx, {1, 51}, {32, 32}, PixelFormat::RGBA32_SFLOAT, settings, 0.5f);
+        const auto out = renderer.Apply(ctx, {1, 51}, {32, 32}, settings, 0.5f);
         ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(out))
             << (std::holds_alternative<FrameError>(out) ? std::get<FrameError>(out).message : "");
+        const auto bloomHandle = std::get<GraphImageHandle>(out);
+        EXPECT_NE(bloomHandle.graph, 0u);
+        const auto bloomDesc = ctx.GetImageDescriptor(bloomHandle);
+        ASSERT_TRUE(bloomDesc.has_value());
+        EXPECT_EQ(bloomDesc->format, PixelFormat::RGBA16_SFLOAT);
+        EXPECT_EQ(bloomDesc->extent.width, 16u);
+        EXPECT_EQ(bloomDesc->extent.height, 16u);
 
         EXPECT_EQ(FindPassesByLabel(ctx.rasterPasses, "scene.bloom.prefilter").size(), 1u);
-        EXPECT_EQ(FindPassesByLabel(ctx.rasterPasses, "scene.bloom.composite").size(), 1u);
+        EXPECT_TRUE(FindPassesByLabel(ctx.rasterPasses, "scene.bloom.composite").empty());
         for (const auto &pass : ctx.rasterPasses) {
             ExpectFullscreenDontCarePass(pass, pass.profileLabel.c_str());
         }
@@ -559,7 +573,8 @@ TEST_F(PipelineFullscreenDontCareTest, PostProcessStageToneMapEmitsDontCareAndFu
 {
     PostProcessStage   stage;
     GpuOcclusionSystem occlusion;
-    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(stage.Prepare(ctx, shaders, PostProcessStage::Requirements{.hdr = true})));
+    ASSERT_TRUE(
+        std::holds_alternative<FrameOperationComplete>(stage.Prepare(ctx, shaders, PostProcessStage::Requirements{.hdr = true, .bloom = true})));
 
     SceneBlackboard blackboard;
     blackboard.hdr                        = true;
@@ -578,6 +593,21 @@ TEST_F(PipelineFullscreenDontCareTest, PostProcessStageToneMapEmitsDontCareAndFu
     ASSERT_EQ(toneMapPasses.size(), 1u);
     EXPECT_EQ(toneMapPasses[0]->color, ctx.target.color);
     ExpectFullscreenDontCarePass(*toneMapPasses[0], "scene.tonemap");
+    EXPECT_TRUE(FindPassesByLabel(ctx.rasterPasses, "scene.bloom.composite").empty());
+    EXPECT_TRUE(std::ranges::any_of(ctx.clearPasses, [](const auto &c) { return c.profileLabel == "scene.tonemap.bloom.fallback"; }));
+
+    // Merged bloom + ToneMap path runs bloom mips and composites inside single-pass scene.tonemap.
+    blackboard.color                        = {1, 61};
+    blackboard.viewSettings.bloom.enabled   = true;
+    blackboard.viewSettings.bloom.intensity = 0.35f;
+    ctx.ClearRecordedPasses();
+    const auto mergedRes = stage.BuildPostProcessAndToneMap(ctx, view, occlusion, blackboard);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mergedRes))
+        << (std::holds_alternative<FrameError>(mergedRes) ? std::get<FrameError>(mergedRes).message : "");
+    EXPECT_TRUE(FindPassesByLabel(ctx.rasterPasses, "scene.bloom.composite").empty());
+    const auto mergedToneMap = FindPassesByLabel(ctx.rasterPasses, "scene.tonemap");
+    ASSERT_EQ(mergedToneMap.size(), 1u);
+    ExpectFullscreenDontCarePass(*mergedToneMap[0], "scene.tonemap (bloom merged)");
 }
 
 TEST_F(PipelineFullscreenDontCareTest, ScenePostProcessRendererGtaoAndSsrEmitDontCareAndFullCoverage)

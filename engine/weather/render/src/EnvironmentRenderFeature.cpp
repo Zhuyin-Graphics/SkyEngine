@@ -130,15 +130,18 @@ namespace sky::weather {
                                                                  const aurora::FrameExtensionPayload   &payload)
     {
         const aurora::SceneStageViewContext viewStage{
-            .view             = stage.view,
-            .color            = stage.color,
-            .depth            = stage.depth,
-            .stableDepth      = stage.depth,
-            .temporalResponse = stage.temporalResponse,
-            .extent           = stage.extent,
-            .reverseDepth     = stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE,
-            .tsaaActive       = stage.temporalResponse.graph != 0u,
-            .blackboard       = stage.blackboard,
+            .view                  = stage.view,
+            .color                 = stage.color,
+            .depth                 = stage.depth,
+            .stableDepth           = stage.depth,
+            .temporalResponse      = stage.temporalResponse,
+            .extent                = stage.extent,
+            .reverseDepth          = stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE,
+            .tsaaActive            = stage.temporalResponse.graph != 0u,
+            .blackboard            = stage.blackboard,
+            .preExposure           = stage.preExposure,
+            .invPreExposure        = stage.invPreExposure,
+            .sceneMediumPassActive = stage.sceneMediumPassActive,
         };
         return OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, context, viewStage, payload);
     }
@@ -172,20 +175,23 @@ namespace sky::weather {
         for (uint32_t i = 0; i < 16; ++i)
             if (!std::isfinite(params.inverseViewProjection.v[i]) || !std::isfinite(camera.v[i]))
                 return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, "Environment requires invertible camera matrices"};
-        params.depthPolicy = {stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE ? 1.f : 0.f, 0, 0, 0};
-        params.camera      = {camera.v[12], camera.v[13], camera.v[14], stage.view.view.projection.v[15] != 0.f ? 1.f : 0.f};
-        params.display     = {1.f / stage.extent.width, 1.f / stage.extent.height, -1.f, static_cast<float>(wire.skyEnabled)};
-        params.horizon     = {v.sky.horizon.x, v.sky.horizon.y, v.sky.horizon.z, 0.f};
-        params.zenith      = {v.sky.zenith.x, v.sky.zenith.y, v.sky.zenith.z, 0.f};
-        params.ground      = {v.sky.ground.x, v.sky.ground.y, v.sky.ground.z, 0.f};
-        params.cloudColor  = {v.clouds.color.x, v.clouds.color.y, v.clouds.color.z, v.clouds.coverage};
-        params.cloud       = {v.clouds.height, 1.f / v.clouds.scale, v.clouds.edge, 0.f};
-        params.cloudOffset = {wire.cloudOffset.x, wire.cloudOffset.y, 0.f, 0.f};
-        params.horizon.w   = wire.celestial.sunRadius;
-        params.zenith.w    = wire.celestial.moonRadius;
-        const auto volume  = aurora::PackSceneMedium(mediumOpt ? *mediumOpt : SceneMedium(wire));
-        params.medium      = volume[aurora::SCENE_MEDIUM_HEIGHT_FOG_SLOT];
-        params.mediumColor = volume[aurora::SCENE_MEDIUM_FOG_COLOR_SLOT];
+        params.depthPolicy    = {stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE ? 1.f : 0.f, 0, 0, 0};
+        params.camera         = {camera.v[12], camera.v[13], camera.v[14], stage.view.view.projection.v[15] != 0.f ? 1.f : 0.f};
+        params.display        = {1.f / stage.extent.width, 1.f / stage.extent.height, -1.f, static_cast<float>(wire.skyEnabled)};
+        params.horizon        = {v.sky.horizon.x, v.sky.horizon.y, v.sky.horizon.z, 0.f};
+        params.zenith         = {v.sky.zenith.x, v.sky.zenith.y, v.sky.zenith.z, 0.f};
+        params.ground         = {v.sky.ground.x, v.sky.ground.y, v.sky.ground.z, 0.f};
+        params.cloudColor     = {v.clouds.color.x, v.clouds.color.y, v.clouds.color.z, v.clouds.coverage};
+        params.cloud          = {v.clouds.height, 1.f / v.clouds.scale, v.clouds.edge, 0.f};
+        params.cloudOffset    = {wire.cloudOffset.x, wire.cloudOffset.y, 0.f, 0.f};
+        const float preExp    = bb ? bb->frameExposure.preExposure : stage.preExposure;
+        const float invPreExp = bb ? bb->frameExposure.invPreExposure : stage.invPreExposure;
+        params.exposure       = {preExp, invPreExp, 0.f, 0.f};
+        params.horizon.w      = wire.celestial.sunRadius;
+        params.zenith.w       = wire.celestial.moonRadius;
+        const auto volume     = aurora::PackSceneMedium(mediumOpt ? *mediumOpt : SceneMedium(wire));
+        params.medium         = volume[aurora::SCENE_MEDIUM_HEIGHT_FOG_SLOT];
+        params.mediumColor    = volume[aurora::SCENE_MEDIUM_FOG_COLOR_SLOT];
         std::copy(volume.begin(), volume.end(), params.volume);
         const bool  physical = v.physical.steps != 0;
         const auto &quality  = mediumQuality;

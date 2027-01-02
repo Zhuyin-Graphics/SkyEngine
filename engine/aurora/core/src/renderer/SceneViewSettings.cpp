@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <aurora/renderer/SceneViewSettings.h>
 #include <cmath>
 
@@ -37,5 +38,27 @@ namespace sky::aurora {
         return settings.exposureMode == RenderExposureMode::EV100
                    ? std::log2(PHYSICAL_LUMINANCE_SCALE * settings.lensTransmittance / 0.78f) - settings.exposure
                    : settings.exposure;
+    }
+
+    SceneFrameExposure ComputeSceneFrameExposure(const SceneViewSettings &settings, bool hdr) noexcept
+    {
+        if (!hdr) {
+            return {};
+        }
+        const float totalExposureLog2 = SceneExposureLog2(settings);
+        if (!std::isfinite(totalExposureLog2)) {
+            return {};
+        }
+        const float preExposureLog2      = std::clamp(totalExposureLog2, SCENE_PRE_EXPOSURE_MIN_LOG2, SCENE_PRE_EXPOSURE_MAX_LOG2);
+        const float preExposure          = std::exp2(preExposureLog2);
+        const float invPreExposure       = std::exp2(-preExposureLog2);
+        const float residualExposureLog2 = totalExposureLog2 - preExposureLog2;
+        return SceneFrameExposure{
+            .preExposure          = preExposure,
+            .invPreExposure       = invPreExposure,
+            .preExposureLog2      = preExposureLog2,
+            .residualExposureLog2 = residualExposureLog2,
+            .totalExposureLog2    = totalExposureLog2,
+        };
     }
 } // namespace sky::aurora

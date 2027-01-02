@@ -208,6 +208,8 @@ SurfaceOut FSMain(VSOut input)
     float3 skyHorizon = gWaterSurface.skyHorizonAndTime.rgb;
     float3 skyZenith  = gWaterSurface.skyZenithAndAmbient.rgb;
     float  ambient    = gWaterSurface.skyZenithAndAmbient.w;
+    float  preExp     = gWaterSurface.exposure.x > 0.0 ? gWaterSurface.exposure.x : 1.0;
+    float  invPreExp  = gWaterSurface.exposure.y > 0.0 ? gWaterSurface.exposure.y : 1.0;
 
     float2 screenUv    = input.position.xy * gWaterSurface.display.xy;
     float3 transmit    = 0.0;
@@ -223,7 +225,7 @@ SurfaceOut FSMain(VSOut input)
         float  sunDisc      = SafePow(saturate(dot(-viewDir, sunDir)), 48.0);
         float3 snellSky     = skyUp * exp(-max(thickness, 0.0) * absorbScale * 0.12) + sunLight * sunDisc * 1.4;
         float3 underwater   = lerp(tirTint, snellSky, snell);
-        outTarget.color     = float4(underwater, 1.0);
+        outTarget.color     = float4(min(max(underwater * preExp, 0.0), 65000.0), 1.0);
         return outTarget;
     }
 
@@ -261,7 +263,7 @@ SurfaceOut FSMain(VSOut input)
                 if (!IsBackgroundDepth(candD, reverseDepth) && (reverseDepth ? (candD <= waterDepth) : (candD >= waterDepth)))
                     baseUv = candUv;
             }
-            float3 baseBg = gSceneColor.SampleLevel(gSceneColorSampler, baseUv, 0).rgb;
+            float3 baseBg = gSceneColor.SampleLevel(gSceneColorSampler, baseUv, 0).rgb * invPreExp;
             baseBody      = baseBg * baseTrans + baseScatterTint * (1.0 - baseTrans);
             transmit      = lerp(baseTrans, thinTransmit, thinMask);
         }
@@ -275,7 +277,7 @@ SurfaceOut FSMain(VSOut input)
                 if (IsBackgroundDepth(candD, reverseDepth) || (reverseDepth ? (candD <= waterDepth) : (candD >= waterDepth)))
                     refractUv = candUv;
             }
-            float3 refrBg = gSceneColor.SampleLevel(gSceneColorSampler, refractUv, 0).rgb;
+            float3 refrBg = gSceneColor.SampleLevel(gSceneColorSampler, refractUv, 0).rgb * invPreExp;
             thinBody      = refrBg * float3(0.10, 0.36, 0.30) * (0.28 * thinTransmit) + thinScatterTint * (1.0 - thinTransmit * 0.28);
         }
         waterBody = lerp(baseBody, thinBody, thinMask);
@@ -302,7 +304,7 @@ SurfaceOut FSMain(VSOut input)
                 if (behindWater)
                     refractUv = candidateUv;
             }
-            float3 refractedBg = gSceneColor.SampleLevel(gSceneColorSampler, refractUv, 0).rgb;
+            float3 refractedBg = gSceneColor.SampleLevel(gSceneColorSampler, refractUv, 0).rgb * invPreExp;
 
             if (!isThinWall && camDist < 95.0 && thickness > 0.03 && thickness < clarityDist * 2.0 && foamMask < 0.85) {
                 float3 scenePos = waterWorld - viewDir * thickness;
@@ -386,7 +388,7 @@ SurfaceOut FSMain(VSOut input)
                     if (!IsBackgroundDepth(sDepth, reverseDepth) && abs(denomS) > 1e-7) {
                         float sceneZ = abs(projB / denomS);
                         if (sceneZ < 55000.0 && rayZ >= sceneZ - 0.25 && rayZ <= sceneZ + max(1.6, rayZ * 0.14)) {
-                            float3 sRgb     = gSceneColor.SampleLevel(gDepthSampler, sampleUv, 0).rgb;
+                            float3 sRgb     = gSceneColor.SampleLevel(gDepthSampler, sampleUv, 0).rgb * invPreExp;
                             float2 edge2    = min(sampleUv, 1.0 - sampleUv);
                             float  edgeFade = saturate(min(edge2.x, edge2.y) * 8.0);
                             float  elevFade = 1.0 - smoothstep(0.09, 0.18, max(reflDir.y, 0.0));
@@ -421,12 +423,12 @@ SurfaceOut FSMain(VSOut input)
     color           = lerp(color, skyHorizon, aerialFog);
 
     if (hasSceneColor) {
-        outTarget.color = float4(color, edgeFade);
+        outTarget.color = float4(min(max(color * preExp, 0.0), 65000.0), edgeFade);
         return outTarget;
     }
 
     float alpha     = saturate(max(absorb, max(fresnel * 0.85, max(foamMask, mist * 0.4))));
-    outTarget.color = float4(color * alpha, alpha);
+    outTarget.color = float4(min(max(color * alpha * preExp, 0.0), 65000.0), alpha);
     return outTarget;
 }
 

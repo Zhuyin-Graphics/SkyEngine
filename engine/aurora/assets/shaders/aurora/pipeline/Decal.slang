@@ -46,6 +46,7 @@ float4 FSMain(float4 position : SV_Position) : SV_Target
     if (alpha <= 1e-4)
         discard;
 
-    float3 color = gSceneDecal.baseColor.rgb * (1.0 + max(gSceneDecal.surface.z, 0.0));
-    return float4(color, alpha);
+    float3 color  = gSceneDecal.baseColor.rgb * (1.0 + max(gSceneDecal.surface.z, 0.0));
+    float  preExp = gSceneDecal.exposure.x > 0.0 ? gSceneDecal.exposure.x : 1.0;
+    return float4(min(max(color * preExp, 0.0), 65000.0), alpha);
 }

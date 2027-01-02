@@ -130,6 +130,40 @@ namespace sky::aurora {
                 lookup == Lookup::ATMOSPHERE_INCIDENT ? float(quality.atmosphereIncidentSamples) : 0.f};
     }
 
+    SceneEnvironmentRenderer::LookupKey SceneEnvironmentRenderer::MakeSkyIblKey(const Vector3 &cameraPos, const SceneHeightFog &medium) const
+    {
+        const bool  cloudsActive = medium.volume.cloudCoverage > 0.f && medium.volume.cloudExtinction > 0.f;
+        const float qx           = cloudsActive ? std::floor(cameraPos.x / 16.f + 0.5f) : 0.f;
+        const float qy           = std::floor(cameraPos.y + 0.5f);
+        const float qz           = cloudsActive ? std::floor(cameraPos.z / 16.f + 0.5f) : 0.f;
+
+        auto packed = PackSceneMedium(medium);
+        // Zero volatile lightingCacheOrigin so sub-quantization camera motion hits the sky IBL cache.
+        packed[SCENE_MEDIUM_LIGHTING_CACHE_SLOT].y = 0.f;
+        packed[SCENE_MEDIUM_LIGHTING_CACHE_SLOT].z = 0.f;
+        packed[SCENE_MEDIUM_LIGHTING_CACHE_SLOT].w = 0.f;
+
+        LookupKey key;
+        key.reserve(3u + SCENE_MEDIUM_VECTOR_COUNT * 4u + 7u);
+        key.push_back(qx);
+        key.push_back(qy);
+        key.push_back(qz);
+        for (const auto &v : packed) {
+            key.push_back(v.x);
+            key.push_back(v.y);
+            key.push_back(v.z);
+            key.push_back(v.w);
+        }
+        key.push_back(static_cast<float>(quality.skyExtent.width));
+        key.push_back(static_cast<float>(quality.skyExtent.height));
+        key.push_back(static_cast<float>(quality.diffuseExtent.width));
+        key.push_back(static_cast<float>(quality.diffuseExtent.height));
+        key.push_back(static_cast<float>(quality.specularMipLevels));
+        key.push_back(static_cast<float>(quality.diffuseSamples));
+        key.push_back(static_cast<float>(quality.specularSamples));
+        return key;
+    }
+
     std::variant<FrameError, SceneEnvironmentRenderer::CachedImageUse> SceneEnvironmentRenderer::AcquireCachedImage(
         FrameGraphBuildContext &context, Program program, const LookupKey &key, const Image::Descriptor &descriptor)
     {
@@ -428,9 +462,11 @@ namespace sky::aurora {
             return context.CreateImage(desc);
         };
         shared::SceneSkyProbeParams params{};
+        Vector3                     cameraPos{};
         if (dynamicSky) {
             const auto inverseView = view.view.view.Inverse();
-            params.camera          = {inverseView.v[12], inverseView.v[13], inverseView.v[14], 0};
+            cameraPos              = {inverseView.v[12], inverseView.v[13], inverseView.v[14]};
+            params.camera          = {cameraPos.x, cameraPos.y, cameraPos.z, 0.f};
             const auto packed      = PackSceneMedium(medium);
             std::copy(packed.begin(), packed.end(), params.medium);
         }
@@ -482,31 +518,60 @@ namespace sky::aurora {
             return context.Fullscreen(std::move(pass));
         };
         if (dynamicSky) {
-            const auto raw = create(quality.skyExtent.width, quality.skyExtent.height);
-            if (const auto *error = std::get_if<FrameError>(&raw))
+            Image::Descriptor diffuseDesc;
+            diffuseDesc.format = PixelFormat::RGBA16_SFLOAT;
+            diffuseDesc.extent = {quality.diffuseExtent.width, quality.diffuseExtent.height, 1};
+            diffuseDesc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
+
+            Image::Descriptor specularDesc;
+            specularDesc.format    = PixelFormat::RGBA16_SFLOAT;
+            specularDesc.extent    = {quality.skyExtent.width, quality.skyExtent.height, 1};
+            specularDesc.mipLevels = quality.specularMipLevels;
+            specularDesc.usage     = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
+
+            const LookupKey skyKey          = MakeSkyIblKey(cameraPos, medium);
+            const auto      diffuseAcquired = AcquireCachedImage(context, Program::DIFFUSE, skyKey, diffuseDesc);
+            if (const auto *error = std::get_if<FrameError>(&diffuseAcquired))
                 return *error;
-            const auto source = std::get<GraphImageHandle>(raw);
-            auto       result = render(Program::RADIANCE, source, quality.skyExtent, 0, {}, 0, "scene.sky.radiance");
-            if (std::holds_alternative<FrameError>(result))
-                return result;
-            const auto diffuse = create(quality.diffuseExtent.width, quality.diffuseExtent.height);
-            if (const auto *error = std::get_if<FrameError>(&diffuse))
+            const auto diffuseUse = std::get<CachedImageUse>(diffuseAcquired);
+
+            const auto specularAcquired = AcquireCachedImage(context, Program::SPECULAR, skyKey, specularDesc);
+            if (const auto *error = std::get_if<FrameError>(&specularAcquired))
                 return *error;
-            images[0] = std::get<GraphImageHandle>(diffuse);
-            result    = render(Program::DIFFUSE, *images[0], quality.diffuseExtent, 0, source, 0, "scene.sky.diffuse");
-            if (std::holds_alternative<FrameError>(result))
-                return result;
-            // Keep upper/lower hemisphere information at the roughest level.
-            const uint32_t levels   = quality.specularMipLevels;
-            const auto     specular = create(quality.skyExtent.width, quality.skyExtent.height, levels);
-            if (const auto *error = std::get_if<FrameError>(&specular))
-                return *error;
-            images[1] = std::get<GraphImageHandle>(specular);
-            for (uint32_t mip = 0; mip < levels; ++mip) {
-                result = render(Program::SPECULAR, *images[1], {quality.skyExtent.width >> mip, quality.skyExtent.height >> mip}, mip, source,
-                                float(mip) / (levels - 1), "scene.sky.specular");
+            const auto specularUse = std::get<CachedImageUse>(specularAcquired);
+
+            images[0] = diffuseUse.image;
+            images[1] = specularUse.image;
+
+            if (!diffuseUse.ready || !specularUse.ready) {
+                const auto raw = create(quality.skyExtent.width, quality.skyExtent.height);
+                if (const auto *error = std::get_if<FrameError>(&raw))
+                    return *error;
+                const auto source = std::get<GraphImageHandle>(raw);
+                auto       result = render(Program::RADIANCE, source, quality.skyExtent, 0, {}, 0, "scene.sky.radiance");
                 if (std::holds_alternative<FrameError>(result))
                     return result;
+                if (!diffuseUse.ready) {
+                    result = render(Program::DIFFUSE, diffuseUse.image, quality.diffuseExtent, 0, source, 0, "scene.sky.diffuse");
+                    if (std::holds_alternative<FrameError>(result))
+                        return result;
+                    result = PublishCachedImage(context, diffuseUse);
+                    if (std::holds_alternative<FrameError>(result))
+                        return result;
+                }
+                if (!specularUse.ready) {
+                    // Keep upper/lower hemisphere information at the roughest level.
+                    const uint32_t levels = quality.specularMipLevels;
+                    for (uint32_t mip = 0; mip < levels; ++mip) {
+                        result = render(Program::SPECULAR, specularUse.image, {quality.skyExtent.width >> mip, quality.skyExtent.height >> mip}, mip,
+                                        source, float(mip) / (levels - 1), "scene.sky.specular");
+                        if (std::holds_alternative<FrameError>(result))
+                            return result;
+                    }
+                    result = PublishCachedImage(context, specularUse);
+                    if (std::holds_alternative<FrameError>(result))
+                        return result;
+                }
             }
         }
         if (!images[2]) {

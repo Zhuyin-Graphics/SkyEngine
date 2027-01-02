@@ -1,5 +1,5 @@
 // Generated from vegetation/VegetationPass.h; do not edit.
-// Inputs: 8eef5c7f703eacfd85fa11741ae3cf1a4b2d2e4a01ec4bd874849b1c422055dd; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+// Inputs: a9f011daa9fff47665b214a0c4887be38117d75872ba1728bd81c54928b4e047; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES
@@ -21,6 +21,7 @@ struct VegetationPassParams
     [AuroraField("sunColor")] float4 sunColor;
     [AuroraField("medium")] float4 medium;
     [AuroraField("mediumColor")] float4 mediumColor;
+    [AuroraField("exposure")] float4 exposure;
     [AuroraField("speciesBaseColor")] float4 speciesBaseColor[4];
     [AuroraField("speciesTipColor")] float4 speciesTipColor[4];
     [AuroraField("speciesDims")] float4 speciesDims[4];

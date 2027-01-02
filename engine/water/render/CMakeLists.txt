@@ -10,7 +10,7 @@ if (SKY_BUILD_TEST)
     sky_add_test(TARGET Water.RenderTest
         NO_TEST
         SOURCES ${TEST_FILES}
-        INCS src
+        INCS src decl
         LIBS Water.Render.Static Aurora.ShaderCompiler.Static 3rdParty::googletest
         WORKING_DIR $<TARGET_FILE_DIR:Water.RenderTest>)
     # Split heavy Slang compilation suites so each CTest process stays well within the 180s CI timeout.

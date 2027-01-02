@@ -283,13 +283,10 @@
                         "entries": [
                             {"stage": "vertex", "name": "VSMain"},
                             {"stage": "fragment", "name": "FSPrefilter"},
-                            {"stage": "fragment", "name": "FSPrefilter32F"},
                             {"stage": "fragment", "name": "FSDownsample"},
                             {"stage": "fragment", "name": "FSAnamorphicBlur"},
                             {"stage": "fragment", "name": "FSAnamorphicCombine"},
-                            {"stage": "fragment", "name": "FSUpsample"},
-                            {"stage": "fragment", "name": "FSComposite"},
-                            {"stage": "fragment", "name": "FSComposite32F"}
+                            {"stage": "fragment", "name": "FSUpsample"}
                         ]
                     },
                     {

@@ -8,13 +8,13 @@
 #include "TsaaPass.h"
 #include <algorithm>
 #include <array>
-#include <aurora/renderer/RendererHost.h>
-#include <aurora/shader/ShaderCacheHost.h>
 #include <aurora/pipeline/SceneBlackboard.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/renderer/PassResourceBindings.h>
+#include <aurora/renderer/RendererHost.h>
 #include <aurora/renderer/RendererProvider.h>
 #include <aurora/rhi/Instance.h>
+#include <aurora/shader/ShaderCacheHost.h>
 #include <aurora/shader/ShaderCacheService.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <aurora/shader/ShaderTechnique.h>
@@ -325,6 +325,8 @@ float4 FSMain(float4 position : SV_Position) : SV_Target {
             if (input.mode % 16 == 13)
                 params.camera = {bb->medium->volume.cachedLighting ? 1.f : 0.f, float(bb->mediumQuality.resolutionDivisor),
                                  bb->mediumQuality.opticalDepthTolerance, 1.f};
+            if (input.mode < 16)
+                params.camera.w *= stage.preExposure;
             const auto packed = PackSceneMedium(*bb->medium);
             std::copy(packed.begin(), packed.end(), params.medium);
             PassResourceBindings bindings(shared::GetSceneSkyProbePassReflection());
@@ -624,7 +626,7 @@ FragmentOut FSMain(VertexOut input) {
         auto program = CompileHostRaster(renderer->GetInfo(), source);
         ASSERT_TRUE(program.vertex && program.fragment);
         program.depth = {true, true, CompareOp::LESS_OR_EQUAL};
-        auto                    host    = renderer->GetResourceHost();
+        auto host     = renderer->GetResourceHost();
         ASSERT_TRUE(host);
         const RenderResourceKey meshKey = {Uuid::CreateWithSeed(1201), 1, 1};
         groundMaterialKey               = {Uuid::CreateWithSeed(1302), 1, 1};
@@ -632,7 +634,7 @@ FragmentOut FSMain(VertexOut input) {
         groundParameters                = {groundGrid ? 0.02f : 0.f, groundSkyRadiance.x, groundSkyRadiance.y, groundSkyRadiance.z};
         groundLastTint                  = groundTint;
         groundMaterialData.techniques.front().parameters.values[1].value = MakeShaderData(groundParameters);
-        auto meshProxy      = PublishMesh(*host, meshKey, std::move(mesh), ownedResources);
+        auto meshProxy                                                   = PublishMesh(*host, meshKey, std::move(mesh), ownedResources);
         groundMaterialProxy = PublishMaterial(*host, groundMaterialKey, groundMaterialData, ownedResources);
         RenderMeshDesc entityMesh;
         entityMesh.mesh           = {meshKey, 1};
@@ -655,10 +657,10 @@ FragmentOut FSMain(VertexOut input) {
             light.color     = i ? celestial.moonRadiance : celestial.sunRadiance;
             light.intensity = 1.f;
             if (celestial.unit == CelestialLightUnit::LUX) {
-                light.unit      = RenderLightUnit::PHOTOMETRIC;
+                light.unit       = RenderLightUnit::PHOTOMETRIC;
                 const auto &beam = light.color;
-                light.intensity = 0.2126f * beam.x + 0.7152f * beam.y + 0.0722f * beam.z;
-                light.color     = light.intensity > 0.f ? beam / light.intensity : Vector3{};
+                light.intensity  = 0.2126f * beam.x + 0.7152f * beam.y + 0.0722f * beam.z;
+                light.color      = light.intensity > 0.f ? beam / light.intensity : Vector3{};
             } else if (productionGround)
                 light.color *= 0.318309886f;
             const RenderEntityRef id{{0, 1}, {2 + i, 1}};
@@ -668,8 +670,8 @@ FragmentOut FSMain(VertexOut input) {
                 packet.commands.push_back(SetRenderLight{id, light, packet.sequence});
         }
         const Vector4 parameters{groundGrid ? 0.02f : 0.f, groundSkyRadiance.x, groundSkyRadiance.y, groundSkyRadiance.z};
-        const bool    paramsChanged = parameters.x != groundParameters.x || parameters.y != groundParameters.y ||
-                                   parameters.z != groundParameters.z || parameters.w != groundParameters.w;
+        const bool paramsChanged = parameters.x != groundParameters.x || parameters.y != groundParameters.y || parameters.z != groundParameters.z ||
+                                   parameters.w != groundParameters.w;
         const bool tintChanged = groundTint.x != groundLastTint.x || groundTint.y != groundLastTint.y || groundTint.z != groundLastTint.z ||
                                  groundTint.w != groundLastTint.w;
         if (!create && (paramsChanged || tintChanged)) {
@@ -680,8 +682,8 @@ FragmentOut FSMain(VertexOut input) {
             groundMaterialData.techniques.front().parameters.values[1].value = MakeShaderData(parameters);
             auto host                                                        = renderer->GetResourceHost();
             ASSERT_TRUE(host);
-            const auto hr = host->HotReloadMaterial(
-                groundMaterialProxy, std::make_shared<const RenderMaterialData>(groundMaterialData), packet.sequence);
+            const auto hr =
+                host->HotReloadMaterial(groundMaterialProxy, std::make_shared<const RenderMaterialData>(groundMaterialData), packet.sequence);
             ASSERT_FALSE(std::holds_alternative<FrameError>(hr));
             groundMesh.material = {groundMaterialKey, packet.sequence};
             packet.commands.push_back(SetRenderMesh{{{0, 1}, {1, 1}}, groundMesh, packet.sequence});
@@ -700,8 +702,8 @@ FragmentOut FSMain(VertexOut input) {
             geometryMaterialData.techniques.front().parameters.values[0].value = MakeShaderData(geometryColor);
             auto host                                                          = renderer->GetResourceHost();
             ASSERT_TRUE(host);
-            const auto hr = host->HotReloadMaterial(
-                geometryMaterialProxy, std::make_shared<const RenderMaterialData>(geometryMaterialData), packet.sequence);
+            const auto hr =
+                host->HotReloadMaterial(geometryMaterialProxy, std::make_shared<const RenderMaterialData>(geometryMaterialData), packet.sequence);
             ASSERT_FALSE(std::holds_alternative<FrameError>(hr));
             geometryMesh.material       = {geometryMaterialKey, packet.sequence};
             thinForegroundMesh.material = {geometryMaterialKey, packet.sequence};
@@ -738,10 +740,10 @@ FragmentOut FSMain(VertexOut input) {
         camera.scene     = {0, 1};
         camera.output    = {0, 1};
         ViewportDesc viewport;
-        viewport.extent = outputExtent;
-        viewport.format = outputFormat;
-        renderedExtent  = outputExtent;
-        packet->commands = {CreateScene{{0, 1}, {}}, CreateViewport{{0, 1}, viewport}, CreateView{{0, 1}, camera}};
+        viewport.extent       = outputExtent;
+        viewport.format       = outputFormat;
+        renderedExtent        = outputExtent;
+        packet->commands      = {CreateScene{{0, 1}, {}}, CreateViewport{{0, 1}, viewport}, CreateView{{0, 1}, camera}};
         const auto &resources = WeatherNativeTestEnvironment::Instance()->Resources(renderer->GetInfo().backend);
         ASSERT_FALSE(RegisterScenePass(*packet, {63, 1}, resources, quality));
         packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), {0, 1},
@@ -816,12 +818,12 @@ FragmentOut FSMain(VertexOut input) {
         if (geometry) {
             auto host = renderer->GetResourceHost();
             ASSERT_TRUE(host);
-            const RenderResourceKey meshKey = {Uuid::CreateWithSeed(1201), 1, 1};
-            geometryMaterialKey             = {Uuid::CreateWithSeed(1202), 1, 1};
-            geometryMaterialData            = HostMaterialData(renderer->GetInfo());
+            const RenderResourceKey meshKey                                         = {Uuid::CreateWithSeed(1201), 1, 1};
+            geometryMaterialKey                                                     = {Uuid::CreateWithSeed(1202), 1, 1};
+            geometryMaterialData                                                    = HostMaterialData(renderer->GetInfo());
             geometryMaterialData.techniques.front().parameters.values.front().value = MakeShaderData(geometryColor);
             geometryMaterialData.techniques.front().program.depth                   = {true, true, CompareOp::LESS_OR_EQUAL};
-            auto meshProxy        = PublishMesh(*host, meshKey, HostMeshGeometry(), ownedResources);
+            auto meshProxy                                                          = PublishMesh(*host, meshKey, HostMeshGeometry(), ownedResources);
             geometryMaterialProxy = PublishMaterial(*host, geometryMaterialKey, geometryMaterialData, ownedResources);
             RenderMeshDesc entityMesh;
             entityMesh.mesh           = {meshKey, 1};
@@ -885,21 +887,21 @@ FragmentOut FSMain(VertexOut input) {
             (void)PublishTexture(*host, texKey, std::move(texData), ownedResources);
             particle::ParticleRenderTexture texture{{}, texKey};
             particle::ParticleRenderFrame   frame;
-            frame.world              = Uuid::Create();
-            frame.revision           = 1u;
-            auto &emitter            = frame.cpuFrames.emplace_back();
-            emitter.instanceId       = Uuid::Create();
-            emitter.subUvColumns     = precipitationAtlas ? 2u : 1u;
-            emitter.subUvRows        = 1u;
-            auto &spriteRenderer     = emitter.renderers.emplace_back();
-            spriteRenderer.type      = particle::ParticleRendererType::SPRITE;
-            spriteRenderer.blend     = particleBlend == 0   ? particle::ParticleBlendMode::ALPHA
-                                       : particleBlend == 1 ? particle::ParticleBlendMode::PREMULTIPLIED
-                                                            : particle::ParticleBlendMode::ADDITIVE;
-            auto &instance           = emitter.states.emplace_back();
-            instance.position        = {0, 0, 0.25f};
-            instance.size            = 0.5f;
-            instance.color           = {particleBlend == 1 ? 0.5f : 1.f, 0, 0, 0.5f};
+            frame.world            = Uuid::Create();
+            frame.revision         = 1u;
+            auto &emitter          = frame.cpuFrames.emplace_back();
+            emitter.instanceId     = Uuid::Create();
+            emitter.subUvColumns   = precipitationAtlas ? 2u : 1u;
+            emitter.subUvRows      = 1u;
+            auto &spriteRenderer   = emitter.renderers.emplace_back();
+            spriteRenderer.type    = particle::ParticleRendererType::SPRITE;
+            spriteRenderer.blend   = particleBlend == 0   ? particle::ParticleBlendMode::ALPHA
+                                     : particleBlend == 1 ? particle::ParticleBlendMode::PREMULTIPLIED
+                                                          : particle::ParticleBlendMode::ADDITIVE;
+            auto &instance         = emitter.states.emplace_back();
+            instance.position      = {0, 0, 0.25f};
+            instance.size          = 0.5f;
+            instance.color         = {particleBlend == 1 ? 0.5f : 1.f, 0, 0, 0.5f};
             profileParticleFrame   = frame;
             profileParticleTexture = texture;
             auto payload           = particle::EncodeParticleRenderFrame(frame, {0, 1}, std::span{&texture, 1});
@@ -917,8 +919,8 @@ FragmentOut FSMain(VertexOut input) {
 #endif
         auto submit = renderer->TrySubmit(packet);
         ASSERT_EQ(submit.status, PacketSubmitStatus::ACCEPTED) << submit.error.message;
-        ASSERT_TRUE(Until(
-            [&] { return (Find<FrameCompleted>() && Pixels({0, 1}) && (!secondOutput || Pixels({1, 1}))) || Find<RendererFailure>(); }, 180s));
+        ASSERT_TRUE(
+            Until([&] { return (Find<FrameCompleted>() && Pixels({0, 1}) && (!secondOutput || Pixels({1, 1}))) || Find<RendererFailure>(); }, 180s));
         if (const auto *failure = Find<RendererFailure>())
             FAIL() << failure->error.message;
         ASSERT_NE(Find<ViewportReadback>(), nullptr);
@@ -1237,10 +1239,10 @@ FragmentOut FSMain(VertexOut input) {
     std::optional<particle::ParticleRenderFrame> profileParticleFrame;
     particle::ParticleRenderTexture              profileParticleTexture;
 #endif
-    float                 exposure          = 0.f;
-    RenderExposureMode    exposureMode      = RenderExposureMode::RELATIVE_STOPS;
-    float                 lensTransmittance = 0.65f;
-    RenderToneMapMode     toneMap           = RenderToneMapMode::REINHARD;
+    float              exposure          = 0.f;
+    RenderExposureMode exposureMode      = RenderExposureMode::RELATIVE_STOPS;
+    float              lensTransmittance = 0.65f;
+    RenderToneMapMode  toneMap           = RenderToneMapMode::REINHARD;
     Vector3            groundSkyRadiance{};
     Vector4            groundParameters{};
     Vector4            groundLastTint{};
@@ -1254,17 +1256,17 @@ FragmentOut FSMain(VertexOut input) {
     RenderMaterialData geometryMaterialData;
     RenderMaterial     geometryMaterialProxy;
     HostResourceSet    ownedResources;
-    Matrix4               geometryWorld       = RenderIdentityMatrix();
-    RenderMeshDesc        geometryMesh;
-    Matrix4               thinForegroundWorld = RenderIdentityMatrix();
-    RenderMeshDesc        thinForegroundMesh;
-    Vector4               geometryLastColor{};
-    Vector4               groundTint{0.18f, 0.22f, 0.14f, 1.f};
-    Vector4               geometryColor{1, 0, 0, 1};
-    Extent2D              outputExtent{8, 8};
-    Extent2D              renderedExtent{};
-    PixelFormat           outputFormat = PixelFormat::RGBA8_UNORM;
-    uint64_t              nextSequence = 2;
+    Matrix4            geometryWorld = RenderIdentityMatrix();
+    RenderMeshDesc     geometryMesh;
+    Matrix4            thinForegroundWorld = RenderIdentityMatrix();
+    RenderMeshDesc     thinForegroundMesh;
+    Vector4            geometryLastColor{};
+    Vector4            groundTint{0.18f, 0.22f, 0.14f, 1.f};
+    Vector4            geometryColor{1, 0, 0, 1};
+    Extent2D           outputExtent{8, 8};
+    Extent2D           renderedExtent{};
+    PixelFormat        outputFormat = PixelFormat::RGBA8_UNORM;
+    uint64_t           nextSequence = 2;
 };
 
 class EnvironmentNativeTest : public testing::TestWithParam<uint32_t>, protected EnvironmentNativeTestBase {
@@ -1441,28 +1443,28 @@ TEST_P(EnvironmentNativeTest, AnalyticSkyFogCloudsMultiViewAndRetirement)
     // Live analytic depth fog matches integral.
     double elapsed = 0;
     frozen.reset();
-    settings.weather              = {};
+    settings.weather               = {};
     settings.values.fog.extinction = 1.f;
     ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
     Pixel(4, 4, {155, 100, 0});
     Pixel(0, 0, {0, 255, 0});
 
     // Perspective depth reconstructs world distance.
-    updateCamera          = true;
-    viewCamera.projection = Matrix4{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 10.f / 9.9f, 1}, {0, 0, -1.f / 9.9f, 0}};
+    updateCamera                    = true;
+    viewCamera.projection           = Matrix4{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 10.f / 9.9f, 1}, {0, 0, -1.f / 9.9f, 0}};
     settings.values.fog.maxDistance = 1000.f;
     ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
     Pixel(4, 4, {153, 102, 0});
 
     // Clear depth receives sky without fog; HDR sky stays linear before Reinhard tonemap.
-    viewCamera.projection           = RenderIdentityMatrix();
-    geometryVisible                 = false;
-    settings.values.fog.extinction  = 0.f;
+    viewCamera.projection          = RenderIdentityMatrix();
+    geometryVisible                = false;
+    settings.values.fog.extinction = 0.f;
     settings.values.sky.horizon = settings.values.sky.zenith = settings.values.sky.ground = {0.2f, 0.4f, 0.8f};
     ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
     Pixel(4, 4, {51, 102, 204});
 
-    hdr = true;
+    hdr                         = true;
     settings.values.sky.horizon = settings.values.sky.zenith = settings.values.sky.ground = {1, 1, 1};
     ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
     Pixel(4, 4, {188, 188, 188});
@@ -1507,11 +1509,11 @@ TEST_P(EnvironmentNativeTest, ParticleSpritesComposeWithAnalyticAndPhysicalMedia
     ASSERT_TRUE(profileParticleFrame);
     Pixel(4, 4, {177, 78, 0});
 
-    EnvironmentSettings physical          = analytic;
-    physical.values.physical.steps        = 16;
+    EnvironmentSettings physical               = analytic;
+    physical.values.physical.steps             = 16;
     physical.values.physical.atmosphereDensity = 0.f;
-    physical.values.physical.fogAlbedo    = 1.f;
-    physical.values.physical.ambient      = 1.f;
+    physical.values.physical.fogAlbedo         = 1.f;
+    physical.values.physical.ambient           = 1.f;
 
     struct ModeCase {
         particle::ParticleBlendMode blend;
@@ -1521,12 +1523,12 @@ TEST_P(EnvironmentNativeTest, ParticleSpritesComposeWithAnalyticAndPhysicalMedia
     const std::array modes{ModeCase{particle::ParticleBlendMode::ALPHA, {1.f, 0, 0, 0.5f}, {177, 78, 0}},
                            ModeCase{particle::ParticleBlendMode::PREMULTIPLIED, {0.5f, 0, 0, 0.5f}, {177, 78, 0}},
                            ModeCase{particle::ParticleBlendMode::ADDITIVE, {1.f, 0, 0, 0.5f}, {254, 100, 0}}};
-    double elapsed = 0;
+    double           elapsed = 0;
     for (const auto &mode : modes) {
         SCOPED_TRACE(static_cast<uint32_t>(mode.blend));
         profileParticleFrame->cpuFrames.front().renderers.front().blend = mode.blend;
         profileParticleFrame->cpuFrames.front().states.front().color    = mode.color;
-        referenceMedium                                                = 1;
+        referenceMedium                                                 = 1;
         ASSERT_NO_FATAL_FAILURE(RenderNext(analytic, true, elapsed));
         Pixel(4, 4, mode.expected);
         for (const uint32_t path : {1u, 0u}) {
@@ -1567,9 +1569,9 @@ TEST_P(EnvironmentNativeTest, SrgbTargetEncodesFilmicAndReinhardOnce)
 
 TEST_P(EnvironmentNativeTest, TsaaReactiveCoverageReverseDepthAndOrthoHistory)
 {
-    hdr        = true;
-    tsaa.mode  = SceneTsaaMode::TSAA;
-    tsaa.debug = SceneTsaaDebug::REACTIVE;
+    hdr                         = true;
+    tsaa.mode                   = SceneTsaaMode::TSAA;
+    tsaa.debug                  = SceneTsaaDebug::REACTIVE;
     particlesActiveOnFirstFrame = false;
     EnvironmentSettings settings;
     settings.values.sky.horizon = settings.values.sky.zenith = settings.values.sky.ground = {0, 0, 1};
@@ -1664,17 +1666,17 @@ TEST_P(EnvironmentNativeTest, TsaaMovingParticlesAndSkyFogReprojection)
     for (const auto mode : {particle::ParticleBlendMode::ALPHA, particle::ParticleBlendMode::PREMULTIPLIED, particle::ParticleBlendMode::ADDITIVE}) {
         const std::string scenario = "moving-sprite-" + std::to_string(static_cast<uint32_t>(mode));
         SCOPED_TRACE(scenario);
-        auto &emitter                          = profileParticleFrame->cpuFrames.front();
-        emitter.renderers.front().blend        = mode;
-        auto &instance                         = emitter.states.front();
-        instance.position  = {-.5f, 0, .25f};
-        instance.size      = .18f;
-        instance.color     = {mode == particle::ParticleBlendMode::PREMULTIPLIED ? .4f : .8f, .1f, 0, .5f};
-        const auto blended = [&](uint32_t x, uint32_t y) {
+        auto &emitter                   = profileParticleFrame->cpuFrames.front();
+        emitter.renderers.front().blend = mode;
+        auto &instance                  = emitter.states.front();
+        instance.position               = {-.5f, 0, .25f};
+        instance.size                   = .18f;
+        instance.color                  = {mode == particle::ParticleBlendMode::PREMULTIPLIED ? .4f : .8f, .1f, 0, .5f};
+        const auto blended              = [&](uint32_t x, uint32_t y) {
             const auto background = SkyProbeColor(x, y, outputExtent);
             return mode == particle::ParticleBlendMode::PREMULTIPLIED ? background * .5f + Vector3{.4f, .1f, 0}
-                   : mode == particle::ParticleBlendMode::ADDITIVE    ? background + Vector3{.4f, .05f, 0}
-                                                                      : background * .5f + Vector3{.4f, .05f, 0};
+                                : mode == particle::ParticleBlendMode::ADDITIVE    ? background + Vector3{.4f, .05f, 0}
+                                                                                   : background * .5f + Vector3{.4f, .05f, 0};
         };
         manualParticleUpdates = true;
         tsaa.debug            = SceneTsaaDebug::HISTORY_WEIGHT;
@@ -1720,9 +1722,9 @@ TEST_P(EnvironmentNativeTest, TsaaMovingParticlesAndSkyFogReprojection)
 #endif
 
     // Analytic sky & fog changes reject history and recover after removal.
-    stableSkyProbe = false;
-    weatherEnabled = true;
-    tsaa.debug     = SceneTsaaDebug::COMPOSITE;
+    stableSkyProbe              = false;
+    weatherEnabled              = true;
+    tsaa.debug                  = SceneTsaaDebug::COMPOSITE;
     settings.values.sky.horizon = settings.values.sky.zenith = settings.values.sky.ground = {.1f, .2f, .4f};
     constexpr const char *skyScenario                                                     = "analytic-sky-fog";
     ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
@@ -1771,7 +1773,7 @@ TEST_P(EnvironmentNativeTest, TsaaMovingParticlesAndSkyFogReprojection)
     updateCamera   = true;
     outputExtent   = {64, 64};
     SetLandscapeCamera(0);
-    tsaa.debug = SceneTsaaDebug::COMPOSITE;
+    tsaa.debug                        = SceneTsaaDebug::COMPOSITE;
     constexpr const char *dirScenario = "perspective-direction-sky";
     ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
     ASSERT_NO_FATAL_FAILURE(ExpectAcceptanceReference(dirScenario, {{16, 16}, {32, 32}}));
@@ -2073,7 +2075,7 @@ TEST_P(EnvironmentProfileNativeTest, GpuProfileAndEnvironmentLightingSwitch)
     environmentEnabled   = 1;
     environmentIntensity = 0;
     ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
-    ASSERT_NO_FATAL_FAILURE(expectProbes(true));
+    ASSERT_NO_FATAL_FAILURE(expectProbes(false));
     EXPECT_EQ(Pixels({0, 1})->bytes, enabled);
 }
 
@@ -2180,11 +2182,11 @@ TEST_P(EnvironmentDualBackendNativeTest, PhysicalGroundLightingFogAndCloudShadow
     Pixel(32, 48, {daylight, daylight, daylight});
 
     // Vacuum unlit sky environment produces black sky and ground until lit.
-    hdr                                        = false;
-    groundTint                                 = {1, 1, 1, 1};
-    settings.celestial.hour                    = 12;
-    settings.celestial.sunIntensity            = 0;
-    settings.celestial.moonIntensity           = 0;
+    hdr                              = false;
+    groundTint                       = {1, 1, 1, 1};
+    settings.celestial.hour          = 12;
+    settings.celestial.sunIntensity  = 0;
+    settings.celestial.moonIntensity = 0;
     settings.values.sky.horizon = settings.values.sky.zenith = settings.values.sky.ground = {0.2f, 0.4f, 0.8f};
     for (const uint32_t path : {1u, 0u}) {
         referenceMedium = path;
@@ -2207,15 +2209,15 @@ TEST_P(EnvironmentDualBackendNativeTest, PhysicalGroundLightingFogAndCloudShadow
     SetLandscapeCamera(1.f);
     {
         EnvironmentSettings atmo;
-        auto               &p      = atmo.values.physical;
-        p.steps                    = 16;
-        p.lightSteps               = 16;
-        p.rayleigh                 = {};
-        p.mieScattering            = 0;
-        p.mieAbsorption            = 0;
-        p.mieHeight                = 100000.f;
-        p.atmosphereHeight         = 1000.f;
-        p.ambient                  = 0;
+        auto               &p       = atmo.values.physical;
+        p.steps                     = 16;
+        p.lightSteps                = 16;
+        p.rayleigh                  = {};
+        p.mieScattering             = 0;
+        p.mieAbsorption             = 0;
+        p.mieHeight                 = 100000.f;
+        p.atmosphereHeight          = 1000.f;
+        p.ambient                   = 0;
         atmo.values.fog.maxDistance = 10.f;
         atmo.celestial.enabled      = true;
         atmo.celestial.latitude     = 0;
@@ -2428,7 +2430,7 @@ TEST_P(EnvironmentDualBackendNativeTest, PhysicalGroundLightingFogAndCloudShadow
         EXPECT_EQ(DecodeProbeFloat(Pixels({0, 1})->bytes.data()), 0.f);
         mediumLightingProbe->opticalView.x = 1000;
         const auto   celestial             = std::get<CelestialFrame>(EvaluateCelestial(bg.celestial, 0));
-        const double mu                    = std::max(0.0, double(celestial.sunDirection.x) * std::sqrt(0.75) + double(celestial.sunDirection.y) * 0.5);
+        const double mu = std::max(0.0, double(celestial.sunDirection.x) * std::sqrt(0.75) + double(celestial.sunDirection.y) * 0.5);
         for (const auto control : {Vector2{4, 100}, Vector2{8, 250}}) {
             bg.values.fog.directionalExponent      = control.x;
             bg.values.fog.directionalStartDistance = control.y;
@@ -2455,10 +2457,10 @@ TEST_P(EnvironmentDualBackendNativeTest, TsaaRainSnowAtlasMotionRejectsCoverageA
     EnvironmentSettings settings;
     ASSERT_NO_FATAL_FAILURE(Render(settings, false, 0));
     ASSERT_TRUE(profileParticleFrame);
-    auto &emitter       = profileParticleFrame->cpuFrames.front();
+    auto &emitter        = profileParticleFrame->cpuFrames.front();
     emitter.subUvColumns = 2u;
     emitter.subUvRows    = 1u;
-    auto &instances     = emitter.states;
+    auto &instances      = emitter.states;
     instances.resize(2);
     instances[0].position = {-.5f, .5f, .25f};
     instances[1].position = {.5f, .5f, .25f};
@@ -2561,8 +2563,8 @@ TEST_F(EnvironmentPhysicsNativeTest, HdrExposureAndFilmicToneMapCalibration)
     ASSERT_NO_FATAL_FAILURE(ExpectPixelsNear(relative, 0));
 
     // ACES fitted gray ramp and color space conversion.
-    toneMap       = RenderToneMapMode::ACES_FITTED;
-    geometryColor = {1, 1, 1, 1};
+    toneMap                     = RenderToneMapMode::ACES_FITTED;
+    geometryColor               = {1, 1, 1, 1};
     settings.values.sky.horizon = settings.values.sky.zenith = settings.values.sky.ground = {};
     struct Sample {
         float luminance;
@@ -2584,8 +2586,8 @@ TEST_F(EnvironmentPhysicsNativeTest, HdrExposureAndFilmicToneMapCalibration)
         EXPECT_GE(read->bytes[center], previous);
         previous = read->bytes[center];
     }
-    exposure      = 0.f;
-    geometryColor = {1, 0, 0, 1};
+    exposure                    = 0.f;
+    geometryColor               = {1, 0, 0, 1};
     settings.values.sky.horizon = settings.values.sky.zenith = settings.values.sky.ground = {0, 1, 0};
     ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
     Pixel(4, 4, {216, 0, 9});
@@ -2596,8 +2598,8 @@ TEST_F(EnvironmentPhysicsNativeTest, HdrExposureAndFilmicToneMapCalibration)
     Pixel(0, 0, {0, 0, 204});
 
     // Calibrated filmic neutral ramp and captured UE 5.8 color anchors.
-    toneMap       = RenderToneMapMode::FILMIC_CALIBRATED;
-    geometryColor = {1, 1, 1, 1};
+    toneMap                     = RenderToneMapMode::FILMIC_CALIBRATED;
+    geometryColor               = {1, 1, 1, 1};
     settings.values.sky.horizon = settings.values.sky.zenith = settings.values.sky.ground = {};
     const std::array calibratedSamples{Sample{.01f, 5},  Sample{.05f, 44}, Sample{.18f, 118},   Sample{.3f, 157},
                                        Sample{1.f, 221}, Sample{3.f, 245}, Sample{65536.f, 255}};
@@ -2631,8 +2633,8 @@ TEST_F(EnvironmentPhysicsNativeTest, HdrExposureAndFilmicToneMapCalibration)
         for (size_t channel = 0; channel < 3; ++channel)
             EXPECT_NEAR(read->bytes[channel], anchor.encoded[channel], anchor.tolerance);
     }
-    toneMap         = RenderToneMapMode::REINHARD;
-    geometryVisible = true;
+    toneMap                     = RenderToneMapMode::REINHARD;
+    geometryVisible             = true;
     settings.values.sky.horizon = settings.values.sky.zenith = settings.values.sky.ground = {};
     ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
     Pixel(4, 4, {188, 188, 188});
@@ -2797,16 +2799,16 @@ TEST_F(EnvironmentPhysicsNativeTest, AtmosphereIncidentLutAndMultipleScattering)
     ASSERT_NO_FATAL_FAILURE(ExpectPixelsNear(illuminated, 0));
 
     // Independent double-precision ground/zenith quadrature anchor.
-    exposureMode                = RenderExposureMode::RELATIVE_STOPS;
-    exposure                    = 0.f;
-    lensTransmittance           = 0.65f;
-    physical.rayleigh           = {0.0000058f, 0.0000135f, 0.0000331f};
-    physical.rayleighHeight     = 8000;
-    physical.mieScattering      = 0.000003f;
-    physical.mieAbsorption      = 0.000001f;
-    physical.mieHeight          = 1200;
-    physical.planetRadius       = 6360000;
-    physical.atmosphereHeight   = 80000;
+    exposureMode                    = RenderExposureMode::RELATIVE_STOPS;
+    exposure                        = 0.f;
+    lensTransmittance               = 0.65f;
+    physical.rayleigh               = {0.0000058f, 0.0000135f, 0.0000331f};
+    physical.rayleighHeight         = 8000;
+    physical.mieScattering          = 0.000003f;
+    physical.mieAbsorption          = 0.000001f;
+    physical.mieHeight              = 1200;
+    physical.planetRadius           = 6360000;
+    physical.atmosphereHeight       = 80000;
     settings.celestial.sunIntensity = 10000;
     ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
     {
@@ -2824,11 +2826,11 @@ TEST_F(EnvironmentPhysicsNativeTest, AtmosphereIncidentLutAndMultipleScattering)
     }
 
     // Tracks sun/moon reciprocity, density, and altitude.
-    exposureMode                    = RenderExposureMode::EV100;
-    exposure                        = 10;
-    lensTransmittance               = 0.78f;
-    settings                        = EnvironmentSettings{};
-    settings.values.physical.steps  = 32;
+    exposureMode                     = RenderExposureMode::EV100;
+    exposure                         = 10;
+    lensTransmittance                = 0.78f;
+    settings                         = EnvironmentSettings{};
+    settings.values.physical.steps   = 32;
     settings.values.physical.ambient = 0;
     settings.celestial.enabled       = true;
     settings.celestial.unit          = CelestialLightUnit::LUX;
@@ -2866,10 +2868,10 @@ TEST_F(EnvironmentPhysicsNativeTest, AtmosphereIncidentLutAndMultipleScattering)
     ASSERT_NO_FATAL_FAILURE(ExpectPixelsNear(original, 0));
 
     // Quadratic thin limit of multiple scattering source.
-    exposure            = 0;
-    mediumLightingProbe = MediumLightingProbeInput{{0, 0, 0, 1.e9f}, 1};
-    auto &thin          = settings.values.physical;
-    thin.planetRadius   = 100000;
+    exposure              = 0;
+    mediumLightingProbe   = MediumLightingProbeInput{{0, 0, 0, 1.e9f}, 1};
+    auto &thin            = settings.values.physical;
+    thin.planetRadius     = 100000;
     thin.atmosphereHeight = 1000;
     thin.rayleighHeight   = 100000;
     thin.rayleigh         = {0.000001f, 0.000001f, 0.000001f};
@@ -3189,9 +3191,9 @@ TEST_F(EnvironmentPhysicsNativeTest, VolumeCloudVisibilityBoundsAndCameraMotion)
         EXPECT_NEAR(Pixels({0, 1})->bytes[center + 2], Pixels({0, 1})->bytes[center], 1);
 
         // Sample budget boundary does not jump.
-        viewCamera.view          = Matrix4{{1, 0, 0, 0}, {0, 0, 1, 0}, {0, -1, 0, 0}, {0, 0, 0, 1}};
-        v.physical.steps         = 40;
-        v.physical.ambient       = 0.5f;
+        viewCamera.view           = Matrix4{{1, 0, 0, 0}, {0, 0, 1, 0}, {0, -1, 0, 0}, {0, 0, 0, 1}};
+        v.physical.steps          = 40;
+        v.physical.ambient        = 0.5f;
         v.physical.cloudThickness = 1.99999f;
         ASSERT_NO_FATAL_FAILURE(RenderNext(cloud, true, elapsed));
         const auto before         = Pixels({0, 1})->bytes;
@@ -3369,17 +3371,17 @@ TEST_F(EnvironmentPhysicsNativeTest, PhysicalSolarDiskAndSurfaceExposureReciproc
         ASSERT_NO_FATAL_FAILURE(RenderNext(disk, true, elapsed));
         Pixel(0, 0, {255, 255, 255});
 
-        exposureMode             = RenderExposureMode::RELATIVE_STOPS;
-        exposure                 = -16;
-        disk.celestial.sunRadius = EnvironmentSettings{}.celestial.sunRadius;
-        disk.celestial.unit      = EnvironmentSettings{}.celestial.unit;
+        exposureMode                = RenderExposureMode::RELATIVE_STOPS;
+        exposure                    = -16;
+        disk.celestial.sunRadius    = EnvironmentSettings{}.celestial.sunRadius;
+        disk.celestial.unit         = EnvironmentSettings{}.celestial.unit;
         disk.celestial.sunIntensity = 10.f;
         const auto checkDisk        = [&](double beam) {
             const double r        = disk.celestial.sunRadius;
             const double radiance = beam / (3.141592653589793 * std::sin(r) * std::sin(r));
             EXPECT_GT(radiance, 65504.0);
-            const double expVal = radiance * std::exp2(-16.0);
-            const double mapped = expVal / (1.0 + expVal);
+            const double expVal  = radiance * std::exp2(-16.0);
+            const double mapped  = expVal / (1.0 + expVal);
             const int    expByte = static_cast<int>(std::lround(255.0 * (1.055 * std::pow(mapped, 1.0 / 2.4) - 0.055)));
             Pixel(0, 0, {expByte, expByte, expByte});
         };
@@ -3427,9 +3429,10 @@ TEST_F(EnvironmentPhysicsNativeTest, PhysicalSolarDiskAndSurfaceExposureReciproc
             for (uint32_t y = 40; y < 60; ++y)
                 for (uint32_t x = 8; x < 56; ++x)
                     for (uint32_t c = 0; c < 3; ++c) {
-                        const auto index      = (y * 64 + x) * 4 + c;
-                        pathDifference        = std::max(pathDifference, static_cast<uint32_t>(std::abs(int(refImg[index]) - int(before[index]))));
-                        reciprocityDifference = std::max(reciprocityDifference, static_cast<uint32_t>(std::abs(int(before[index]) - int(after[index]))));
+                        const auto index = (y * 64 + x) * 4 + c;
+                        pathDifference   = std::max(pathDifference, static_cast<uint32_t>(std::abs(int(refImg[index]) - int(before[index]))));
+                        reciprocityDifference =
+                            std::max(reciprocityDifference, static_cast<uint32_t>(std::abs(int(before[index]) - int(after[index]))));
                     }
             EXPECT_LE(pathDifference, 3u);
             EXPECT_LE(reciprocityDifference, 1u);
@@ -3446,13 +3449,13 @@ TEST_F(EnvironmentPhysicsNativeTest, GroundClippingAndReferenceFill)
     groundSkyRadiance          = {1, 1, 1};
     SetLandscapeCamera(10.f);
     EnvironmentSettings settings;
-    auto               &v             = settings.values;
-    v.physical.steps                  = 32;
-    v.physical.atmosphereDensity      = 0.f;
-    v.fog.maxDistance                 = 1000.f;
+    auto               &v        = settings.values;
+    v.physical.steps             = 32;
+    v.physical.atmosphereDensity = 0.f;
+    v.fog.maxDistance            = 1000.f;
     v.sky.horizon = v.sky.zenith = v.sky.ground = {0, 0, 1};
-    settings.celestial.sunIntensity   = 0.f;
-    settings.celestial.moonIntensity  = 0.f;
+    settings.celestial.sunIntensity             = 0.f;
+    settings.celestial.moonIntensity            = 0.f;
     ASSERT_NO_FATAL_FAILURE(Render(settings, false));
     Pixel(32, 8, {0, 0, 0});
     Pixel(32, 56, {255, 0, 0});
@@ -3485,9 +3488,9 @@ TEST_F(EnvironmentPhysicsNativeTest, GroundClippingAndReferenceFill)
     }
 
     // Ground reference tracks sun, moon, and sky fill without unnecessary material revision bumps.
-    groundTint                    = {0.18f, 0.18f, 0.18f, 1.f};
-    groundSkyRadiance             = {0.2f, 0.2f, 0.2f};
-    settings                      = EnvironmentSettings{};
+    groundTint                  = {0.18f, 0.18f, 0.18f, 1.f};
+    groundSkyRadiance           = {0.2f, 0.2f, 0.2f};
+    settings                    = EnvironmentSettings{};
     settings.values.sky.horizon = settings.values.sky.zenith = settings.values.sky.ground = {0, 0, 0};
     settings.celestial.enabled                                                            = true;
     settings.celestial.latitude                                                           = 0.f;

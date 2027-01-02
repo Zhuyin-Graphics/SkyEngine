@@ -17,6 +17,7 @@
     F(T, FLOAT4, facingAxis)                                                                                                                         \
     F(T, FLOAT4, softParams)                                                                                                                         \
     F(T, FLOAT4, projParams)                                                                                                                         \
+    F(T, FLOAT4, exposure)                                                                                                                           \
     A(T, FLOAT4, volume, ::sky::aurora::SCENE_MEDIUM_VECTOR_COUNT)
 
 #define AURORA_PARTICLE_SPRITE_RESOURCES(R)                                                                                                          \

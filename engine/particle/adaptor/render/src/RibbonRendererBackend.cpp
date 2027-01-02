@@ -15,15 +15,13 @@ namespace sky::particle {
     namespace {
         Vector3 TransformPoint(const Matrix4 &m, const Vector3 &p) noexcept
         {
-            return {m.v[0] * p.x + m.v[4] * p.y + m.v[8] * p.z + m.v[12],
-                    m.v[1] * p.x + m.v[5] * p.y + m.v[9] * p.z + m.v[13],
+            return {m.v[0] * p.x + m.v[4] * p.y + m.v[8] * p.z + m.v[12], m.v[1] * p.x + m.v[5] * p.y + m.v[9] * p.z + m.v[13],
                     m.v[2] * p.x + m.v[6] * p.y + m.v[10] * p.z + m.v[14]};
         }
 
         Vector3 TransformDir(const Matrix4 &m, const Vector3 &d) noexcept
         {
-            return {m.v[0] * d.x + m.v[4] * d.y + m.v[8] * d.z,
-                    m.v[1] * d.x + m.v[5] * d.y + m.v[9] * d.z,
+            return {m.v[0] * d.x + m.v[4] * d.y + m.v[8] * d.z, m.v[1] * d.x + m.v[5] * d.y + m.v[9] * d.z,
                     m.v[2] * d.x + m.v[6] * d.y + m.v[10] * d.z};
         }
 
@@ -38,9 +36,8 @@ namespace sky::particle {
         }
     } // namespace
 
-    aurora::FrameOperationResult RibbonRendererBackend::Prepare(aurora::FrameFeaturePrepareContext &context,
-                                                                const aurora::ShaderResources      &files,
-                                                                bool                                needReactive)
+    aurora::FrameOperationResult
+    RibbonRendererBackend::Prepare(aurora::FrameFeaturePrepareContext &context, const aurora::ShaderResources &files, bool needReactive)
     {
         ++frameCounter;
         std::erase_if(emitterTrails, [&](const auto &kv) { return frameCounter - kv.second.lastSeenFrame > 180u; });
@@ -49,20 +46,21 @@ namespace sky::particle {
                                       needReactive, ribbonShader, reactiveShader);
     }
 
-    aurora::FrameOperationResult RibbonRendererBackend::EncodeDraw(aurora::FrameGraphBuildContext        &context,
-                                                                   const aurora::SceneStageViewContext   &stage,
-                                                                   const aurora::FrameExtensionPayload   &payload,
-                                                                   const ParticleRenderDataBinding       &binding,
-                                                                   const ParticleDecodedRenderer         &renderer,
-                                                                   aurora::FrameRasterPass               &colorPass,
-                                                                   aurora::FrameRasterPass               &reactivePass)
+    aurora::FrameOperationResult RibbonRendererBackend::EncodeDraw(aurora::FrameGraphBuildContext      &context,
+                                                                   const aurora::SceneStageViewContext &stage,
+                                                                   const aurora::FrameExtensionPayload &payload,
+                                                                   const ParticleRenderDataBinding     &binding,
+                                                                   const ParticleDecodedRenderer       &renderer,
+                                                                   aurora::FrameRasterPass             &colorPass,
+                                                                   aurora::FrameRasterPass             &reactivePass)
     {
         if (!ribbonShader.IsValid() || (stage.temporalResponse.graph && !reactiveShader.IsValid()))
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Particle ribbon shader is not prepared"};
         if (renderer.textureResourceIndex >= payload.resources.size())
             return aurora::FrameOperationComplete{};
 
-        const bool hasGpuRibbon = (renderer.rendererIndex < binding.gpuRibbonDraws.size() && binding.gpuRibbonDraws[renderer.rendererIndex].has_value());
+        const bool hasGpuRibbon =
+            (renderer.rendererIndex < binding.gpuRibbonDraws.size() && binding.gpuRibbonDraws[renderer.rendererIndex].has_value());
         if (!hasGpuRibbon && binding.cpuStates.empty())
             return aurora::FrameOperationComplete{};
 
@@ -125,9 +123,9 @@ namespace sky::particle {
             const float    invTileLen    = 1.f / uvTileLen;
             const bool     isLocal       = (binding.simSpace == ParticleSimSpace::LOCAL);
 
-            auto      &trailState   = emitterTrails[{binding.instanceId, renderer.rendererIndex}];
-            const bool shouldUpdate = (binding.worldRevision == 0u) ? (trailState.lastSeenFrame != frameCounter)
-                                                                    : (trailState.lastRevision != binding.worldRevision);
+            auto      &trailState = emitterTrails[{binding.instanceId, renderer.rendererIndex}];
+            const bool shouldUpdate =
+                (binding.worldRevision == 0u) ? (trailState.lastSeenFrame != frameCounter) : (trailState.lastRevision != binding.worldRevision);
             trailState.lastSeenFrame = frameCounter;
 
             // Update trajectory ring buffers at most once per world revision so multi-viewport renders stay identical.
@@ -189,9 +187,9 @@ namespace sky::particle {
                 }
                 arcDist[n - 1u] = 0.f;
                 for (size_t k = n - 1u; k > 0u; --k) {
-                    const Vector3 &a = track.points[k - 1u].position;
-                    const Vector3 &b = track.points[k].position;
-                    const float dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+                    const Vector3 &a  = track.points[k - 1u].position;
+                    const Vector3 &b  = track.points[k].position;
+                    const float    dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
                     arcDist[k - 1u] = arcDist[k] + std::sqrt(dx * dx + dy * dy + dz * dz);
                 }
 
@@ -225,10 +223,10 @@ namespace sky::particle {
                     segmentScratch.push_back({pB.position.x, pB.position.y, pB.position.z, hwB});
                     segmentScratch.push_back({tangents[i].x, tangents[i].y, tangents[i].z, uA});
                     segmentScratch.push_back({tangents[i + 1u].x, tangents[i + 1u].y, tangents[i + 1u].z, uB});
-                    segmentScratch.push_back(
-                        {pA.color.r * fadeA * emissiveScale, pA.color.g * fadeA * emissiveScale, pA.color.b * fadeA * emissiveScale, pA.color.a * fadeA});
-                    segmentScratch.push_back(
-                        {pB.color.r * fadeB * emissiveScale, pB.color.g * fadeB * emissiveScale, pB.color.b * fadeB * emissiveScale, pB.color.a * fadeB});
+                    segmentScratch.push_back({pA.color.r * fadeA * emissiveScale, pA.color.g * fadeA * emissiveScale,
+                                              pA.color.b * fadeA * emissiveScale, pA.color.a * fadeA});
+                    segmentScratch.push_back({pB.color.r * fadeB * emissiveScale, pB.color.g * fadeB * emissiveScale,
+                                              pB.color.b * fadeB * emissiveScale, pB.color.a * fadeB});
                 }
             }
 
@@ -256,12 +254,15 @@ namespace sky::particle {
         const auto  fog            = (bb && bb->medium) ? *bb->medium : aurora::SceneHeightFog{};
         const auto  mediumLighting = bb ? bb->mediumLighting : aurora::SceneMediumLightingResources{};
         params.medium              = {fog.extinction, fog.baseHeight, 1.f / fog.scaleHeight, fog.maxDistance};
-        params.mediumColor  = {fog.color.x, fog.color.y, fog.color.z,
-                               renderer.blend == ParticleBlendMode::ALPHA ? 0.f
-                               : renderer.blend == ParticleBlendMode::PREMULTIPLIED ? 1.f
-                                                                                    : 2.f};
-        params.ribbonParams = {faceCamera ? 1.f : 0.f, 0.f, 0.f, 0.f};
-        const auto volume   = aurora::PackSceneMedium(fog);
+        params.mediumColor         = {fog.color.x, fog.color.y, fog.color.z,
+                              renderer.blend == ParticleBlendMode::ALPHA           ? 0.f
+                                      : renderer.blend == ParticleBlendMode::PREMULTIPLIED ? 1.f
+                                                                                           : 2.f};
+        params.ribbonParams        = {faceCamera ? 1.f : 0.f, 0.f, 0.f, 0.f};
+        const float preExp         = bb ? bb->frameExposure.preExposure : stage.preExposure;
+        const float invPreExp      = bb ? bb->frameExposure.invPreExposure : stage.invPreExposure;
+        params.exposure            = {preExp, invPreExp, 0.f, 0.f};
+        const auto volume          = aurora::PackSceneMedium(fog);
         std::copy(volume.begin(), volume.end(), params.volume);
 
         aurora::PassResourceBindings bindings(shared::GetParticleRibbonPassReflection());
@@ -279,8 +280,7 @@ namespace sky::particle {
         if (const auto r = bindings.Image(shared::ParticleRibbonPassBindings::gRibbonCloudOpticalDepth, mediumLighting.cloudOpticalDepth);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
-        if (const auto r =
-                bindings.Image(shared::ParticleRibbonPassBindings::gRibbonMultipleScattering, mediumLighting.atmosphereIncident, {}, true);
+        if (const auto r = bindings.Image(shared::ParticleRibbonPassBindings::gRibbonMultipleScattering, mediumLighting.atmosphereIncident, {}, true);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
         if (const auto r = bindings.Image(shared::ParticleRibbonPassBindings::gRibbonCloudScattering, mediumLighting.cloudScattering, {}, true);

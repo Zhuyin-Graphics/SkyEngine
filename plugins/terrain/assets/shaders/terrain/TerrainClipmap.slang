@@ -344,7 +344,8 @@ float4 FSMain(VSOut input) : SV_Target
         color           = lerp(color, gTerrain.mediumColor.rgb, saturate(fogFactor));
     }
 
-    return float4(max(color, float3(0.0, 0.0, 0.0)), 1.0);
+    float preExp = gTerrain.exposure.x > 0.0 ? gTerrain.exposure.x : 1.0;
+    return float4(min(max(color * preExp, float3(0.0, 0.0, 0.0)), float3(65000.0, 65000.0, 65000.0)), 1.0);
 }
 
 void FSDepth(VSOut input)

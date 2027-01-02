@@ -90,9 +90,9 @@ namespace sky::aurora {
     FrameExtensionPayload SceneDecalInput(Name feature, ViewportId output, std::span<const SceneDecalDesc> decals)
     {
         FrameExtensionPayload result;
-        result.feature  = feature;
-        result.outputs  = {output};
-        auto snap       = std::make_shared<SceneDecalSnapshot>();
+        result.feature = feature;
+        result.outputs = {output};
+        auto snap      = std::make_shared<SceneDecalSnapshot>();
         snap->decals.assign(decals.begin(), decals.end());
         result.snapshot = std::move(snap);
         return result;
@@ -121,8 +121,7 @@ namespace sky::aurora {
         return {};
     }
 
-    std::variant<FrameError, std::vector<SceneDecalDesc>>
-    ReadSceneDecalInput(const FrameGraphBuildContext &context, Name feature, ViewportId output)
+    std::variant<FrameError, std::vector<SceneDecalDesc>> ReadSceneDecalInput(const FrameGraphBuildContext &context, Name feature, ViewportId output)
     {
         std::vector<SceneDecalDesc> result;
         bool                        found = false;
@@ -170,7 +169,8 @@ namespace sky::aurora {
                                                     Extent2D                        extent,
                                                     const Matrix4                  &viewProjection,
                                                     RenderDepthMode                 depthMode,
-                                                    std::span<const SceneDecalDesc> decals)
+                                                    std::span<const SceneDecalDesc> decals,
+                                                    float                           preExposure)
     {
         if (decals.empty()) {
             return FrameOperationComplete{};
@@ -190,9 +190,7 @@ namespace sky::aurora {
         for (size_t i = 0; i < decals.size(); ++i) {
             order[i] = i;
         }
-        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-            return decals[a].sortOrder < decals[b].sortOrder;
-        });
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return decals[a].sortOrder < decals[b].sortOrder; });
 
         FrameRasterPass pass;
         pass.color        = colorTarget;
@@ -226,8 +224,11 @@ namespace sky::aurora {
             params.worldToDecal          = worldToDecal;
             params.baseColor             = decal.baseColor;
             params.surface               = decal.surface;
+            const float safePreExp       = (std::isfinite(preExposure) && preExposure > 0.f) ? preExposure : 1.f;
+            const float safeInvPreExp    = 1.f / safePreExp;
             params.control               = {reverseZ ? 1.f : 0.f, static_cast<float>(extent.width), static_cast<float>(extent.height),
-                                            static_cast<float>(static_cast<uint32_t>(decal.pattern))};
+                              static_cast<float>(static_cast<uint32_t>(decal.pattern))};
+            params.exposure              = {safePreExp, safeInvPreExp, 0.f, 0.f};
 
             PassResourceBindings bindings(shared::GetSceneDecalPassReflection());
             if (auto r = bindings.UniformData(shared::SceneDecalPassBindings::gSceneDecal, params); std::holds_alternative<FrameError>(r)) {

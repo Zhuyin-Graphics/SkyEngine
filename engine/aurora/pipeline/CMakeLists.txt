@@ -22,6 +22,7 @@ sky_add_library(TARGET Aurora.Pipeline.Static STATIC
 file(GLOB_RECURSE TEST_FILES test/*)
 set(GPU_TEST_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/test/ResourceTiersTest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/PipelinePreExposureHdrGpuBlindTest.cpp
 )
 list(REMOVE_ITEM TEST_FILES ${GPU_TEST_FILES})
 

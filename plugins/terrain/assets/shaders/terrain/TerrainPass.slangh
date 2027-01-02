@@ -1,5 +1,5 @@
 // Generated from terrain/TerrainPass.h; do not edit.
-// Inputs: d447f4309e46b88d18dce476de289a4bae27e0957a370c71f2616768d67efaa5; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+// Inputs: ddb55c49ab89ca65a81bb2e2cdb9706322faed0b19156b248cb8236a21138e14; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES
@@ -22,6 +22,7 @@ struct TerrainPassParams
     [AuroraField("sunColor")] float4 sunColor;
     [AuroraField("medium")] float4 medium;
     [AuroraField("mediumColor")] float4 mediumColor;
+    [AuroraField("exposure")] float4 exposure;
     [AuroraField("layerColors")] float4 layerColors[4];
 };
 [AuroraResource(1, 0, "terrain/TerrainPass.h")]

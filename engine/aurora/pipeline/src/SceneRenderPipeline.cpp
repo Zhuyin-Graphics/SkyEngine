@@ -33,13 +33,14 @@ namespace sky::aurora {
             return payload.feature == feature && std::ranges::find(payload.outputs, output) != payload.outputs.end();
         }
 
-        std::optional<RendererError> ValidateViewSettingsPayload(const FrameExtensionPayload &payload,
-                                                                 SceneViewSettings           &outSettings,
-                                                                 SceneEnvironmentInputs      &outEnvironment)
+        std::optional<RendererError>
+        ValidateViewSettingsPayload(const FrameExtensionPayload &payload, SceneViewSettings &outSettings, SceneEnvironmentInputs &outEnvironment)
         {
             const auto *snap = CastExtensionSnapshot<SceneViewSnapshot>(payload.snapshot);
-            if (!snap || !payload.bytes.empty() || payload.outputs.size() != 1 || !payload.outputs.front().IsValid() || payload.resources.size() > 3) {
-                return RendererError{.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Scene view settings require a typed snapshot and one output"};
+            if (!snap || !payload.bytes.empty() || payload.outputs.size() != 1 || !payload.outputs.front().IsValid() ||
+                payload.resources.size() > 3) {
+                return RendererError{.code    = RendererErrorCode::INVALID_ARGUMENT,
+                                     .message = "Scene view settings require a typed snapshot and one output"};
             }
             std::vector<RenderResourceKey> expectedResources;
             expectedResources.reserve(snap->environment.size());
@@ -142,7 +143,8 @@ namespace sky::aurora {
                 if ((pass.depth && pass.depth->resolve && IsSceneAttachment(pass.depth->resolve->image)) ||
                     (readOnly && pass.depth && IsSceneAttachment(pass.depth->image)))
                     return InvalidAttachmentWrite();
-                if (pass.depth && depth.graph != 0 && pass.depth->image == depth && (pass.depth->load != LoadOp::LOAD || pass.depth->store != StoreOp::STORE))
+                if (pass.depth && depth.graph != 0 && pass.depth->image == depth &&
+                    (pass.depth->load != LoadOp::LOAD || pass.depth->store != StoreOp::STORE))
                     return InvalidAttachmentWrite();
                 return {};
             }
@@ -318,22 +320,23 @@ namespace sky::aurora {
                 drawBindings.BeginView(context.GetInputs().slot, context.GetGraphId() ? context.GetGraphId() : target->color.graph);
 
                 SceneBlackboard bb{};
-                bb.target               = *target;
-                bb.extent               = target->output.extent;
-                bb.color                = target->color;
-                bb.reverseDepth         = view.view.depthMode == RenderDepthMode::REVERSE;
+                bb.target       = *target;
+                bb.extent       = target->output.extent;
+                bb.color        = target->color;
+                bb.reverseDepth = view.view.depthMode == RenderDepthMode::REVERSE;
                 // Skip desktop depth prepass only on TBDR hardware with memoryless transient attachments.
-                bb.tbdrSkipDepthPrepass = context.GetBackendCapabilities().supportsMemoryless;
-                bb.sceneToLogical       = RenderIdentityMatrix();
-                bb.sceneToLogical.v[5]  = -1.f;
-                bb.stableProjection     = view.view.projection;
-                bb.jitteredProjection   = view.view.projection;
-                bb.stableViewProjection = target->logicalToClip * bb.sceneToLogical * view.view.projection * view.view.view;
+                bb.tbdrSkipDepthPrepass   = context.GetBackendCapabilities().supportsMemoryless;
+                bb.sceneToLogical         = RenderIdentityMatrix();
+                bb.sceneToLogical.v[5]    = -1.f;
+                bb.stableProjection       = view.view.projection;
+                bb.jitteredProjection     = view.view.projection;
+                bb.stableViewProjection   = target->logicalToClip * bb.sceneToLogical * view.view.projection * view.view.view;
                 bb.jitteredViewProjection = bb.stableViewProjection;
-                bb.cameraPosition       = {view.view.cameraPosition.x, view.view.cameraPosition.y, view.view.cameraPosition.z, 1.f};
+                bb.cameraPosition         = {view.view.cameraPosition.x, view.view.cameraPosition.y, view.view.cameraPosition.z, 1.f};
 
                 if (auto r = ReadSceneMedium(context, view, bb.medium); std::holds_alternative<FrameError>(r))
                     return r;
+                bb.sceneMediumPassActive = bb.medium.has_value();
                 if (const auto error = ReadViewSettings(context.GetInputs(), view.view.output, bb.viewSettings, bb.environmentImages))
                     return *error;
 
@@ -344,8 +347,9 @@ namespace sky::aurora {
                         bb.medium->volume.steps != 0 && bb.viewSettings.atmosphereMultipleScattering != 0;
                     bb.medium->volume.cloudMultipleScattering = bb.viewSettings.cloudMultipleScattering != 0;
                     bb.medium->volume.groundAlbedo            = bb.viewSettings.groundAlbedo;
-                    bb.medium->volume.skyRadiance =
-                        bb.medium->volume.atmosphereMultipleScattering ? Vector3{} : EvaluateSceneSkyRadiance(*bb.medium, bb.medium->volume.lightingCacheOrigin);
+                    bb.medium->volume.skyRadiance             = bb.medium->volume.atmosphereMultipleScattering
+                                                                    ? Vector3{}
+                                                                    : EvaluateSceneSkyRadiance(*bb.medium, bb.medium->volume.lightingCacheOrigin);
                 }
                 bb.dynamicSky = bb.viewSettings.environmentEnabled && bb.medium && bb.medium->volume.steps && !bb.environmentImages[0] &&
                                 !bb.environmentImages[1];
@@ -391,20 +395,22 @@ namespace sky::aurora {
                 }
 
                 for (const auto &td : bb.transparentDraws) {
-                    bb.transparentUsesSceneColor |= DrawBindingContext::ShaderDeclaresSlot(
-                        context, td.material.shader, shared::TransparentPassBindings::gSceneColor.set,
-                        shared::TransparentPassBindings::gSceneColor.binding);
-                    bb.transparentUsesSceneDepth |= DrawBindingContext::ShaderDeclaresSlot(
-                        context, td.material.shader, shared::TransparentPassBindings::gSceneDepth.set,
-                        shared::TransparentPassBindings::gSceneDepth.binding);
+                    bb.transparentUsesSceneColor |=
+                        DrawBindingContext::ShaderDeclaresSlot(context, td.material.shader, shared::TransparentPassBindings::gSceneColor.set,
+                                                               shared::TransparentPassBindings::gSceneColor.binding);
+                    bb.transparentUsesSceneDepth |=
+                        DrawBindingContext::ShaderDeclaresSlot(context, td.material.shader, shared::TransparentPassBindings::gSceneDepth.set,
+                                                               shared::TransparentPassBindings::gSceneDepth.binding);
                     bb.transparentUsesDepthAttachment |= td.material.renderState.depth.test || td.material.renderState.depth.write;
                     bb.transparentWritesDepth |= td.material.renderState.depth.write;
                 }
                 const bool transparentNeedsDepth = bb.transparentUsesDepthAttachment || bb.transparentUsesSceneDepth;
 
                 const bool temporal = bb.viewSettings.tsaa.mode == SceneTsaaMode::TSAA;
-                bb.fullPrecision    = bb.viewSettings.exposureMode == RenderExposureMode::EV100 || (bb.medium && bb.medium->volume.steps != 0);
-                bb.hdrFormat        = bb.fullPrecision ? PixelFormat::RGBA32_SFLOAT : PixelFormat::RGBA16_SFLOAT;
+                bb.hdrFormat        = PixelFormat::RGBA16_SFLOAT;
+                bb.hdr = (bb.viewSettings.hdr != 0u) && (temporal || !bb.opaqueDraws.empty() || !bb.transparentDraws.empty() || !bb.decals.empty() ||
+                                                         bb.postSettings.AnyEnabled() || HasSceneExtensions(context, view.view.output, false));
+                bb.frameExposure = ComputeSceneFrameExposure(bb.viewSettings, bb.hdr);
 
                 std::optional<SceneTsaaRenderer::Session> temporalSession;
                 std::vector<PipelineSceneDraw>            temporalDraws;
@@ -420,6 +426,9 @@ namespace sky::aurora {
                 } else {
                     tsaaStage.Disable(context.GetInputs().prepared->packetSequence, view.id);
                 }
+                const float prevPreExposure = temporalSession ? temporalSession->params.exposure.y : bb.frameExposure.preExposure;
+                drawBindings.SetFrameExposure(bb.frameExposure.preExposure, bb.frameExposure.invPreExposure, prevPreExposure,
+                                              bb.frameExposure.residualExposureLog2);
 
                 DrawBindingContext::MotionLookupFn motionLookup;
                 if (temporalSession) {
@@ -435,12 +444,8 @@ namespace sky::aurora {
                 drawBindings.SyncDrawAuxOffsets(bb.selectedDraws);
                 drawBindings.SyncDrawAuxOffsets(temporalDraws);
 
-                bb.hdr = (bb.viewSettings.hdr != 0u) &&
-                         (temporal || !bb.opaqueDraws.empty() || !bb.transparentDraws.empty() || !bb.decals.empty() || bb.postSettings.AnyEnabled() ||
-                          HasSceneExtensions(context, view.view.output, false));
                 if (bb.transparentUsesSceneColor && !bb.hdr) {
-                    return FrameError{.code    = FrameErrorCode::UNSUPPORTED,
-                                      .message = "Refractive transparent materials require HDR scene rendering"};
+                    return FrameError{.code = FrameErrorCode::UNSUPPORTED, .message = "Refractive transparent materials require HDR scene rendering"};
                 }
                 if (bb.hdr) {
                     if (bb.target.exportRequested) {
@@ -473,7 +478,8 @@ namespace sky::aurora {
 
                 // Stage 2: SHADOW (Clustered lights, CSM shadow atlas, Sky IBL, and SHADOW stage contributors)
                 const auto isLitDraw = [&context](const PipelineSceneDraw &draw) {
-                    return DrawBindingContext::ShaderDeclaresSlot(context, draw.material.shader, shared::SceneLightingPassBindings::gSceneLighting.set,
+                    return DrawBindingContext::ShaderDeclaresSlot(context, draw.material.shader,
+                                                                  shared::SceneLightingPassBindings::gSceneLighting.set,
                                                                   shared::SceneLightingPassBindings::gSceneLighting.binding);
                 };
                 const bool hasShadowContributors       = HasStageContributor(context, view.view.output, RenderStage::SHADOW);
@@ -552,8 +558,7 @@ namespace sky::aurora {
                         }
                         if (activeForView) {
                             const auto response = entry.extension->GetTemporalResponse();
-                            bb.unknownTemporalResponse |=
-                                response != SceneTemporalResponse::STABLE && response != SceneTemporalResponse::REACTIVE;
+                            bb.unknownTemporalResponse |= response != SceneTemporalResponse::STABLE && response != SceneTemporalResponse::REACTIVE;
                         }
                     }
                 }
@@ -568,7 +573,8 @@ namespace sky::aurora {
                 // Stage 8 (TRANSPARENT) & Stage 9 (TEMPORAL_RESOLVE)
                 if (temporalSession) {
                     // Reactive transparent contributors (e.g. particles) write color + reactiveMask before TSAA resolve.
-                    if (const auto r = DispatchStageContributors(RenderStage::TRANSPARENT, context, activeView, bb, true, ContributorFilter::REACTIVE_ONLY);
+                    if (const auto r =
+                            DispatchStageContributors(RenderStage::TRANSPARENT, context, activeView, bb, true, ContributorFilter::REACTIVE_ONLY);
                         std::holds_alternative<FrameError>(r))
                         return r;
                     if (const auto r = MeasureSceneExtensions(context, activeView, bb); std::holds_alternative<FrameError>(r))
@@ -577,8 +583,7 @@ namespace sky::aurora {
                     const bool detachDisplayOutput =
                         runPostTsaaTransparent || HasStageContributor(context, view.view.output, RenderStage::TEMPORAL_RESOLVE) ||
                         HasStageContributor(context, view.view.output, RenderStage::TRANSPARENT, ContributorFilter::NON_REACTIVE_ONLY);
-                    if (const auto r = tsaaStage.Resolve(context, *temporalSession, bb, detachDisplayOutput);
-                        std::holds_alternative<FrameError>(r))
+                    if (const auto r = tsaaStage.Resolve(context, *temporalSession, bb, detachDisplayOutput); std::holds_alternative<FrameError>(r))
                         return r;
                     if (const auto r = DispatchStageContributors(RenderStage::TEMPORAL_RESOLVE, context, activeView, bb, true);
                         std::holds_alternative<FrameError>(r))
@@ -596,12 +601,13 @@ namespace sky::aurora {
                             std::holds_alternative<FrameError>(r))
                             return r;
                     }
-                    if (const auto r = DispatchStageContributors(RenderStage::TRANSPARENT, context, view, bb, true, ContributorFilter::NON_REACTIVE_ONLY);
+                    if (const auto r =
+                            DispatchStageContributors(RenderStage::TRANSPARENT, context, view, bb, true, ContributorFilter::NON_REACTIVE_ONLY);
                         std::holds_alternative<FrameError>(r))
                         return r;
                 } else {
-                    if (const auto r = transparentStage.Build(context, view, preparedInfo->backend, bb, drawBindings, bb.sceneDepth, lighting,
-                                                              environment, gi);
+                    if (const auto r =
+                            transparentStage.Build(context, view, preparedInfo->backend, bb, drawBindings, bb.sceneDepth, lighting, environment, gi);
                         std::holds_alternative<FrameError>(r))
                         return r;
                     if (const auto r = DispatchStageContributors(RenderStage::TRANSPARENT, context, view, bb, true);
@@ -613,8 +619,8 @@ namespace sky::aurora {
 
                 // Stage 10: POST_PROCESS (SSR with aligned stable depth -> Bloom -> ToneMap)
                 if (bb.hdr && bb.postSettings.ssr.enabled && temporalSession) {
-                    if (const auto r = opaqueStage.EnsureStableDepth(context, view, bb, drawBindings, pipelineValues, temporalDraws, lighting,
-                                                                     environment, gi);
+                    if (const auto r =
+                            opaqueStage.EnsureStableDepth(context, view, bb, drawBindings, pipelineValues, temporalDraws, lighting, environment, gi);
                         std::holds_alternative<FrameError>(r))
                         return r;
                 }
@@ -627,8 +633,8 @@ namespace sky::aurora {
 
                 // Stage 11: OVERLAY_AND_UI (Selection Highlight supporting static/skinned/instanced + Overlay contributors)
                 if (temporalSession && !bb.selectedDraws.empty()) {
-                    if (const auto r = opaqueStage.EnsureStableDepth(context, view, bb, drawBindings, pipelineValues, temporalDraws, lighting,
-                                                                     environment, gi);
+                    if (const auto r =
+                            opaqueStage.EnsureStableDepth(context, view, bb, drawBindings, pipelineValues, temporalDraws, lighting, environment, gi);
                         std::holds_alternative<FrameError>(r))
                         return r;
                 }
@@ -742,8 +748,7 @@ namespace sky::aurora {
                     if (!contributor || !HasStage(contributor->GetStageMask(), stage))
                         continue;
                     const bool isReactive = contributor->GetTemporalResponse() == SceneTemporalResponse::REACTIVE;
-                    if ((filter == ContributorFilter::REACTIVE_ONLY && !isReactive) ||
-                        (filter == ContributorFilter::NON_REACTIVE_ONLY && isReactive))
+                    if ((filter == ContributorFilter::REACTIVE_ONLY && !isReactive) || (filter == ContributorFilter::NON_REACTIVE_ONLY && isReactive))
                         continue;
                     for (const auto &payload : context.GetInputs().prepared->extensions)
                         if (MatchesViewExtension(payload, contributor->GetName(), output))
@@ -804,8 +809,7 @@ namespace sky::aurora {
                     if (!contributor || !HasStage(contributor->GetStageMask(), stage))
                         continue;
                     const bool isReactive = contributor->GetTemporalResponse() == SceneTemporalResponse::REACTIVE;
-                    if ((filter == ContributorFilter::REACTIVE_ONLY && !isReactive) ||
-                        (filter == ContributorFilter::NON_REACTIVE_ONLY && isReactive))
+                    if ((filter == ContributorFilter::REACTIVE_ONLY && !isReactive) || (filter == ContributorFilter::NON_REACTIVE_ONLY && isReactive))
                         continue;
                     bool dispatched = false;
                     for (const auto &payload : context.GetInputs().prepared->extensions) {
@@ -835,7 +839,15 @@ namespace sky::aurora {
 
             FrameOperationResult BuildLegacySceneExtensions(FrameGraphBuildContext &context, const PreparedViewData &view, SceneBlackboard &bb)
             {
-                const SceneRenderStageContext stage{view, bb.color, bb.sceneDepth, bb.extent, bb.reactiveMask, &bb};
+                const SceneRenderStageContext stage{view,
+                                                    bb.color,
+                                                    bb.sceneDepth,
+                                                    bb.extent,
+                                                    bb.reactiveMask,
+                                                    &bb,
+                                                    bb.frameExposure.preExposure,
+                                                    bb.frameExposure.invPreExposure,
+                                                    bb.sceneMediumPassActive};
                 SceneExtensionContext         declarations(context, bb.color, bb.sceneDepth, bb.reactiveMask);
                 for (const auto &entry : context.GetInputs().sceneExtensions) {
                     if (entry.scene != name || entry.extension->AsStageContributor() != nullptr)
@@ -857,7 +869,15 @@ namespace sky::aurora {
             {
                 if (!bb.hdr)
                     return FrameOperationComplete{};
-                const SceneRenderStageContext legacyStage{view, bb.color, bb.sceneDepth, bb.extent, bb.reactiveMask, &bb};
+                const SceneRenderStageContext legacyStage{view,
+                                                          bb.color,
+                                                          bb.sceneDepth,
+                                                          bb.extent,
+                                                          bb.reactiveMask,
+                                                          &bb,
+                                                          bb.frameExposure.preExposure,
+                                                          bb.frameExposure.invPreExposure,
+                                                          bb.sceneMediumPassActive};
                 const SceneStageViewContext   stageView = bb.MakeStageViewContext(view);
                 SceneExtensionContext         metering(context, bb.color, bb.sceneDepth, bb.reactiveMask, true);
                 for (const auto &entry : context.GetInputs().sceneExtensions) {
@@ -918,9 +938,9 @@ namespace sky::aurora {
                 return {};
             }
 
-            Name                      name;
-            ShaderResources           shaders;
-            SceneRenderPipelineConfig config;
+            Name                        name;
+            ShaderResources             shaders;
+            SceneRenderPipelineConfig   config;
             std::optional<RendererInfo> preparedInfo;
 
             DrawBindingContext     drawBindings;
@@ -941,8 +961,7 @@ namespace sky::aurora {
         };
     } // namespace
 
-    std::shared_ptr<IFrameGraphFeature>
-    CreateSceneRenderPipeline(Name name, ShaderResources shaders, const SceneRenderPipelineConfig &config)
+    std::shared_ptr<IFrameGraphFeature> CreateSceneRenderPipeline(Name name, ShaderResources shaders, const SceneRenderPipelineConfig &config)
     {
         return std::make_shared<SceneRenderPipelineImpl>(name, std::move(shaders), config);
     }

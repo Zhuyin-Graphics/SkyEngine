@@ -17,6 +17,7 @@
     F(T, FLOAT4, sunColor)                                                                                                                           \
     F(T, FLOAT4, medium)                                                                                                                             \
     F(T, FLOAT4, mediumColor)                                                                                                                        \
+    F(T, FLOAT4, exposure)                                                                                                                           \
     A(T, FLOAT4, layerColors, 4)
 
 #define AURORA_TERRAIN_CLIPMAP_RESOURCES(R)                                                                                                          \

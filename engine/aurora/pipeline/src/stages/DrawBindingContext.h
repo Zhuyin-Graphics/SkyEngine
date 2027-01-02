@@ -27,11 +27,11 @@ namespace sky::aurora {
     // Shared draw resolution, cross-frame Set-2 MaterialBindingCache, and single-upload Set-3 batch binding context.
     class DrawBindingContext {
     public:
-        using MotionLookupFn = std::function<ViewObjectMotionInfo(const PreparedObjectData &,
-                                                                  const std::shared_ptr<const RenderSkinningData> &,
-                                                                  const std::shared_ptr<const RenderInstanceData> &)>;
+        using MotionLookupFn = std::function<ViewObjectMotionInfo(
+            const PreparedObjectData &, const std::shared_ptr<const RenderSkinningData> &, const std::shared_ptr<const RenderInstanceData> &)>;
 
         void BeginView(BackendFrameSlot slot, uint64_t graphId);
+        void SetFrameExposure(float preExposure, float invPreExposure, float prevPreExposure, float residualExposureLog2) noexcept;
         void ClearPerFrameCaches();
         void Reset();
 
@@ -78,12 +78,10 @@ namespace sky::aurora {
                                                                               const ShaderVariant    *pipelineValues = nullptr);
 
         static RasterDraw MakeBaseRasterDraw(const PipelineSceneDraw &src);
-        static void FillDrawPushConstants(RasterDraw &draw, const ShaderReflection &reflection, const SceneDrawPushConstants &push) noexcept;
-        static bool ShaderDeclaresSlot(const FrameGraphBuildContext &context, ShaderHandle shader, uint32_t set, uint32_t binding) noexcept;
-        static bool AnyDrawUsesSlot(const FrameGraphBuildContext      &context,
-                                    std::span<const PipelineSceneDraw> draws,
-                                    uint32_t                           set,
-                                    uint32_t                           binding) noexcept;
+        static void       FillDrawPushConstants(RasterDraw &draw, const ShaderReflection &reflection, const SceneDrawPushConstants &push) noexcept;
+        static bool       ShaderDeclaresSlot(const FrameGraphBuildContext &context, ShaderHandle shader, uint32_t set, uint32_t binding) noexcept;
+        static bool
+        AnyDrawUsesSlot(const FrameGraphBuildContext &context, std::span<const PipelineSceneDraw> draws, uint32_t set, uint32_t binding) noexcept;
         static void OrientDepthForReverseZ(std::vector<RasterDraw> &draws, bool reverseDepth) noexcept;
 
         FrameOperationResult BindGlobal(FrameGraphBuildContext &context, PassResourceBindings &bindings, bool needsPointSampler);
@@ -121,20 +119,20 @@ namespace sky::aurora {
                                              std::vector<RasterDraw>           &draws);
 
     private:
-        FrameOperationResult ValidatePerDrawAuxContracts(const FrameGraphBuildContext &context,
-                                                         ShaderHandle                  shader,
-                                                         const PipelineSceneDraw      &src) const;
+        FrameOperationResult
+        ValidatePerDrawAuxContracts(const FrameGraphBuildContext &context, ShaderHandle shader, const PipelineSceneDraw &src) const;
 
-        BackendFrameSlot                                    cacheSlot{};
-        uint64_t                                            cacheGraph = 0;
-        MaterialBindingCache                                materialCache;
-        SceneDynamicBatchUploader                           batchUploader;
-        SceneDynamicBatchUploadResult                       viewBatchUpload;
-        bool                                                viewBatchFlushed = false;
-        std::vector<uint32_t>                               viewObjectAuxOffsets;
-        std::vector<uint8_t>                                viewObjectMotionValid;
+        BackendFrameSlot                                           cacheSlot{};
+        uint64_t                                                   cacheGraph = 0;
+        MaterialBindingCache                                       materialCache;
+        SceneDynamicBatchUploader                                  batchUploader;
+        SceneDynamicBatchUploadResult                              viewBatchUpload;
+        bool                                                       viewBatchFlushed = false;
+        std::vector<uint32_t>                                      viewObjectAuxOffsets;
+        std::vector<uint8_t>                                       viewObjectMotionValid;
         std::vector<std::pair<ShaderHandle, FrameBindingGroupUse>> viewSet3Groups;
-        SamplerHandle                                       pointClampSampler;
+        SamplerHandle                                              pointClampSampler;
+        Vector4                                                    frameExposure{1.f, 1.f, 1.f, 0.f};
     };
 
 } // namespace sky::aurora

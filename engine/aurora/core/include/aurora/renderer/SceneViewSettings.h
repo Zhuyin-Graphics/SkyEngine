@@ -26,6 +26,18 @@ namespace sky::aurora {
         SceneBloomSettings bloom;
     };
 
+    inline constexpr float SCENE_PRE_EXPOSURE_MIN_LOG2 = -12.f;
+    inline constexpr float SCENE_PRE_EXPOSURE_MAX_LOG2 = 12.f;
+
+    struct SceneFrameExposure {
+        float preExposure          = 1.f;
+        float invPreExposure       = 1.f;
+        float preExposureLog2      = 0.f;
+        float residualExposureLog2 = 0.f;
+        float totalExposureLog2    = 0.f;
+    };
+
     std::optional<RendererError> ValidateSceneExposure(const SceneViewSettings &settings);
     float                        SceneExposureLog2(const SceneViewSettings &settings);
+    SceneFrameExposure           ComputeSceneFrameExposure(const SceneViewSettings &settings, bool hdr) noexcept;
 } // namespace sky::aurora

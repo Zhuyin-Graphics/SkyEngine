@@ -419,13 +419,15 @@ namespace sky::aurora {
         const bool        cachedVct = settings.method == SceneGiMethod::VCT_PROBES;
         const Extent2D    extent{settings.countX * 8, settings.countY * settings.countZ * 8};
         Image::Descriptor descriptor;
-        descriptor.format = PixelFormat::RGBA32_SFLOAT;
-        descriptor.extent = {extent.width, extent.height, 1};
-        descriptor.usage  = ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::RENDER_TARGET;
+        descriptor.format                = PixelFormat::RGBA32_SFLOAT;
+        descriptor.extent                = {extent.width, extent.height, 1};
+        descriptor.usage                 = ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::RENDER_TARGET;
+        Image::Descriptor irradianceDesc = descriptor;
+        irradianceDesc.format            = PixelFormat::RGBA16_SFLOAT;
         if (!probes.allocated) {
             std::array<FramePersistentImage, 2> newIrradiance, newDistance;
             for (size_t i = 0; i < 2; ++i) {
-                auto first = context.CreatePersistentImage(descriptor);
+                auto first = context.CreatePersistentImage(irradianceDesc);
                 if (const auto *error = std::get_if<FrameError>(&first))
                     return *error;
                 auto second = context.CreatePersistentImage(descriptor);

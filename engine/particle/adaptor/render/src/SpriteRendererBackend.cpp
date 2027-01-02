@@ -10,21 +10,20 @@
 #include <particle/ParticleGpuLayout.h>
 
 namespace sky::particle {
-    aurora::FrameOperationResult SpriteRendererBackend::Prepare(aurora::FrameFeaturePrepareContext &context,
-                                                                const aurora::ShaderResources      &files,
-                                                                bool                                needReactive)
+    aurora::FrameOperationResult
+    SpriteRendererBackend::Prepare(aurora::FrameFeaturePrepareContext &context, const aurora::ShaderResources &files, bool needReactive)
     {
-        return PrepareParticleShaders(context, files, "particle/ParticleSpriteRender.slang", "Particle shader sources are unavailable",
-                                      needReactive, spriteShader, reactiveShader);
+        return PrepareParticleShaders(context, files, "particle/ParticleSpriteRender.slang", "Particle shader sources are unavailable", needReactive,
+                                      spriteShader, reactiveShader);
     }
 
-    aurora::FrameOperationResult SpriteRendererBackend::EncodeDraw(aurora::FrameGraphBuildContext        &context,
-                                                                   const aurora::SceneStageViewContext   &stage,
-                                                                   const aurora::FrameExtensionPayload   &payload,
-                                                                   const ParticleRenderDataBinding       &binding,
-                                                                   const ParticleDecodedRenderer         &renderer,
-                                                                   aurora::FrameRasterPass               &colorPass,
-                                                                   aurora::FrameRasterPass               &reactivePass)
+    aurora::FrameOperationResult SpriteRendererBackend::EncodeDraw(aurora::FrameGraphBuildContext      &context,
+                                                                   const aurora::SceneStageViewContext &stage,
+                                                                   const aurora::FrameExtensionPayload &payload,
+                                                                   const ParticleRenderDataBinding     &binding,
+                                                                   const ParticleDecodedRenderer       &renderer,
+                                                                   aurora::FrameRasterPass             &colorPass,
+                                                                   aurora::FrameRasterPass             &reactivePass)
     {
         if (!spriteShader.IsValid() || (stage.temporalResponse.graph && !reactiveShader.IsValid()))
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Particle sprite shader is not prepared"};
@@ -51,8 +50,8 @@ namespace sky::particle {
         }
         if (!depthSampler.IsValid()) {
             aurora::Sampler::Descriptor sampler;
-            sampler.minFilter    = sampler.magFilter = aurora::Filter::NEAREST;
-            sampler.mipmapMode   = aurora::MipFilter::NEAREST;
+            sampler.minFilter = sampler.magFilter = aurora::Filter::NEAREST;
+            sampler.mipmapMode                    = aurora::MipFilter::NEAREST;
             sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = aurora::WrapMode::CLAMP_TO_EDGE;
             const auto created                                                 = context.CreateSampler(sampler);
             if (const auto *error = std::get_if<aurora::FrameError>(&created))
@@ -85,8 +84,7 @@ namespace sky::particle {
                     facing = nT;
             } else {
                 const auto &m = binding.emitterToWorld;
-                facing        = {m.v[0] * facing.x + m.v[4] * facing.y + m.v[8] * facing.z,
-                                 m.v[1] * facing.x + m.v[5] * facing.y + m.v[9] * facing.z,
+                facing        = {m.v[0] * facing.x + m.v[4] * facing.y + m.v[8] * facing.z, m.v[1] * facing.x + m.v[5] * facing.y + m.v[9] * facing.z,
                                  m.v[2] * facing.x + m.v[6] * facing.y + m.v[10] * facing.z};
             }
         }
@@ -107,22 +105,22 @@ namespace sky::particle {
         const auto  fog            = (bb && bb->medium) ? *bb->medium : aurora::SceneHeightFog{};
         const auto  mediumLighting = bb ? bb->mediumLighting : aurora::SceneMediumLightingResources{};
         params.medium              = {fog.extinction, fog.baseHeight, 1.f / fog.scaleHeight, fog.maxDistance};
-        params.mediumColor = {fog.color.x, fog.color.y, fog.color.z,
-                              renderer.blend == ParticleBlendMode::ALPHA ? 0.f
-                              : renderer.blend == ParticleBlendMode::PREMULTIPLIED ? 1.f
-                                                                                   : 2.f};
-        params.spriteParams0 = {spriteCfg.pivotStretch.w, binding.simSpace == ParticleSimSpace::LOCAL ? 1.f : 0.f, spriteCfg.pivotStretch.z,
-                                spriteCfg.stretchLimits.x};
-        params.spriteParams1 = {spriteCfg.stretchLimits.y, spriteCfg.pivotStretch.x, spriteCfg.pivotStretch.y,
-                                binding.useIndirection ? 1.f : 0.f};
-        params.subUvParams   = {static_cast<float>(std::max(1u, binding.subUvColumns)), static_cast<float>(std::max(1u, binding.subUvRows)),
-                                0.f, 0.f};
-        params.facingAxis    = {facing.x, facing.y, facing.z, std::max(0.f, spriteCfg.stretchLimits.z)};
-        params.softParams    = {invFadeDist, stage.reverseDepth ? 1.f : 0.f,
-                                1.f / static_cast<float>(std::max(1u, stage.extent.width)),
-                                1.f / static_cast<float>(std::max(1u, stage.extent.height))};
-        params.projParams    = invProjOk ? Vector4{invProj.v[10], invProj.v[14], invProj.v[11], invProj.v[15]} : Vector4{0.f, 0.f, 0.f, 1.f};
-        const auto volume    = aurora::PackSceneMedium(fog);
+        params.mediumColor         = {fog.color.x, fog.color.y, fog.color.z,
+                              renderer.blend == ParticleBlendMode::ALPHA           ? 0.f
+                                      : renderer.blend == ParticleBlendMode::PREMULTIPLIED ? 1.f
+                                                                                           : 2.f};
+        params.spriteParams0       = {spriteCfg.pivotStretch.w, binding.simSpace == ParticleSimSpace::LOCAL ? 1.f : 0.f, spriteCfg.pivotStretch.z,
+                                      spriteCfg.stretchLimits.x};
+        params.spriteParams1 = {spriteCfg.stretchLimits.y, spriteCfg.pivotStretch.x, spriteCfg.pivotStretch.y, binding.useIndirection ? 1.f : 0.f};
+        params.subUvParams = {static_cast<float>(std::max(1u, binding.subUvColumns)), static_cast<float>(std::max(1u, binding.subUvRows)), 0.f, 0.f};
+        params.facingAxis  = {facing.x, facing.y, facing.z, std::max(0.f, spriteCfg.stretchLimits.z)};
+        params.softParams  = {invFadeDist, stage.reverseDepth ? 1.f : 0.f, 1.f / static_cast<float>(std::max(1u, stage.extent.width)),
+                              1.f / static_cast<float>(std::max(1u, stage.extent.height))};
+        params.projParams  = invProjOk ? Vector4{invProj.v[10], invProj.v[14], invProj.v[11], invProj.v[15]} : Vector4{0.f, 0.f, 0.f, 1.f};
+        const float preExp = bb ? bb->frameExposure.preExposure : stage.preExposure;
+        const float invPreExp = bb ? bb->frameExposure.invPreExposure : stage.invPreExposure;
+        params.exposure       = {preExp, invPreExp, 0.f, 0.f};
+        const auto volume     = aurora::PackSceneMedium(fog);
         std::copy(volume.begin(), volume.end(), params.volume);
 
         aurora::PassResourceBindings bindings(shared::GetParticleSpritePassReflection());
