@@ -98,8 +98,21 @@ namespace sky::aurora {
                 std::vector<ShaderVariantValue> supplied;
                 if (!CanonicalShaderVariants(&resolved->macros, programSchema, *target, supplied, &error) || supplied != selection.identity)
                     return Invalid("Technique selection disagrees with its vertex features or normalized values: " + error);
-            } else if (!ResolveShaderVariant(programSchema, {}, nullptr, &technique.variant, selection, error)) {
-                return Invalid(error);
+            } else {
+                ShaderVariant pipeline, local;
+                for (const auto &value : technique.variant.entries) {
+                    const auto *entry = programSchema.FindEntry(value.key);
+                    if (!entry)
+                        return Invalid("Technique variant contains an undeclared key: " + std::string(value.key.GetStr()));
+                    if (entry->domain == ShaderVariantDomain::PIPELINE)
+                        pipeline.entries.push_back(value);
+                    else if (entry->domain == ShaderVariantDomain::SHADER)
+                        local.entries.push_back(value);
+                    else
+                        return Invalid("Technique variant contains an unsupported domain key: " + std::string(value.key.GetStr()));
+                }
+                if (!ResolveShaderVariant(programSchema, {}, &pipeline, &local, selection, error))
+                    return Invalid(error);
             }
             result.variantHash = selection.fingerprint;
             for (const auto &stage : stages)

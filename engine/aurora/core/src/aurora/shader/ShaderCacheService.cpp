@@ -112,6 +112,7 @@ namespace sky::aurora {
                 }
             }
             mProductIndices.clear();
+            ++mProductIndexGeneration;
         }
         if (previous) {
             (void)previous->PruneIfNeeded();
@@ -349,8 +350,10 @@ namespace sky::aurora {
         const bool        hasStamp  = QueryIndexStamp(root, targetDir, fileSize, mtimeTick);
         const bool        cacheable = hasStamp || root.IsReadOnly();
 
+        uint64_t loadGeneration = 0;
         if (cacheable) {
             std::lock_guard<std::mutex> lock(mMutex);
+            loadGeneration = mProductIndexGeneration;
             const auto                  it = mProductIndices.find(cacheKey);
             if (it != mProductIndices.end()) {
                 if (!hasStamp && !it->second.hasStamp) {
@@ -373,9 +376,33 @@ namespace sky::aurora {
         auto lookup = ShaderCacheIndexLookup::Build(std::make_shared<const ShaderCacheIndex>(std::move(index)));
         if (cacheable) {
             std::lock_guard<std::mutex> lock(mMutex);
-            mProductIndices[cacheKey] = {lookup, fileSize, mtimeTick, hasStamp};
+            if (mProductIndexGeneration == loadGeneration) {
+                mProductIndices[cacheKey] = {lookup, fileSize, mtimeTick, hasStamp};
+            }
         }
         return lookup;
+    }
+
+    void ShaderCacheService::InvalidateProductIndex(const sky::IFileSystem &root, uint32_t target)
+    {
+        if (target >= static_cast<uint32_t>(ShaderTarget::END)) {
+            return;
+        }
+        const std::string  rootKey    = RootIdentity(root);
+        const std::string  cacheKey   = rootKey + "|" + ShaderTargetDirName(target);
+        const ShaderTarget targetEnum = static_cast<ShaderTarget>(target);
+        std::lock_guard<std::mutex> lock(mMutex);
+        mProductIndices.erase(cacheKey);
+        ++mProductIndexGeneration;
+        for (auto it = mProductLru.begin(); it != mProductLru.end();) {
+            if (it->rootKey == rootKey && it->request.environment.target == targetEnum) {
+                mProductBytes = mProductBytes > it->approxBytes ? mProductBytes - it->approxBytes : 0;
+                mProductMap.erase(it->hash);
+                it = mProductLru.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 
     ShaderCacheStats ShaderCacheService::GetStats() const
@@ -415,6 +442,7 @@ namespace sky::aurora {
         mProductBytes = 0;
         mMetaMap.clear();
         mProductIndices.clear();
+        ++mProductIndexGeneration;
     }
 
     void ShaderCacheService::ResetForTesting()

@@ -183,6 +183,20 @@ namespace sky {
             return true;
         }
 
+        bool IsVariantSupportedOnTarget(aurora::ShaderTarget target, const aurora::ShaderVariant &variant)
+        {
+            if (target != aurora::ShaderTarget::DXIL) {
+                return true;
+            }
+            for (const auto &entry : variant.entries) {
+                const std::string_view key = entry.key.GetStr();
+                if ((key == "AURORA_TILE_LOCAL_READ" || key == "AURORA_TILE_DEPTH_LOCAL_READ") && entry.value != 0u) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         bool AppendProgramJson(const rapidjson::Value       &program,
                                const TargetEnvList          &targets,
                                aurora::ShaderFileSystem     &sources,
@@ -237,6 +251,9 @@ namespace sky {
                 const std::string entryName(entryVal["name"].GetString(), entryVal["name"].GetStringLength());
                 for (const auto &[targetEnum, env] : targets) {
                     for (const auto &var : variants) {
+                        if (!IsVariantSupportedOnTarget(targetEnum, var)) {
+                            continue;
+                        }
                         aurora::ShaderUsageEntry req;
                         req.relativePath = path;
                         req.entry        = entryName;
@@ -452,6 +469,9 @@ namespace sky {
                                 }
                             }
                             for (const auto &[targetEnum, env] : targets) {
+                                if (!IsVariantSupportedOnTarget(targetEnum, combined)) {
+                                    continue;
+                                }
                                 aurora::ShaderUsageEntry req;
                                 req.relativePath = st.ref->relativePath;
                                 req.entry        = st.ref->entry;
