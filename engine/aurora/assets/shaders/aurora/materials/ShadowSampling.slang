@@ -4,7 +4,7 @@
 // UE-aligned Whole-Scene Directional CSM sampling:
 //   * Linear view-space depth cascade selection with smooth cascade transition blending
 //   * World-space texel-scaled normal-offset bias + slope-scaled NDC depth bias
-//   * 9-tap Interleaved Gradient Noise (IGN) rotated Vogel-disk PCF with 2x2 bilinear GatherRed (36 taps/px)
+//   * 4-tap (Mobile) or 9-tap (Desktop) IGN-rotated Vogel-disk PCF with 2x2 bilinear GatherRed
 //   * Smooth far-distance shadow fade-out
 
 static const float SHADOW_TWO_PI = 6.28318530717958647692;
@@ -108,22 +108,28 @@ float SampleShadowCascade(float3 worldPosition,
     float depthBiasMeters = (gSceneLighting.shadowControl.y + gSceneLighting.shadowParams.x * slopeFactor) * texelSize;
     float receiverDepth = p.z - (depthBiasMeters / depthRange);
 
-    // 9-tap Vogel disk rotated by per-pixel Interleaved Gradient Noise; each tap does 2x2 bilinear PCF (36 total).
+    // Vogel disk rotated by per-pixel IGN; 4 taps on Mobile (16 bilinear) vs 9 taps on Desktop (36 bilinear).
     float angleOffset = ShadowInterleavedGradientNoise(screenPos) * SHADOW_TWO_PI;
     // Slightly tighter filter footprint in far cascades avoids light/shadow bleeding on distant thin walls.
     float filterRadiusTexels = lerp(1.85, 1.15, float(cascade) / 3.0);
     float2 filterRadiusUv = filterRadiusTexels * invDimensions;
 
+#if AURORA_MOBILE_PROFILE
+#define AURORA_SHADOW_PCF_TAPS 4
+#else
+#define AURORA_SHADOW_PCF_TAPS 9
+#endif
     float visibility = 0.0;
     [unroll]
-    for (int i = 0; i < 9; ++i) {
-        float r = sqrt((float(i) + 0.5) / 9.0);
+    for (int i = 0; i < AURORA_SHADOW_PCF_TAPS; ++i) {
+        float r = sqrt((float(i) + 0.5) / float(AURORA_SHADOW_PCF_TAPS));
         float theta = float(i) * SHADOW_GOLDEN_ANGLE + angleOffset;
         float2 offset = float2(cos(theta), sin(theta)) * (r * filterRadiusUv);
         float2 sampleUv = clamp(uv + offset, invDimensions * 0.5, 1.0 - invDimensions * 0.5);
         visibility += SampleShadowBilinearPcf(sampleUv, cascade, receiverDepth, dimensions, invDimensions);
     }
-    return visibility * (1.0 / 9.0);
+    return visibility * (1.0 / float(AURORA_SHADOW_PCF_TAPS));
+#undef AURORA_SHADOW_PCF_TAPS
 }
 
 float SampleDirectionalShadow(float3 worldPosition,

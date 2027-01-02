@@ -12,10 +12,10 @@
 #include <vector>
 
 #ifdef OPAQUE
-#undef OPAQUE
+    #undef OPAQUE
 #endif
 #ifdef TRANSPARENT
-#undef TRANSPARENT
+    #undef TRANSPARENT
 #endif
 
 namespace sky::aurora {
@@ -138,10 +138,11 @@ namespace sky::aurora {
         float                        preExposure            = 1.f;
         float                        invPreExposure         = 1.f;
         bool                         sceneMediumPassActive  = false;
+        ScenePipelineProfile         pipelineProfile        = ScenePipelineProfile::DESKTOP;
         SceneStageMediumView         medium{};
         SceneStageShadowView         shadow{};
         ScenePrimaryDirectionalLight primaryLight{};
-        SceneStageSlotTable         *slots                  = nullptr;
+        SceneStageSlotTable         *slots = nullptr;
 
         template <class T>
         void SetSlot(SceneExtensionTypeId typeId, std::shared_ptr<T> value) const
@@ -168,7 +169,7 @@ namespace sky::aurora {
             (void)interfaceId;
             return nullptr;
         }
-        virtual Name     GetName() const   = 0;
+        virtual Name     GetName() const = 0;
         virtual uint32_t GetOrder() const
         {
             return 0;

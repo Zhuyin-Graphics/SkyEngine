@@ -55,12 +55,8 @@ namespace sky::aurora {
                                                                                         uint64_t                 bulkBaseOffset,
                                                                                         RenderImageLayout       *outLayout = nullptr);
 
-        bool ComputeSceneMeshBulkSpan(const Asset<Mesh> &asset,
-                                      RendererInfo       info,
-                                      bool              &outNeedsBulk,
-                                      uint64_t          &outOffset,
-                                      uint64_t          &outSize,
-                                      RendererError     &outError);
+        bool ComputeSceneMeshBulkSpan(
+            const Asset<Mesh> &asset, RendererInfo info, bool &outNeedsBulk, uint64_t &outOffset, uint64_t &outSize, RendererError &outError);
 
         std::variant<RendererError, MeshGeometryData> ConvertSceneMeshGeometryWithBulk(const Asset<Mesh>       &asset,
                                                                                        RendererInfo             info,
@@ -91,23 +87,23 @@ namespace sky::aurora {
 
         using MeshCacheKey        = std::tuple<Uuid, API>;
         using TextureCacheKey     = std::tuple<Uuid, API, SceneImageUsage>;
-        using CompiledMaterialKey = std::tuple<Uuid, API, uint16_t, bool>;
-        using SceneMeshKey        = std::tuple<Uuid, Uuid, API, bool, bool>;
-        using SkeletalKey         = std::tuple<Uuid, Uuid, Uuid, Uuid, API>;
+        using CompiledMaterialKey = std::tuple<Uuid, API, uint16_t, bool, ScenePipelineProfile>;
+        using SceneMeshKey        = std::tuple<Uuid, Uuid, API, bool, bool, ScenePipelineProfile>;
+        using SkeletalKey         = std::tuple<Uuid, Uuid, Uuid, Uuid, API, ScenePipelineProfile>;
 
         struct CachedMeshEntry {
-            RenderMesh                    proxy;
-            uint64_t                      revision      = 0;
-            uint64_t                      assetRevision = 0;
-            RendererInfo                  info{};
-            VertexSemanticMask            semanticMask;
-            uint32_t                      subMeshCount  = 1;
-            bool                          hasSkinInputs = false;
-            std::vector<uint32_t>         subMeshMaterialSlots;
-            std::vector<Uuid>             materials;
-            AABB                          bounds;
-            bool                          dirty = false;
-            std::optional<RendererError>  reloadError;
+            RenderMesh                   proxy;
+            uint64_t                     revision      = 0;
+            uint64_t                     assetRevision = 0;
+            RendererInfo                 info{};
+            VertexSemanticMask           semanticMask;
+            uint32_t                     subMeshCount  = 1;
+            bool                         hasSkinInputs = false;
+            std::vector<uint32_t>        subMeshMaterialSlots;
+            std::vector<Uuid>            materials;
+            AABB                         bounds;
+            bool                         dirty = false;
+            std::optional<RendererError> reloadError;
         };
 
         struct CachedTextureEntry {
@@ -123,7 +119,7 @@ namespace sky::aurora {
 
         struct CompiledMaterialEntry {
             std::shared_ptr<const SceneMaterialResources> value;
-            bool                                          isInstance    = false;
+            bool                                          isInstance = false;
             Uuid                                          parentId;
             uint64_t                                      revision      = 0;
             uint64_t                                      assetRevision = 0;
@@ -217,7 +213,7 @@ namespace sky::aurora {
                                                                                    std::vector<RenderTexture>           &texturesOut,
                                                                                    std::unordered_set<Uuid>             &textureUuidsOut,
                                                                                    bool                                 &pending);
-        std::optional<CompiledProgram>                      PollProgram(API backend, const ShaderTechnique &technique, const ShaderTechniqueVariant &variant);
+        std::optional<CompiledProgram> PollProgram(API backend, const ShaderTechnique &technique, const ShaderTechniqueVariant &variant);
         std::variant<RendererError, std::pair<RenderMaterialData, uint64_t>> CompileMaterialData(const Uuid                 &id,
                                                                                                  const MaterialAssetData    *data,
                                                                                                  RendererInfo                info,
@@ -226,9 +222,7 @@ namespace sky::aurora {
                                                                                                  std::vector<RenderTexture> &texturesOut,
                                                                                                  std::unordered_set<Uuid>   &textureUuidsOut,
                                                                                                  bool                       &pending);
-        SceneSurfaceFacts                                                    ResolveSurfaceFacts(const Uuid              &id,
-                                                                                                 const MaterialAssetData &material,
-                                                                                                 uint64_t                 revision) const;
+        SceneSurfaceFacts ResolveSurfaceFacts(const Uuid &id, const MaterialAssetData &material, uint64_t revision) const;
 
         std::shared_ptr<RenderResourceHost>                  host;
         ShaderResources                                      shaders;
@@ -236,20 +230,20 @@ namespace sky::aurora {
         std::function<AssetPtr(const Uuid &)>                loader;
         std::shared_ptr<const SceneMaterialCapabilitySource> capabilities;
 
-        mutable std::mutex                             mutex;
-        std::map<Uuid, AssetPtr>                       assets;
-        std::map<Uuid, std::unique_ptr<AssetWatch>>    watches;
-        std::map<Uuid, Uuid>                           materialParents;
-        std::map<Uuid, std::unordered_set<Uuid>>       materialTextureDeps;
-        std::map<Uuid, std::optional<AABB>>            bounds;
-        std::unordered_map<Uuid, uint64_t>             trackedRevisions;
+        mutable std::mutex                          mutex;
+        std::map<Uuid, AssetPtr>                    assets;
+        std::map<Uuid, std::unique_ptr<AssetWatch>> watches;
+        std::map<Uuid, Uuid>                        materialParents;
+        std::map<Uuid, std::unordered_set<Uuid>>    materialTextureDeps;
+        std::map<Uuid, std::optional<AABB>>         bounds;
+        std::unordered_map<Uuid, uint64_t>          trackedRevisions;
 
-        std::map<MeshCacheKey, CachedMeshEntry>               meshProxies;
-        std::map<TextureCacheKey, CachedTextureEntry>         textureProxies;
-        std::map<CompiledMaterialKey, CompiledMaterialEntry>  compiledMaterials;
-        std::map<SceneMeshKey, CachedSceneMeshEntry>          sceneMeshCache;
-        std::map<SkeletalKey, CachedSkeletalEntry>            skeletalCache;
-        SkinBindingCache                                      skinBindings;
+        std::map<MeshCacheKey, CachedMeshEntry>              meshProxies;
+        std::map<TextureCacheKey, CachedTextureEntry>        textureProxies;
+        std::map<CompiledMaterialKey, CompiledMaterialEntry> compiledMaterials;
+        std::map<SceneMeshKey, CachedSceneMeshEntry>         sceneMeshCache;
+        std::map<SkeletalKey, CachedSkeletalEntry>           skeletalCache;
+        SkinBindingCache                                     skinBindings;
 
         std::atomic<uint64_t>                  manualSerial{0};
         std::atomic<uint64_t>                  watchedSerial{0};
@@ -267,14 +261,14 @@ namespace sky::aurora {
         uint64_t                               lastReloadedEpoch         = 0;
         std::atomic<uint64_t>                  sourceRevision{1};
 
-        GlobalVariantLayout                               pipelineLayout;
-        bool                                              pipelineLayoutReady = false;
-        std::string                                       pipelineError;
-        std::map<ProgramKey, std::shared_ptr<ProgramJob>> programs;
-        std::map<MeshCacheKey, std::shared_ptr<PendingMeshBulkJob>>          pendingMeshJobs;
-        std::map<TextureCacheKey, std::shared_ptr<PendingTextureBulkJob>>    pendingTextureJobs;
-        bool                                                                 asyncMode = false;
-        std::unique_ptr<ThreadPool>                                          compilerPool;
+        GlobalVariantLayout                                               pipelineLayout;
+        bool                                                              pipelineLayoutReady = false;
+        std::string                                                       pipelineError;
+        std::map<ProgramKey, std::shared_ptr<ProgramJob>>                 programs;
+        std::map<MeshCacheKey, std::shared_ptr<PendingMeshBulkJob>>       pendingMeshJobs;
+        std::map<TextureCacheKey, std::shared_ptr<PendingTextureBulkJob>> pendingTextureJobs;
+        bool                                                              asyncMode = false;
+        std::unique_ptr<ThreadPool>                                       compilerPool;
     };
 
 } // namespace sky::aurora

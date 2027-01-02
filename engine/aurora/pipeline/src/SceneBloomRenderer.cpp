@@ -38,7 +38,7 @@ namespace sky::aurora {
         preparedInfo.reset();
     }
 
-    FrameOperationResult SceneBloomRenderer::Prepare(FrameFeaturePrepareContext &context, const ShaderResources &shaders)
+    FrameOperationResult SceneBloomRenderer::Prepare(FrameFeaturePrepareContext &context, const ShaderResources &shaders, bool prepareAnamorphic)
     {
         const auto info = context.GetRendererInfo();
         if (preparedInfo && preparedInfo->backend != info.backend)
@@ -53,6 +53,8 @@ namespace sky::aurora {
             prefilter, downsample, anamorphicBlur, anamorphicCombine, upsample,
         };
         for (size_t i = 0; i < kEntries.size(); ++i) {
+            if (!prepareAnamorphic && (i == 2u || i == 3u))
+                continue;
             if (staged[i].IsValid())
                 continue;
             const ShaderTechnique technique{{"aurora/pipeline/Bloom.slang", "VSMain"}, {"aurora/pipeline/Bloom.slang", kEntries[i]}};
@@ -129,26 +131,35 @@ namespace sky::aurora {
         return context.Fullscreen(std::move(pass));
     }
 
-    std::variant<FrameError, GraphImageHandle> SceneBloomRenderer::Apply(
-        FrameGraphBuildContext &context, GraphImageHandle hdrColor, Extent2D extent, const SceneBloomSettings &settings, float residualExposureLog2)
+    std::variant<FrameError, GraphImageHandle> SceneBloomRenderer::Apply(FrameGraphBuildContext       &context,
+                                                                         GraphImageHandle              hdrColor,
+                                                                         Extent2D                      extent,
+                                                                         const SceneBloomSettings     &settings,
+                                                                         float                         residualExposureLog2,
+                                                                         const SceneBloomApplyOptions &options)
     {
         if (!settings.enabled || settings.intensity <= 0.f || extent.width < 2u || extent.height < 2u)
             return GraphImageHandle{};
-        if (!prefilter.IsValid() || !downsample.IsValid() || !anamorphicBlur.IsValid() || !anamorphicCombine.IsValid() || !upsample.IsValid())
+        const bool runAnamorphic = options.allowAnamorphic && settings.anamorphicRatio > 0.001f;
+        if (!prefilter.IsValid() || !downsample.IsValid() || !upsample.IsValid() ||
+            (runAnamorphic && (!anamorphicBlur.IsValid() || !anamorphicCombine.IsValid())))
             return FrameError{FrameErrorCode::INVALID_STATE, "Bloom programs were not prepared before graph construction"};
         if (const auto result = EnsureSampler(context); const auto *error = std::get_if<FrameError>(&result))
             return *error;
 
+        const uint32_t    maxMips     = std::clamp(options.maxMips, 1u, kMaxBloomMips);
+        const PixelFormat bloomFormat = options.format == PixelFormat::R11G11B10_UFLOAT ? PixelFormat::R11G11B10_UFLOAT : PixelFormat::RGBA16_SFLOAT;
+
         std::vector<Extent2D>         mipExtents;
         std::vector<GraphImageHandle> downMips;
-        mipExtents.reserve(kMaxBloomMips);
-        downMips.reserve(kMaxBloomMips);
+        mipExtents.reserve(maxMips);
+        downMips.reserve(maxMips);
 
         uint32_t mipW = std::max(1u, extent.width / 2u);
         uint32_t mipH = std::max(1u, extent.height / 2u);
-        for (uint32_t level = 0; level < kMaxBloomMips; ++level) {
+        for (uint32_t level = 0; level < maxMips; ++level) {
             mipExtents.push_back({mipW, mipH});
-            const auto created = context.CreateImage(BloomImageDesc({mipW, mipH}, PixelFormat::RGBA16_SFLOAT));
+            const auto created = context.CreateImage(BloomImageDesc({mipW, mipH}, bloomFormat));
             if (const auto *error = std::get_if<FrameError>(&created))
                 return *error;
             downMips.push_back(std::get<GraphImageHandle>(created));
@@ -168,7 +179,7 @@ namespace sky::aurora {
             .texelSize      = {1.f / static_cast<float>(extent.width), 1.f / static_cast<float>(extent.height),
                                1.f / static_cast<float>(mipExtents[0].width), 1.f / static_cast<float>(mipExtents[0].height)},
             .curve          = {threshold, threshold - knee, 2.f * knee, 0.25f / knee},
-            .params         = {settings.scatter, settings.intensity, settings.clamp, settings.anamorphicRatio},
+            .params         = {settings.scatter, settings.intensity, settings.clamp, runAnamorphic ? settings.anamorphicRatio : 0.f},
             .anamorphicTint = {settings.anamorphicTint.x, settings.anamorphicTint.y, settings.anamorphicTint.z, 1.f},
             .exposure       = {exposureGain, invExposure, 0.f, 0.f},
         };
@@ -190,7 +201,7 @@ namespace sky::aurora {
         for (size_t i = downMips.size(); i > 1; --i) {
             const size_t srcIdx = i - 1;
             const size_t dstIdx = i - 2;
-            const auto   upImg  = context.CreateImage(BloomImageDesc(mipExtents[dstIdx], PixelFormat::RGBA16_SFLOAT));
+            const auto   upImg  = context.CreateImage(BloomImageDesc(mipExtents[dstIdx], bloomFormat));
             if (const auto *error = std::get_if<FrameError>(&upImg))
                 return *error;
             const auto          dstHandle = std::get<GraphImageHandle>(upImg);
@@ -204,16 +215,16 @@ namespace sky::aurora {
             bloomImage = dstHandle;
         }
 
-        if (settings.anamorphicRatio > 0.001f) {
+        if (runAnamorphic) {
             // Select the coarsest mip near <=384px wide so glare width stays resolution-independent and Nyquist-covered.
             size_t streakIdx = downMips.size() >= size_t{2} ? size_t{1} : size_t{0};
             while (streakIdx + 1 < downMips.size() && mipExtents[streakIdx].width > kMaxAnamorphicStreakW)
                 ++streakIdx;
             const Extent2D streakExtent = mipExtents[streakIdx];
-            const auto     streakAImg   = context.CreateImage(BloomImageDesc(streakExtent, PixelFormat::RGBA16_SFLOAT));
+            const auto     streakAImg   = context.CreateImage(BloomImageDesc(streakExtent, bloomFormat));
             if (const auto *error = std::get_if<FrameError>(&streakAImg))
                 return *error;
-            const auto streakBImg = context.CreateImage(BloomImageDesc(streakExtent, PixelFormat::RGBA16_SFLOAT));
+            const auto streakBImg = context.CreateImage(BloomImageDesc(streakExtent, bloomFormat));
             if (const auto *error = std::get_if<FrameError>(&streakBImg))
                 return *error;
             const auto streakA = std::get<GraphImageHandle>(streakAImg);
@@ -234,7 +245,7 @@ namespace sky::aurora {
                 const auto *error = std::get_if<FrameError>(&result))
                 return *error;
 
-            const auto combinedImg = context.CreateImage(BloomImageDesc(mipExtents[0], PixelFormat::RGBA16_SFLOAT));
+            const auto combinedImg = context.CreateImage(BloomImageDesc(mipExtents[0], bloomFormat));
             if (const auto *error = std::get_if<FrameError>(&combinedImg))
                 return *error;
             const auto          combinedHandle = std::get<GraphImageHandle>(combinedImg);

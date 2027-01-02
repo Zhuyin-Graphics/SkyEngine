@@ -7,6 +7,7 @@
 #include <aurora/rhi/VulkanConfig.h>
 #include <core/math/Matrix4.h>
 #include <core/name/Name.h>
+#include <core/platform/Platform.h>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -20,6 +21,36 @@ namespace sky::aurora {
     enum class RenderLightUnit : uint32_t { LEGACY_RELATIVE, PHOTOMETRIC, END };
     enum class RenderExposureMode : uint32_t { RELATIVE_STOPS, EV100, END };
     enum class RenderToneMapMode : uint32_t { REINHARD, ACES_FITTED, FILMIC_CALIBRATED, END };
+
+    enum class ScenePipelineProfile : uint8_t {
+        AUTO = 0,
+        DESKTOP,
+        MOBILE,
+        END,
+    };
+
+    constexpr bool IsValidScenePipelineProfile(ScenePipelineProfile profile) noexcept
+    {
+        return profile < ScenePipelineProfile::END;
+    }
+
+    constexpr bool IsMobileTargetPlatform() noexcept
+    {
+#if defined(SKY_PLATFORM_ANDROID) || defined(SKY_PLATFORM_IOS) || defined(SKY_PLATFORM_OHOS)
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    constexpr ScenePipelineProfile ResolveScenePipelineProfile(ScenePipelineProfile requested,
+                                                               bool                 isMobilePlatform = IsMobileTargetPlatform()) noexcept
+    {
+        if (requested == ScenePipelineProfile::DESKTOP || requested == ScenePipelineProfile::MOBILE) {
+            return requested;
+        }
+        return isMobilePlatform ? ScenePipelineProfile::MOBILE : ScenePipelineProfile::DESKTOP;
+    }
     // Physical scene-linear RGB stores luminance divided by this value (cd/m^2).
     inline constexpr float PHYSICAL_LUMINANCE_SCALE = 10000.f;
 
@@ -97,6 +128,7 @@ namespace sky::aurora {
         bool                      gpuProfiling          = false;
         uint64_t                  transientPoolBytes    = 256ull * 1024 * 1024;
         TransientAliasingMode     transientAliasingMode = TransientAliasingMode::HEAP;
+        ScenePipelineProfile      pipelineProfile       = ScenePipelineProfile::AUTO;
     };
 
     inline std::pair<uint32_t, uint32_t> ResolveDefaultRendererWorkers(uint32_t hardwareThreads = 0) noexcept
@@ -116,6 +148,7 @@ namespace sky::aurora {
         uint32_t              prepareWorkers        = 1;
         uint32_t              encodeWorkers         = 1;
         TransientAliasingMode transientAliasingMode = TransientAliasingMode::OBJECT;
+        ScenePipelineProfile  pipelineProfile       = ScenePipelineProfile::DESKTOP;
     };
 
     struct SceneDesc {

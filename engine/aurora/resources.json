@@ -223,6 +223,19 @@
                             {
                                 "SKINNED": 0,
                                 "INSTANCED": 1
+                            },
+                            {
+                                "SKINNED": 0,
+                                "AURORA_MOBILE_PROFILE": true
+                            },
+                            {
+                                "SKINNED": 1,
+                                "AURORA_MOBILE_PROFILE": true
+                            },
+                            {
+                                "SKINNED": 0,
+                                "INSTANCED": 1,
+                                "AURORA_MOBILE_PROFILE": true
                             }
                         ]
                     },
@@ -380,7 +393,10 @@
                         "variants": [
                             {"SKINNED": 0},
                             {"SKINNED": 1},
-                            {"SKINNED": 0, "INSTANCED": 1}
+                            {"SKINNED": 0, "INSTANCED": 1},
+                            {"SKINNED": 0, "AURORA_MOBILE_PROFILE": true},
+                            {"SKINNED": 1, "AURORA_MOBILE_PROFILE": true},
+                            {"SKINNED": 0, "INSTANCED": 1, "AURORA_MOBILE_PROFILE": true}
                         ]
                     },
                     {
@@ -392,7 +408,10 @@
                         "variants": [
                             {"SKINNED": 0},
                             {"SKINNED": 1},
-                            {"SKINNED": 0, "INSTANCED": 1}
+                            {"SKINNED": 0, "INSTANCED": 1},
+                            {"SKINNED": 0, "AURORA_MOBILE_PROFILE": true},
+                            {"SKINNED": 1, "AURORA_MOBILE_PROFILE": true},
+                            {"SKINNED": 0, "INSTANCED": 1, "AURORA_MOBILE_PROFILE": true}
                         ]
                     },
                     {
@@ -403,7 +422,9 @@
                         ],
                         "variants": [
                             {"INSTANCED": 0},
-                            {"INSTANCED": 1}
+                            {"INSTANCED": 1},
+                            {"INSTANCED": 0, "AURORA_MOBILE_PROFILE": true},
+                            {"INSTANCED": 1, "AURORA_MOBILE_PROFILE": true}
                         ]
                     },
                     {

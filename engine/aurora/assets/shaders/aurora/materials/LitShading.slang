@@ -66,12 +66,14 @@ float4 ShadeLitSurfacePass(float3 worldPosition,
     float3 diffuse = gDiffuseIrradiance.SampleLevel(gEnvironmentSampler, EnvironmentUv(normal), 0).rgb * environmentIntensity;
     float incidentDiffuseTransmission = dynamicEnvironment ? 1.0 : SURFACE_DIFFUSE_AVERAGE_TRANSMISSION;
     float3 radiance = diffuse * baseColor * (1.0 - metallic) * SurfaceDiffuseTransmission(NoV) * incidentDiffuseTransmission;
+    float preExp = gGlobal.exposureParams.x > 0.0 ? gGlobal.exposureParams.x : 1.0;
+#if !AURORA_MOBILE_PROFILE
     float3 indirect = SampleSceneGi(worldPosition, normal) * baseColor * (1.0 - metallic) * SurfaceDiffuseTransmission(NoV)
         * SURFACE_DIFFUSE_AVERAGE_TRANSMISSION;
-    float preExp = gGlobal.exposureParams.x > 0.0 ? gGlobal.exposureParams.x : 1.0;
     if (gSceneGi.controls.w > 0.5)
         return float4(min(max(indirect * preExp, 0.0), 65000.0), tint.a);
     radiance += indirect;
+#endif
     if (gSceneLighting.lightCount.y > 0.5) {
         uint dirCount = (uint)gSceneLighting.clusterGrid.w;
         for (uint i = 0; i < dirCount; ++i) {

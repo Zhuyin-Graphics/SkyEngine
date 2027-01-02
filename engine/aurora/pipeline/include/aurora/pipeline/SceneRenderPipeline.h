@@ -10,12 +10,6 @@
 
 namespace sky::aurora {
 
-    struct SceneRenderPipelineConfig {
-        SceneEnvironmentQuality environment{};
-        // Desktop optional depth prepass; mobile TBDR tile-local-read devices always skip it.
-        bool enableDepthPrepass = false;
-    };
-
     struct SceneViewSnapshot final : SceneExtensionSnapshot<SceneViewSnapshot, MakeSceneExtensionTypeId("sky::aurora::SceneViewSnapshot")> {
         SceneViewSettings      settings{};
         SceneEnvironmentInputs environment{};
@@ -39,22 +33,13 @@ namespace sky::aurora {
     constexpr std::array<RenderStage, static_cast<size_t>(RenderStage::END)> GetSceneRenderStageOrder() noexcept
     {
         return {
-            RenderStage::PRE_VIEW_COMPUTE,
-            RenderStage::SHADOW,
-            RenderStage::DEPTH_PREPASS,
-            RenderStage::OPAQUE,
-            RenderStage::DECAL,
-            RenderStage::LIGHTING_AND_AO,
-            RenderStage::SKY_AND_MEDIUM,
-            RenderStage::TRANSPARENT,
-            RenderStage::TEMPORAL_RESOLVE,
-            RenderStage::POST_PROCESS,
-            RenderStage::OVERLAY_AND_UI,
+            RenderStage::PRE_VIEW_COMPUTE, RenderStage::SHADOW,         RenderStage::DEPTH_PREPASS,
+            RenderStage::OPAQUE,           RenderStage::DECAL,          RenderStage::LIGHTING_AND_AO,
+            RenderStage::SKY_AND_MEDIUM,   RenderStage::TRANSPARENT,    RenderStage::TEMPORAL_RESOLVE,
+            RenderStage::POST_PROCESS,     RenderStage::OVERLAY_AND_UI,
         };
     }
 
-    std::shared_ptr<IFrameGraphFeature> CreateSceneRenderPipeline(Name                             name,
-                                                                  ShaderResources                  shaders,
-                                                                  const SceneRenderPipelineConfig &config = {});
+    std::shared_ptr<IFrameGraphFeature> CreateSceneRenderPipeline(Name name, ShaderResources shaders, const SceneRenderPipelineConfig &config = {});
 
 } // namespace sky::aurora

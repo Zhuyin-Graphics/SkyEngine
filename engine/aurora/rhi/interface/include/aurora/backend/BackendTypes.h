@@ -59,8 +59,8 @@ namespace sky::aurora {
     using ShaderHandle  = BackendHandle<ShaderHandleTag>;
     using SurfaceHandle = BackendHandle<SurfaceHandleTag>;
 
-    using TimelineId                             = uint16_t;
-    constexpr TimelineId INVALID_TIMELINE_ID     = UINT16_MAX;
+    using TimelineId                         = uint16_t;
+    constexpr TimelineId INVALID_TIMELINE_ID = UINT16_MAX;
 
     struct SyncPoint {
         TimelineId timeline = INVALID_TIMELINE_ID;
@@ -77,8 +77,8 @@ namespace sky::aurora {
     struct RetireSet {
         SmallVector<SyncPoint, 4> points;
 
-        RetireSet()                                = default;
-        RetireSet(RetireSet &&) noexcept           = default;
+        RetireSet()                                 = default;
+        RetireSet(RetireSet &&) noexcept            = default;
         RetireSet &operator=(RetireSet &&) noexcept = default;
         RetireSet(const RetireSet &other)
         {
@@ -108,8 +108,8 @@ namespace sky::aurora {
     struct ResourceLastUse {
         SmallVector<SyncPoint, 4> points;
 
-        ResourceLastUse()                                      = default;
-        ResourceLastUse(ResourceLastUse &&) noexcept           = default;
+        ResourceLastUse()                                       = default;
+        ResourceLastUse(ResourceLastUse &&) noexcept            = default;
         ResourceLastUse &operator=(ResourceLastUse &&) noexcept = default;
         ResourceLastUse(const ResourceLastUse &other)
         {
@@ -222,15 +222,15 @@ namespace sky::aurora {
     }
 
     struct UploadCommand {
-        UploadCommandKind kind             = UploadCommandKind::BUFFER;
-        uint64_t          stagingToken     = 0;
-        uint64_t          stagingOffset    = 0;
-        uint64_t          byteSize         = 0;
+        UploadCommandKind kind          = UploadCommandKind::BUFFER;
+        uint64_t          stagingToken  = 0;
+        uint64_t          stagingOffset = 0;
+        uint64_t          byteSize      = 0;
         BufferHandle      dstBuffer;
-        uint64_t          dstOffset        = 0;
+        uint64_t          dstOffset = 0;
         ImageHandle       dstImage;
-        uint32_t          mipLevel         = 0;
-        uint32_t          arrayLayer       = 0;
+        uint32_t          mipLevel   = 0;
+        uint32_t          arrayLayer = 0;
         Offset3D          imageOffset{};
         Extent3D          imageExtent{};
         uint32_t          rowPitch         = 0;
@@ -306,6 +306,7 @@ namespace sky::aurora {
         bool               supportsDepthStencilResolve       = false;
         uint8_t            supportedDepthResolveModeMask     = 0;
         bool               supportsResidencySet              = false;
+        bool               supportsR11G11B10ColorTarget      = false;
     };
 
     using BackendBufferDesc  = Buffer::Descriptor;

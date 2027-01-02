@@ -36,7 +36,7 @@ namespace sky::aurora {
         struct ImageRecord {
             BackendImageDesc  desc;
             FrameImageBacking backing;
-            bool              surfaceOwned         = false;
+            bool              surfaceOwned = false;
             SurfaceHandle     surfaceHandle;
             uint64_t          surfaceAcquireSerial = 0;
         };
@@ -56,10 +56,10 @@ namespace sky::aurora {
             uint64_t    acquireSerial = 0;
             uint32_t    imageIndex    = INVALID_INDEX;
             ImageHandle imageHandle;
-            Semaphore  *acquired      = nullptr;
-            Semaphore  *rendered      = nullptr;
-            bool        submitted     = false;
-            bool        presented     = false;
+            Semaphore  *acquired  = nullptr;
+            Semaphore  *rendered  = nullptr;
+            bool        submitted = false;
+            bool        presented = false;
         };
 
         struct SurfaceRecord {
@@ -73,13 +73,13 @@ namespace sky::aurora {
 
         struct DeviceStagingEntry {
             BufferPtr buffer;
-            uint8_t  *cpuPtr      = nullptr;
-            uint64_t  offset      = 0;
-            uint64_t  size        = 0;
-            uint64_t  alignment   = 1;
-            bool      isOverflow  = false;
-            bool      inFlight    = false;
-            uint64_t  ringSpanId  = 0;
+            uint8_t  *cpuPtr     = nullptr;
+            uint64_t  offset     = 0;
+            uint64_t  size       = 0;
+            uint64_t  alignment  = 1;
+            bool      isOverflow = false;
+            bool      inFlight   = false;
+            uint64_t  ringSpanId = 0;
         };
 
         struct DeviceRingSpan {
@@ -100,7 +100,7 @@ namespace sky::aurora {
             if (uploadRingBuffer) {
                 return true;
             }
-            const uint64_t bytes = std::max<uint64_t>(initInfo.deviceUploadRingBytes, 4096u);
+            const uint64_t     bytes = std::max<uint64_t>(initInfo.deviceUploadRingBytes, 4096u);
             Buffer::Descriptor desc{};
             desc.size        = bytes;
             desc.usage       = BufferUsageFlagBit::TRANSFER_SRC;
@@ -159,13 +159,13 @@ namespace sky::aurora {
             return MakeError(FrameErrorCode::WRONG_CONTEXT, "Surface is owned by a different IFrameContext");
         }
 
-        Device             &device;
-        RenderBackendInit   initInfo;
-        AdapterInfo         adapterInfo;
-        BackendCapabilities capabilities;
-        Queue              *graphicsQueue = nullptr;
-        std::atomic_bool    deviceLost{false};
-        std::atomic_bool    shutDown{false};
+        Device              &device;
+        RenderBackendInit    initInfo;
+        AdapterInfo          adapterInfo;
+        BackendCapabilities  capabilities;
+        Queue               *graphicsQueue = nullptr;
+        std::atomic_bool     deviceLost{false};
+        std::atomic_bool     shutDown{false};
         std::atomic_uint32_t activeFrameContexts{0u};
 
         // Lock-free-lookup paged generational handle tables.
@@ -186,14 +186,14 @@ namespace sky::aurora {
         std::mutex copyQueueMutex;
 
         // Persistent device upload staging ring and active staging tokens.
-        std::mutex                                         uploadStagingMutex;
-        BufferPtr                                          uploadRingBuffer;
-        uint8_t                                           *uploadRingMapped = nullptr;
-        TimelineRingAllocator                              uploadRing;
-        uint64_t                                           nextStagingToken = 1u;
-        uint64_t                                           nextRingSpanId   = 1u;
-        std::deque<DeviceRingSpan>                         uploadRingSpans;
-        std::unordered_map<uint64_t, DeviceStagingEntry>   stagingEntries;
+        std::mutex                                       uploadStagingMutex;
+        BufferPtr                                        uploadRingBuffer;
+        uint8_t                                         *uploadRingMapped = nullptr;
+        TimelineRingAllocator                            uploadRing;
+        uint64_t                                         nextStagingToken = 1u;
+        uint64_t                                         nextRingSpanId   = 1u;
+        std::deque<DeviceRingSpan>                       uploadRingSpans;
+        std::unordered_map<uint64_t, DeviceStagingEntry> stagingEntries;
 
         mutable std::mutex           uploadStatusMutex;
         std::unordered_set<uint64_t> failedUploadValues;
@@ -283,6 +283,10 @@ namespace sky::aurora {
         state->capabilities.tileLocalReadRequiresAlignedSlots = devCap.tileLocalReadRequiresAlignedSlots;
         state->capabilities.supportsAsyncCompute              = state->device.GetQueue(QueueType::COMPUTE) != nullptr;
         state->capabilities.supportsTransferQueue             = state->device.GetQueue(QueueType::TRANSFER) != nullptr;
+        const PixelFormatFeatureFlags requiredR11G11B10       = PixelFormatFeatureFlagBit::COLOR | PixelFormatFeatureFlagBit::BLEND |
+                                                          PixelFormatFeatureFlagBit::SAMPLE | PixelFormatFeatureFlagBit::SAMPLE_FILTER;
+        const PixelFormatFeatureFlags r11g11b10Flags     = state->device.GetFormatFeatureFlags(PixelFormat::R11G11B10_UFLOAT);
+        state->capabilities.supportsR11G11B10ColorTarget = (r11g11b10Flags & requiredR11G11B10) == requiredR11G11B10;
 
         if (!InitBackend(init)) {
             return false;
@@ -425,8 +429,7 @@ namespace sky::aurora {
     FrameOperationResult RhiRenderBackendBase::DestroyBuffer(BufferHandle handle) noexcept
     {
         bool rejectedInternal = false;
-        auto removed          = state->buffers.TakeIf(
-            handle, [](const BufferRecord &rec) noexcept { return !rec.internalUploadPage; }, &rejectedInternal);
+        auto removed = state->buffers.TakeIf(handle, [](const BufferRecord &rec) noexcept { return !rec.internalUploadPage; }, &rejectedInternal);
         if (rejectedInternal) {
             return MakeError(FrameErrorCode::INVALID_STATE, "Cannot destroy backend-owned frame upload buffer");
         }
@@ -483,8 +486,8 @@ namespace sky::aurora {
             return MakeError(FrameErrorCode::DEVICE_LOST, "Device lost");
         }
         if (desc.format == PixelFormat::UNDEFINED || desc.format >= PixelFormat::MAX || !IsValidImageType(desc.imageType) ||
-            !IsValidMemoryType(desc.memory) || !IsValidSampleCount(desc.samples) || !desc.extent.width || !desc.extent.height ||
-            !desc.extent.depth || !desc.mipLevels || !desc.arrayLayers || !desc.usage) {
+            !IsValidMemoryType(desc.memory) || !IsValidSampleCount(desc.samples) || !desc.extent.width || !desc.extent.height || !desc.extent.depth ||
+            !desc.mipLevels || !desc.arrayLayers || !desc.usage) {
             return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Invalid image descriptor");
         }
 
@@ -507,8 +510,7 @@ namespace sky::aurora {
     FrameOperationResult RhiRenderBackendBase::DestroyImage(ImageHandle handle) noexcept
     {
         bool rejectedSurface = false;
-        auto removed         = state->images.TakeIf(
-            handle, [](const ImageRecord &rec) noexcept { return !rec.surfaceOwned; }, &rejectedSurface);
+        auto removed         = state->images.TakeIf(handle, [](const ImageRecord &rec) noexcept { return !rec.surfaceOwned; }, &rejectedSurface);
         if (rejectedSurface) {
             return MakeError(FrameErrorCode::INVALID_STATE, "Surface-owned image must be retired via Submit or AbandonSurface");
         }
@@ -767,8 +769,7 @@ namespace sky::aurora {
             if (queried.error.code == GpuErrorCode::DEVICE_LOST || rr.error.code == GpuErrorCode::DEVICE_LOST) {
                 state->deviceLost.store(true, std::memory_order_release);
             }
-            const PresentationStatus outStatus =
-                queried.status != PresentationStatus::READY ? queried.status : PresentationStatus::OUT_OF_DATE;
+            const PresentationStatus outStatus = queried.status != PresentationStatus::READY ? queried.status : PresentationStatus::OUT_OF_DATE;
             return {{outStatus, queried.error}, {}};
         }
 
@@ -786,8 +787,8 @@ namespace sky::aurora {
         imgRec->surfaceAcquireSerial = acq.frame.serial;
 
         const ImageHandle imgHandle = state->images.AllocateShared(std::move(imgRec));
-        surf->activeAcquires.push_back(SurfaceAcquireEntry{
-            acq.frame.serial, acq.frame.imageIndex, imgHandle, acq.frame.acquired, acq.frame.rendered, false, false});
+        surf->activeAcquires.push_back(
+            SurfaceAcquireEntry{acq.frame.serial, acq.frame.imageIndex, imgHandle, acq.frame.acquired, acq.frame.rendered, false, false});
 
         AcquiredSurfaceImage out{};
         out.acquireSerial = acq.frame.serial;
@@ -876,8 +877,8 @@ namespace sky::aurora {
             bool needsWait = false;
             {
                 std::lock_guard slock(surf->mutex);
-                needsWait = std::any_of(surf->activeAcquires.begin(), surf->activeAcquires.end(),
-                                        [](const SurfaceAcquireEntry &e) { return e.submitted; });
+                needsWait =
+                    std::any_of(surf->activeAcquires.begin(), surf->activeAcquires.end(), [](const SurfaceAcquireEntry &e) { return e.submitted; });
             }
             if (needsWait) {
                 WaitIdle();
@@ -986,8 +987,7 @@ namespace sky::aurora {
         return FrameOperationComplete{};
     }
 
-    std::variant<FrameError, std::unique_ptr<IFrameContext>>
-    RhiRenderBackendBase::CreateFrameContext(const FrameContextInit &init) noexcept
+    std::variant<FrameError, std::unique_ptr<IFrameContext>> RhiRenderBackendBase::CreateFrameContext(const FrameContextInit &init) noexcept
     {
         if (state->deviceLost.load(std::memory_order_acquire)) {
             return MakeError(FrameErrorCode::DEVICE_LOST, "Device lost");
@@ -1118,8 +1118,8 @@ namespace sky::aurora {
         return FrameOperationComplete{};
     }
 
-    std::variant<FrameError, SyncPoint>
-    RhiRenderBackendBase::SubmitUploads(std::span<const UploadCommand> commands, QueueClass preferredQueue) noexcept
+    std::variant<FrameError, SyncPoint> RhiRenderBackendBase::SubmitUploads(std::span<const UploadCommand> commands,
+                                                                            QueueClass                     preferredQueue) noexcept
     {
         if (state->deviceLost.load(std::memory_order_acquire)) {
             return MakeError(FrameErrorCode::DEVICE_LOST, "Device lost");
@@ -1230,9 +1230,8 @@ namespace sky::aurora {
                 const uint32_t mipW = std::max(1u, rec->desc.extent.width >> cmd.mipLevel);
                 const uint32_t mipH = std::max(1u, rec->desc.extent.height >> cmd.mipLevel);
                 const uint32_t mipD = std::max(1u, rec->desc.extent.depth >> cmd.mipLevel);
-                if (!cmd.imageExtent.width || !cmd.imageExtent.height || !cmd.imageExtent.depth ||
-                    cmd.imageOffset.x < 0 || cmd.imageOffset.y < 0 || cmd.imageOffset.z < 0 ||
-                    static_cast<uint64_t>(cmd.imageOffset.x) + cmd.imageExtent.width > mipW ||
+                if (!cmd.imageExtent.width || !cmd.imageExtent.height || !cmd.imageExtent.depth || cmd.imageOffset.x < 0 || cmd.imageOffset.y < 0 ||
+                    cmd.imageOffset.z < 0 || static_cast<uint64_t>(cmd.imageOffset.x) + cmd.imageExtent.width > mipW ||
                     static_cast<uint64_t>(cmd.imageOffset.y) + cmd.imageExtent.height > mipH ||
                     static_cast<uint64_t>(cmd.imageOffset.z) + cmd.imageExtent.depth > mipD) {
                     return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Image upload offset/extent exceeds mip dimensions");
@@ -1241,8 +1240,8 @@ namespace sky::aurora {
                 if (!fmt.blockSize) {
                     return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Image upload format has zero block size");
                 }
-                const uint32_t bw       = std::max(1u, fmt.blockWidth);
-                const uint32_t bh       = std::max(1u, fmt.blockHeight);
+                const uint32_t bw = std::max(1u, fmt.blockWidth);
+                const uint32_t bh = std::max(1u, fmt.blockHeight);
                 if ((static_cast<uint32_t>(cmd.imageOffset.x) % bw) != 0u || (static_cast<uint32_t>(cmd.imageOffset.y) % bh) != 0u) {
                     return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Compressed image upload offset must be block-aligned");
                 }
@@ -1619,10 +1618,9 @@ namespace sky::aurora {
                 ImageHandle acqImageHandle;
                 {
                     std::lock_guard slock(surf->mutex);
-                    const auto      acqIt = std::find_if(surf->activeAcquires.begin(), surf->activeAcquires.end(),
-                                                         [&](const SurfaceAcquireEntry &e) {
-                                                             return e.acquireSerial == input.surfaceAcquireSerial && !e.submitted;
-                                                         });
+                    const auto      acqIt = std::find_if(surf->activeAcquires.begin(), surf->activeAcquires.end(), [&](const SurfaceAcquireEntry &e) {
+                        return e.acquireSerial == input.surfaceAcquireSerial && !e.submitted;
+                    });
                     if (acqIt == surf->activeAcquires.end()) {
                         return MakeError(FrameErrorCode::STALE_LEASE, "Graph references inactive or already-submitted surface acquire serial");
                     }
@@ -1657,9 +1655,8 @@ namespace sky::aurora {
                         return ownerErr;
                     }
                     std::lock_guard slock(surf->mutex);
-                    if (std::none_of(surf->activeAcquires.begin(), surf->activeAcquires.end(), [&](const SurfaceAcquireEntry &e) {
-                            return e.acquireSerial == rec->surfaceAcquireSerial && !e.submitted;
-                        })) {
+                    if (std::none_of(surf->activeAcquires.begin(), surf->activeAcquires.end(),
+                                     [&](const SurfaceAcquireEntry &e) { return e.acquireSerial == rec->surfaceAcquireSerial && !e.submitted; })) {
                         return MakeError(FrameErrorCode::STALE_LEASE, "Surface-backed image acquire is no longer active");
                     }
                 }
@@ -1811,12 +1808,10 @@ namespace sky::aurora {
                     }
                 }
                 if (surfH.IsValid()) {
-                    const bool listed = std::any_of(presents.begin(), presents.end(), [&](const SurfacePresentItem &p) {
-                        return p.surface == surfH && p.acquireSerial == acqS;
-                    });
+                    const bool listed = std::any_of(presents.begin(), presents.end(),
+                                                    [&](const SurfacePresentItem &p) { return p.surface == surfH && p.acquireSerial == acqS; });
                     if (!listed) {
-                        return MakeError(FrameErrorCode::INVALID_ARGUMENT,
-                                         "Graph references acquired surface image missing from Submit presents");
+                        return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Graph references acquired surface image missing from Submit presents");
                     }
                 }
             }
@@ -1841,9 +1836,8 @@ namespace sky::aurora {
                 return ownerErr;
             }
             std::lock_guard slock(surf->mutex);
-            const auto      acqIt = std::find_if(surf->activeAcquires.begin(), surf->activeAcquires.end(), [&](const SurfaceAcquireEntry &e) {
-                return e.acquireSerial == item.acquireSerial && !e.submitted;
-            });
+            const auto      acqIt = std::find_if(surf->activeAcquires.begin(), surf->activeAcquires.end(),
+                                                 [&](const SurfaceAcquireEntry &e) { return e.acquireSerial == item.acquireSerial && !e.submitted; });
             if (acqIt == surf->activeAcquires.end()) {
                 return MakeError(FrameErrorCode::INVALID_STATE, "Present references unknown or already-submitted acquire serial");
             }

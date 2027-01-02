@@ -14,6 +14,52 @@
 
 namespace sky::aurora {
 
+    struct ScenePipelineBudgets {
+        bool        enableDepthPrepass    = false;
+        bool        enableGi              = true;
+        bool        enableGtao            = true;
+        bool        enableSsr             = true;
+        bool        enableAnamorphicBloom = true;
+        bool        mobileShaderProfile   = false;
+        uint32_t    maxShadowCascades     = 4u;
+        uint32_t    maxShadowResolution   = 4096u;
+        uint32_t    maxBloomMips          = 5u;
+        PixelFormat hdrFormat             = PixelFormat::RGBA16_SFLOAT;
+    };
+
+    constexpr ScenePipelineBudgets ResolveScenePipelineBudgets(ScenePipelineProfile       requestedProfile,
+                                                               const BackendCapabilities &caps,
+                                                               bool                       requestedDepthPrepass = false,
+                                                               bool                       isMobilePlatform      = IsMobileTargetPlatform()) noexcept
+    {
+        const ScenePipelineProfile profile = ResolveScenePipelineProfile(requestedProfile, isMobilePlatform);
+        ScenePipelineBudgets       budgets{};
+        if (profile == ScenePipelineProfile::MOBILE) {
+            budgets.enableDepthPrepass    = false;
+            budgets.enableGi              = false;
+            budgets.enableGtao            = false;
+            budgets.enableSsr             = false;
+            budgets.enableAnamorphicBloom = false;
+            budgets.mobileShaderProfile   = true;
+            budgets.maxShadowCascades     = 2u;
+            budgets.maxShadowResolution   = 1024u;
+            budgets.maxBloomMips          = 4u;
+            budgets.hdrFormat             = caps.supportsR11G11B10ColorTarget ? PixelFormat::R11G11B10_UFLOAT : PixelFormat::RGBA16_SFLOAT;
+            return budgets;
+        }
+        budgets.enableDepthPrepass    = requestedDepthPrepass && !caps.supportsMemoryless;
+        budgets.enableGi              = true;
+        budgets.enableGtao            = true;
+        budgets.enableSsr             = true;
+        budgets.enableAnamorphicBloom = true;
+        budgets.mobileShaderProfile   = false;
+        budgets.maxShadowCascades     = 4u;
+        budgets.maxShadowResolution   = 4096u;
+        budgets.maxBloomMips          = 5u;
+        budgets.hdrFormat             = PixelFormat::RGBA16_SFLOAT;
+        return budgets;
+    }
+
     struct PipelineSceneDraw {
         PreparedDrawItem                          item;
         RenderEntityRef                           entity;
@@ -35,22 +81,24 @@ namespace sky::aurora {
 
     // Per-view transient blackboard owned by SceneRenderPipeline during a single BuildView pass.
     struct SceneBlackboard {
-        FrameRenderTarget  target{};
-        Extent2D           extent{};
-        PixelFormat        hdrFormat = PixelFormat::RGBA16_SFLOAT;
-        bool               hdr       = false;
-        SceneFrameExposure frameExposure{};
-        bool               sceneMediumPassActive          = false;
-        bool               reverseDepth                   = false;
-        bool               tsaaActive                     = false;
-        bool               tbdrSkipDepthPrepass           = false;
-        bool               dynamicSky                     = false;
-        bool               unknownTemporalResponse        = false;
-        bool               stableDepthBuilt               = false;
-        bool               transparentUsesSceneColor      = false;
-        bool               transparentUsesSceneDepth      = false;
-        bool               transparentUsesDepthAttachment = false;
-        bool               transparentWritesDepth         = false;
+        ScenePipelineProfile pipelineProfile = ScenePipelineProfile::DESKTOP;
+        ScenePipelineBudgets budgets{};
+        FrameRenderTarget    target{};
+        Extent2D             extent{};
+        PixelFormat          hdrFormat = PixelFormat::RGBA16_SFLOAT;
+        bool                 hdr       = false;
+        SceneFrameExposure   frameExposure{};
+        bool                 sceneMediumPassActive          = false;
+        bool                 reverseDepth                   = false;
+        bool                 tsaaActive                     = false;
+        bool                 tbdrSkipDepthPrepass           = false;
+        bool                 dynamicSky                     = false;
+        bool                 unknownTemporalResponse        = false;
+        bool                 stableDepthBuilt               = false;
+        bool                 transparentUsesSceneColor      = false;
+        bool                 transparentUsesSceneDepth      = false;
+        bool                 transparentUsesDepthAttachment = false;
+        bool                 transparentWritesDepth         = false;
 
         Matrix4 sceneToLogical         = RenderIdentityMatrix();
         Matrix4 stableProjection       = RenderIdentityMatrix();
@@ -119,6 +167,7 @@ namespace sky::aurora {
                 .preExposure            = frameExposure.preExposure,
                 .invPreExposure         = frameExposure.invPreExposure,
                 .sceneMediumPassActive  = sceneMediumPassActive,
+                .pipelineProfile        = pipelineProfile,
                 .medium                 = {.medium = medium ? &*medium : nullptr, .lighting = mediumLighting, .quality = mediumQuality},
                 .shadow                 = {.atlas              = shadowAtlas,
                                            .resolution         = shadowResolution,

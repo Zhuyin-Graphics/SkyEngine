@@ -188,17 +188,27 @@ namespace sky::aurora {
             {
                 if (const auto error = ValidateSceneEnvironmentQuality(shadowLightingStage.GetQuality()))
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, error->message};
+                if (!IsValidScenePipelineProfile(config.profile))
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Scene pipeline config profile is out of range"};
                 const auto info = context.GetRendererInfo();
+                if (!IsValidScenePipelineProfile(info.pipelineProfile))
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Renderer info pipeline profile is out of range"};
                 if (preparedInfo && preparedInfo->backend != info.backend)
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Scene feature must belong to one renderer backend"};
                 PipelineLayout();
                 if (!pipelineReady)
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, pipelineError};
 
+                const ScenePipelineProfile resolvedProfile =
+                    config.profile != ScenePipelineProfile::AUTO ? config.profile : ResolveScenePipelineProfile(info.pipelineProfile);
+                const ScenePipelineBudgets prepareBudgets =
+                    ResolveScenePipelineBudgets(resolvedProfile, context.GetBackendCapabilities(), config.enableDepthPrepass);
+
                 bool                           highlight = false, decals = false, authoredSpecular = false, temporal = false;
                 PostProcessStage::Requirements postReq;
-                std::vector<ViewportId>        giOutputs;
-                SceneGiRenderer::Requirements  giReq;
+                postReq.anamorphicBloom = prepareBudgets.enableAnamorphicBloom;
+                std::vector<ViewportId>       giOutputs;
+                SceneGiRenderer::Requirements giReq;
 
                 for (const auto &payload : context.GetInputs().prepared->extensions) {
                     if (payload.feature != name)
@@ -211,8 +221,12 @@ namespace sky::aurora {
                         ScenePostProcessRenderer::Requirements ppReq;
                         if (const auto error = ScenePostProcessRenderer::InspectRequirements(payload, ppReq))
                             return *error;
-                        postReq.gtao |= ppReq.gtao;
-                        postReq.ssr |= ppReq.ssr;
+                        if (prepareBudgets.enableGtao) {
+                            postReq.gtao |= ppReq.gtao;
+                        }
+                        if (prepareBudgets.enableSsr) {
+                            postReq.ssr |= ppReq.ssr;
+                        }
                     } else {
                         SceneViewSettings      settings;
                         SceneEnvironmentInputs envImgs;
@@ -221,7 +235,7 @@ namespace sky::aurora {
                         postReq.hdr |= settings.hdr != 0;
                         temporal |= settings.tsaa.mode == SceneTsaaMode::TSAA;
                         postReq.bloom |= settings.hdr != 0 && settings.bloom.enabled && settings.bloom.intensity > 0.f;
-                        if (settings.gi.enabled) {
+                        if (prepareBudgets.enableGi && settings.gi.enabled) {
                             giOutputs.insert(giOutputs.end(), payload.outputs.begin(), payload.outputs.end());
                             giReq.probes |= settings.gi.method == SceneGiMethod::PROBES;
                             giReq.vct |= settings.gi.method == SceneGiMethod::VCT;
@@ -235,9 +249,11 @@ namespace sky::aurora {
                     if (const auto r = tsaaStage.Prepare(context, shaders); std::holds_alternative<FrameError>(r))
                         return r;
                 }
-                if (const auto r = giStage.Prepare(context, shaders, giOutputs, giReq); std::holds_alternative<FrameError>(r))
-                    return r;
-                if (postReq.ssr) {
+                if (prepareBudgets.enableGi) {
+                    if (const auto r = giStage.Prepare(context, shaders, giOutputs, giReq); std::holds_alternative<FrameError>(r))
+                        return r;
+                }
+                if (prepareBudgets.enableSsr && postReq.ssr) {
                     if (const auto r = occlusionSystem.Prepare(context, shaders, {.hiZ = true, .gpuCull = false});
                         std::holds_alternative<FrameError>(r))
                         return r;
@@ -294,7 +310,8 @@ namespace sky::aurora {
                     std::holds_alternative<FrameError>(r))
                     return r;
 
-                preparedInfo = info;
+                preparedInfo  = info;
+                activeProfile = resolvedProfile;
                 return FrameOperationComplete{};
             }
 
@@ -315,13 +332,16 @@ namespace sky::aurora {
 
                 drawBindings.BeginView(context.GetInputs().slot, context.GetGraphId() ? context.GetGraphId() : target->color.graph);
 
+                const auto     &caps = context.GetBackendCapabilities();
                 SceneBlackboard bb{};
-                bb.target       = *target;
-                bb.extent       = target->output.extent;
-                bb.color        = target->color;
-                bb.reverseDepth = view.view.depthMode == RenderDepthMode::REVERSE;
-                // Skip desktop depth prepass only on TBDR hardware with memoryless transient attachments.
-                bb.tbdrSkipDepthPrepass   = context.GetBackendCapabilities().supportsMemoryless;
+                bb.pipelineProfile = activeProfile;
+                bb.budgets         = ResolveScenePipelineBudgets(activeProfile, caps, config.enableDepthPrepass);
+                bb.target          = *target;
+                bb.extent          = target->output.extent;
+                bb.color           = target->color;
+                bb.reverseDepth    = view.view.depthMode == RenderDepthMode::REVERSE;
+                // Skip depth prepass on Mobile and on TBDR hardware with memoryless transient attachments.
+                bb.tbdrSkipDepthPrepass   = bb.pipelineProfile == ScenePipelineProfile::MOBILE || caps.supportsMemoryless;
                 bb.sceneToLogical         = RenderIdentityMatrix();
                 bb.sceneToLogical.v[5]    = -1.f;
                 bb.stableProjection       = view.view.projection;
@@ -403,10 +423,12 @@ namespace sky::aurora {
                 }
                 const bool transparentNeedsDepth = bb.transparentUsesDepthAttachment || bb.transparentUsesSceneDepth;
 
-                const bool temporal = bb.viewSettings.tsaa.mode == SceneTsaaMode::TSAA;
-                bb.hdrFormat        = PixelFormat::RGBA16_SFLOAT;
+                const bool temporal   = bb.viewSettings.tsaa.mode == SceneTsaaMode::TSAA;
+                const bool gtaoActive = bb.budgets.enableGtao && bb.postSettings.gtao.enabled;
+                const bool ssrActive  = bb.budgets.enableSsr && bb.postSettings.ssr.enabled;
+                bb.hdrFormat          = bb.budgets.hdrFormat;
                 bb.hdr = (bb.viewSettings.hdr != 0u) && (temporal || !bb.opaqueDraws.empty() || !bb.transparentDraws.empty() || !bb.decals.empty() ||
-                                                         bb.postSettings.AnyEnabled() || HasSceneExtensions(context, view.view.output, false));
+                                                         gtaoActive || ssrActive || HasSceneExtensions(context, view.view.output, false));
                 bb.frameExposure = ComputeSceneFrameExposure(bb.viewSettings, bb.hdr);
 
                 std::optional<SceneTsaaRenderer::Session> temporalSession;
@@ -467,8 +489,10 @@ namespace sky::aurora {
                 PassResourceBindings lighting(shared::GetSceneLightingPassReflection());
                 PassResourceBindings environment(shared::GetSceneEnvironmentPassReflection());
                 PassResourceBindings gi(shared::GetSceneGiPassReflection());
-                if (const auto r = giStage.Build(context, view, bb, gi); std::holds_alternative<FrameError>(r))
-                    return r;
+                if (bb.budgets.enableGi) {
+                    if (const auto r = giStage.Build(context, view, bb, gi); std::holds_alternative<FrameError>(r))
+                        return r;
+                }
                 if (const auto r = DispatchStageContributors(RenderStage::PRE_VIEW_COMPUTE, context, activeView, bb, false);
                     std::holds_alternative<FrameError>(r))
                     return r;
@@ -494,18 +518,17 @@ namespace sky::aurora {
                     std::holds_alternative<FrameError>(r))
                     return r;
 
-                const bool needDepth = temporal || !bb.selectedDraws.empty() || !bb.decals.empty() || bb.postSettings.gtao.enabled ||
-                                       bb.postSettings.ssr.enabled || HasSceneExtensions(context, view.view.output, true) || transparentNeedsDepth;
-                const bool needSampledDepth = temporal || !bb.selectedDraws.empty() || !bb.decals.empty() || bb.postSettings.gtao.enabled ||
-                                              bb.postSettings.ssr.enabled || HasSceneExtensions(context, view.view.output, true, true) ||
-                                              bb.transparentUsesSceneDepth;
+                const bool needDepth = temporal || !bb.selectedDraws.empty() || !bb.decals.empty() || gtaoActive || ssrActive ||
+                                       HasSceneExtensions(context, view.view.output, true) || transparentNeedsDepth;
+                const bool needSampledDepth = temporal || !bb.selectedDraws.empty() || !bb.decals.empty() || gtaoActive || ssrActive ||
+                                              HasSceneExtensions(context, view.view.output, true, true) || bb.transparentUsesSceneDepth;
 
-                // Stage 3: DEPTH_PREPASS (optional desktop; skipped automatically on mobile TBDR)
-                if (const auto r = opaqueStage.BuildDepthPrepass(context, view, bb, drawBindings, pipelineValues, config.enableDepthPrepass,
+                // Stage 3: DEPTH_PREPASS (optional desktop; skipped automatically on Mobile and TBDR memoryless hardware)
+                if (const auto r = opaqueStage.BuildDepthPrepass(context, view, bb, drawBindings, pipelineValues, bb.budgets.enableDepthPrepass,
                                                                  needSampledDepth, hasDepthPrepassContributors);
                     std::holds_alternative<FrameError>(r))
                     return r;
-                if (!bb.tbdrSkipDepthPrepass && config.enableDepthPrepass) {
+                if (!bb.tbdrSkipDepthPrepass && bb.budgets.enableDepthPrepass) {
                     if (const auto r = DispatchStageContributors(RenderStage::DEPTH_PREPASS, context, activeView, bb, true);
                         std::holds_alternative<FrameError>(r))
                         return r;
@@ -527,8 +550,10 @@ namespace sky::aurora {
                     return r;
 
                 // Stage 6: LIGHTING_AND_AO (GTAO on opaque HDR color with aligned depth, before sky & transparent)
-                if (const auto r = postProcessStage.BuildGtao(context, view, bb); std::holds_alternative<FrameError>(r))
-                    return r;
+                if (gtaoActive) {
+                    if (const auto r = postProcessStage.BuildGtao(context, view, bb); std::holds_alternative<FrameError>(r))
+                        return r;
+                }
                 if (const auto r = DispatchStageContributors(RenderStage::LIGHTING_AND_AO, context, activeView, bb, true);
                     std::holds_alternative<FrameError>(r))
                     return r;
@@ -611,7 +636,7 @@ namespace sky::aurora {
                 }
 
                 // Stage 10: POST_PROCESS (SSR with aligned stable depth -> Bloom -> ToneMap)
-                if (bb.hdr && bb.postSettings.ssr.enabled && temporalSession) {
+                if (bb.hdr && ssrActive && temporalSession) {
                     if (const auto r =
                             opaqueStage.EnsureStableDepth(context, view, bb, drawBindings, pipelineValues, temporalDraws, lighting, environment, gi);
                         std::holds_alternative<FrameError>(r))
@@ -680,6 +705,7 @@ namespace sky::aurora {
                 postProcessStage.Reset();
                 occlusionSystem.Reset();
                 preparedInfo.reset();
+                activeProfile = ScenePipelineProfile::DESKTOP;
                 shadowLightingStage.Reset();
                 giStage.Reset();
                 tsaaStage.Reset();
@@ -865,14 +891,16 @@ namespace sky::aurora {
 
             ShaderVariant PipelineValues()
             {
-                (void)PipelineLayout();
-                return {};
+                ShaderVariant values;
+                AppendPipelineProfileVariants(activeProfile, PipelineLayout(), values);
+                return values;
             }
 
             Name                        name;
             ShaderResources             shaders;
             SceneRenderPipelineConfig   config;
             std::optional<RendererInfo> preparedInfo;
+            ScenePipelineProfile        activeProfile = ScenePipelineProfile::DESKTOP;
 
             DrawBindingContext     drawBindings;
             GpuOcclusionSystem     occlusionSystem;

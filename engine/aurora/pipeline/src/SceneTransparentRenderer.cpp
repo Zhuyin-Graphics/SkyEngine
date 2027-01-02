@@ -65,9 +65,9 @@ namespace sky::aurora {
             return FrameError{FrameErrorCode::INVALID_STATE, "SceneCopy program was not prepared before graph construction"};
         }
 
-        // Always snapshot into RGBA16_SFLOAT so refractive linear gSceneColorSampler works across all backends.
+        // Preserve compact R11G11B10_UFLOAT on Mobile HDR targets; default to RGBA16_SFLOAT otherwise.
         Image::Descriptor desc;
-        desc.format        = PixelFormat::RGBA16_SFLOAT;
+        desc.format        = sourceFormat == PixelFormat::R11G11B10_UFLOAT ? PixelFormat::R11G11B10_UFLOAT : PixelFormat::RGBA16_SFLOAT;
         desc.extent        = {extent.width, extent.height, 1u};
         desc.usage         = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
         const auto created = context.CreateImage(desc);

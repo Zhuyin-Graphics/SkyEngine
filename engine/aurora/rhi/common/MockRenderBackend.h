@@ -44,6 +44,7 @@ namespace sky::aurora {
             caps.supportedDepthResolveModeMask = static_cast<uint8_t>(DepthResolveModeFlagBit::SAMPLE_ZERO) |
                                                  static_cast<uint8_t>(DepthResolveModeFlagBit::MINIMUM) |
                                                  static_cast<uint8_t>(DepthResolveModeFlagBit::MAXIMUM);
+            caps.supportsR11G11B10ColorTarget = true;
             return caps;
         }();
         uint32_t              inflightFrames                    = 2;
@@ -145,12 +146,12 @@ namespace sky::aurora {
 
         std::variant<FrameError, UploadStaging> AcquireUploadStaging(uint64_t size, uint64_t alignment = 256) noexcept override;
         FrameOperationResult                    ReleaseUploadStaging(uint64_t stagingToken) noexcept override;
-        std::variant<FrameError, SyncPoint>
-        SubmitUploads(std::span<const UploadCommand> commands, QueueClass preferredQueue = QueueClass::TRANSFER) noexcept override;
-        UploadStatus                        QueryUpload(SyncPoint point) const noexcept override;
-        TimelineId                          GetUploadTimelineId() const noexcept override;
-        uint64_t                            AddUploadCompletionListener(std::function<void()> callback) override;
-        void                                RemoveUploadCompletionListener(uint64_t listenerId) noexcept override;
+        std::variant<FrameError, SyncPoint>     SubmitUploads(std::span<const UploadCommand> commands,
+                                                              QueueClass                     preferredQueue = QueueClass::TRANSFER) noexcept override;
+        UploadStatus                            QueryUpload(SyncPoint point) const noexcept override;
+        TimelineId                              GetUploadTimelineId() const noexcept override;
+        uint64_t                                AddUploadCompletionListener(std::function<void()> callback) override;
+        void                                    RemoveUploadCompletionListener(uint64_t listenerId) noexcept override;
 
         RetireSet CaptureRetireSet() const noexcept override;
         bool      IsRetired(const RetireSet &retireSet) const noexcept override;
@@ -163,31 +164,31 @@ namespace sky::aurora {
         void                  WaitIdle() noexcept override;
 
         // Deterministic test control, failure injection, and inspection hooks.
-        void                                           SetDeferCompletion(bool defer) noexcept;
-        void                                           SetAutoCompleteUploads(bool enabled) noexcept;
-        void                                           SetCapabilities(BackendCapabilities caps) noexcept;
-        void                                           SetUploadQueuePolicy(UploadQueuePolicy policy) noexcept;
-        void                                           CompleteUpTo(uint64_t serial) noexcept;
-        void                                           CompleteTimeline(TimelineId timeline, uint64_t value) noexcept;
-        void                                           CompleteUploadUpTo(uint64_t value) noexcept;
-        void                                           FailUpload(uint64_t value) noexcept;
-        void                                           CompleteNext(TimelineId timeline = INVALID_TIMELINE_ID) noexcept;
-        void                                           CompleteAll() noexcept;
-        void                                           InjectDeviceLost(std::string reason = "Injected mock device loss");
-        void                                           InjectNextUploadFailure(FrameError error);
-        void                                           InjectNextUploadExecutionFailure();
-        void                                           InjectNextFrameSubmitRejected(FrameError error);
-        void                                           InjectNextCompileFailure(FrameError error);
-        void                                           InjectNextEncodeFailure(FrameError error);
-        bool                                           IsDeviceLost() const noexcept;
-        uint64_t                                       GetLastSubmittedSerial() const noexcept;
-        uint32_t                                       GetActiveFrameContextCount() const noexcept;
-        MockLiveResourceCounts                         GetLiveResourceCounts() const noexcept;
-        MockLiveResourceCounts                         GetLiveHandleCounts() const noexcept;
-        std::vector<MockSubmittedFrame>                GetSubmittedFrames() const;
-        std::vector<MockUploadRecord>                  GetUploadRecords() const;
-        uint64_t                                       GetTotalUploadPayloadBytes() const noexcept;
-        uint64_t                                       GetTotalUploadCopyBytes() const noexcept;
+        void                                            SetDeferCompletion(bool defer) noexcept;
+        void                                            SetAutoCompleteUploads(bool enabled) noexcept;
+        void                                            SetCapabilities(BackendCapabilities caps) noexcept;
+        void                                            SetUploadQueuePolicy(UploadQueuePolicy policy) noexcept;
+        void                                            CompleteUpTo(uint64_t serial) noexcept;
+        void                                            CompleteTimeline(TimelineId timeline, uint64_t value) noexcept;
+        void                                            CompleteUploadUpTo(uint64_t value) noexcept;
+        void                                            FailUpload(uint64_t value) noexcept;
+        void                                            CompleteNext(TimelineId timeline = INVALID_TIMELINE_ID) noexcept;
+        void                                            CompleteAll() noexcept;
+        void                                            InjectDeviceLost(std::string reason = "Injected mock device loss");
+        void                                            InjectNextUploadFailure(FrameError error);
+        void                                            InjectNextUploadExecutionFailure();
+        void                                            InjectNextFrameSubmitRejected(FrameError error);
+        void                                            InjectNextCompileFailure(FrameError error);
+        void                                            InjectNextEncodeFailure(FrameError error);
+        bool                                            IsDeviceLost() const noexcept;
+        uint64_t                                        GetLastSubmittedSerial() const noexcept;
+        uint32_t                                        GetActiveFrameContextCount() const noexcept;
+        MockLiveResourceCounts                          GetLiveResourceCounts() const noexcept;
+        MockLiveResourceCounts                          GetLiveHandleCounts() const noexcept;
+        std::vector<MockSubmittedFrame>                 GetSubmittedFrames() const;
+        std::vector<MockUploadRecord>                   GetUploadRecords() const;
+        uint64_t                                        GetTotalUploadPayloadBytes() const noexcept;
+        uint64_t                                        GetTotalUploadCopyBytes() const noexcept;
         BindingGroupCache<MockBindingGroupBlock>::Stats GetBindingGroupCacheStats() const noexcept;
         BindingGroupCache<MockBindingGroupBlock, SamplerTableCacheKey, SamplerTableCacheKeyHash>::Stats GetSamplerTableCacheStats() const noexcept;
         std::variant<FrameError, std::vector<uint8_t>> ReadMockBuffer(BufferHandle handle) const noexcept;
@@ -208,7 +209,7 @@ namespace sky::aurora {
         struct MockImage {
             BackendImageDesc     desc;
             std::vector<uint8_t> storage;
-            bool                 surfaceOwned         = false;
+            bool                 surfaceOwned = false;
             SurfaceHandle        surfaceHandle;
             uint64_t             surfaceAcquireSerial = 0;
             std::atomic_uint64_t bindingVersion{1u};
@@ -228,7 +229,7 @@ namespace sky::aurora {
         struct MockSurfaceAcquire {
             uint64_t    acquireSerial = 0;
             ImageHandle imageHandle;
-            bool        submitted     = false;
+            bool        submitted = false;
         };
 
         struct MockSurface {
@@ -332,18 +333,18 @@ namespace sky::aurora {
         TimelineId       uploadTimelineId = INVALID_TIMELINE_ID;
 
         // Device-scope upload staging ring and upload submission serialization.
-        std::mutex                                           uploadSubmitMutex;
-        std::mutex                                           uploadStagingMutex;
-        std::shared_ptr<std::vector<uint8_t>>                uploadRingStorage;
-        uint64_t                                             uploadRingBaseOffset = 0u;
-        TimelineRingAllocator                                uploadRing;
-        uint64_t                                             nextStagingToken     = 1u;
-        uint64_t                                             nextRingSpanId       = 1u;
-        std::deque<MockUploadRingSpan>                       uploadRingSpans;
-        std::unordered_map<uint64_t, MockUploadStagingEntry> stagingEntries;
-        mutable std::mutex                                   uploadStatusMutex;
-        std::unordered_set<uint64_t>                         failedUploadValues;
-        std::vector<MockUploadRecord>                        uploadRecords;
+        std::mutex                                              uploadSubmitMutex;
+        std::mutex                                              uploadStagingMutex;
+        std::shared_ptr<std::vector<uint8_t>>                   uploadRingStorage;
+        uint64_t                                                uploadRingBaseOffset = 0u;
+        TimelineRingAllocator                                   uploadRing;
+        uint64_t                                                nextStagingToken = 1u;
+        uint64_t                                                nextRingSpanId   = 1u;
+        std::deque<MockUploadRingSpan>                          uploadRingSpans;
+        std::unordered_map<uint64_t, MockUploadStagingEntry>    stagingEntries;
+        mutable std::mutex                                      uploadStatusMutex;
+        std::unordered_set<uint64_t>                            failedUploadValues;
+        std::vector<MockUploadRecord>                           uploadRecords;
         mutable std::mutex                                      uploadNotifyMutex;
         uint64_t                                                nextUploadListenerId = 1u;
         std::vector<std::pair<uint64_t, std::function<void()>>> uploadCompletionListeners;

@@ -12,7 +12,7 @@ namespace sky::aurora {
 
         RendererError MapFrameError(const FrameError &error)
         {
-            const auto code = IsDeviceLostError(error) ? RendererErrorCode::DEVICE_LOST
+            const auto code = IsDeviceLostError(error)                      ? RendererErrorCode::DEVICE_LOST
                               : error.code == FrameErrorCode::OUT_OF_MEMORY ? RendererErrorCode::OUT_OF_MEMORY
                                                                             : RendererErrorCode::INTERNAL_ERROR;
             return {code, (error.message.empty() ? "Renderer frame operation failed" : error.message) + " (frame=" +
@@ -26,10 +26,7 @@ namespace sky::aurora {
 
         class FeaturePrepareContextImpl final : public FrameFeaturePrepareContext {
         public:
-            FeaturePrepareContextImpl(IRenderBackend         &backend,
-                                      RendererInfo            info,
-                                      const FrameBuildInputs &inputs,
-                                      FeatureResourceTracker &tracker)
+            FeaturePrepareContextImpl(IRenderBackend &backend, RendererInfo info, const FrameBuildInputs &inputs, FeatureResourceTracker &tracker)
                 : backend(backend), info(info), inputs(inputs), tracker(tracker)
             {
             }
@@ -42,6 +39,10 @@ namespace sky::aurora {
             RendererInfo GetRendererInfo() const override
             {
                 return info;
+            }
+            BackendCapabilities GetBackendCapabilities() const noexcept override
+            {
+                return backend.GetCapabilities();
             }
             const FrameBuildInputs &GetInputs() const override
             {
@@ -127,11 +128,11 @@ namespace sky::aurora {
     } // namespace
 
     FrameOrchestrator::FrameOrchestrator(IRenderBackend &backendIn, const FrameOrchestratorInit &initIn)
-        : backend(backendIn),
-          init(initIn),
-          backendAnchor(std::make_shared<BackendLifetimeAnchor>(&backendIn)),
-          resourceHost(RenderResourceHost::Create()),
-          graphPool(FrozenFrameGraphPool::Create())
+        : backend(backendIn)
+        , init(initIn)
+        , backendAnchor(std::make_shared<BackendLifetimeAnchor>(&backendIn))
+        , resourceHost(RenderResourceHost::Create())
+        , graphPool(FrozenFrameGraphPool::Create())
     {
         if (init.prepareWorkers == 0u) {
             init.prepareWorkers = init.frameWorkers;
@@ -141,11 +142,14 @@ namespace sky::aurora {
         }
     }
 
-    std::variant<RendererError, std::unique_ptr<FrameOrchestrator>>
-    FrameOrchestrator::Create(IRenderBackend &backend, const FrameOrchestratorInit &init)
+    std::variant<RendererError, std::unique_ptr<FrameOrchestrator>> FrameOrchestrator::Create(IRenderBackend              &backend,
+                                                                                              const FrameOrchestratorInit &init)
     {
         if (init.inflightFrames == 0u || init.maxPendingPackets == 0u || init.frameWorkers == 0u) {
             return RendererError{RendererErrorCode::INVALID_ARGUMENT, "FrameOrchestrator capacities and workers must be nonzero"};
+        }
+        if (!IsValidScenePipelineProfile(init.pipelineProfile)) {
+            return RendererError{RendererErrorCode::INVALID_ARGUMENT, "FrameOrchestrator pipelineProfile is out of range"};
         }
         auto orchestrator = std::unique_ptr<FrameOrchestrator>(new FrameOrchestrator(backend, init));
         if (auto error = orchestrator->Start()) {
@@ -218,7 +222,8 @@ namespace sky::aurora {
                 (void)frameContext->SetGpuProfilingEnabled(false);
             }
         }
-        baseInfo             = RendererInfo{backend.GetAPI(), init.inflightFrames, init.prepareWorkers, init.encodeWorkers, activeAliasing};
+        baseInfo             = RendererInfo{backend.GetAPI(),   init.inflightFrames, init.prepareWorkers,
+                                init.encodeWorkers, activeAliasing,      ResolveScenePipelineProfile(init.pipelineProfile)};
         supportsGpuProfiling = canProfile;
         desiredGpuProfiling.store(activeProfile, std::memory_order_release);
         gpuProfilingActive.store(activeProfile, std::memory_order_release);
@@ -380,10 +385,8 @@ namespace sky::aurora {
     FrameOrchestratorTelemetry FrameOrchestrator::GetTelemetry() const noexcept
     {
         return FrameOrchestratorTelemetry{
-            submittedFrameCount.load(std::memory_order_acquire),
-            completedFrameCount.load(std::memory_order_acquire),
-            overlappedPrepareCount.load(std::memory_order_acquire),
-            threads ? threads->Wakeup().WakeCount() : 0u,
+            submittedFrameCount.load(std::memory_order_acquire),    completedFrameCount.load(std::memory_order_acquire),
+            overlappedPrepareCount.load(std::memory_order_acquire), threads ? threads->Wakeup().WakeCount() : 0u,
             retiredCount.load(std::memory_order_acquire),
         };
     }
@@ -467,11 +470,11 @@ namespace sky::aurora {
         if (status != PresentationStatus::FAILED && status != PresentationStatus::SURFACE_LOST && cause.code != GpuErrorCode::DEVICE_LOST) {
             return;
         }
-        const auto  code    = cause.code == GpuErrorCode::DEVICE_LOST   ? RendererErrorCode::DEVICE_LOST
-                              : cause.code == GpuErrorCode::UNSUPPORTED ? RendererErrorCode::UNSUPPORTED
-                                                                        : RendererErrorCode::NOT_READY;
-        const bool  replace = (status == PresentationStatus::SURFACE_LOST);
-        const char *message = code == RendererErrorCode::UNSUPPORTED ? "Viewport presentation is unsupported" : "Viewport is unavailable";
+        const auto    code    = cause.code == GpuErrorCode::DEVICE_LOST   ? RendererErrorCode::DEVICE_LOST
+                                : cause.code == GpuErrorCode::UNSUPPORTED ? RendererErrorCode::UNSUPPORTED
+                                                                          : RendererErrorCode::NOT_READY;
+        const bool    replace = (status == PresentationStatus::SURFACE_LOST);
+        const char   *message = code == RendererErrorCode::UNSUPPORTED ? "Viewport presentation is unsupported" : "Viewport is unavailable";
         RendererError error{code, std::string(message) + " (native=" + std::to_string(cause.nativeCode) + ")"};
         const auto    reported = failedOutputs.find(viewport.index);
         if (reported == failedOutputs.end() || reported->second != replace) {
@@ -1115,15 +1118,16 @@ namespace sky::aurora {
         for (size_t i = 0; i < polledCount; ++i) {
             const auto &comp = polled[i];
             slotWaitBlocked  = false;
-            const auto it    = std::find_if(inflightGpu.begin(), inflightGpu.end(),
-                                            [&](const InflightGpuFrame &f) { return f.serial == comp.token.serial; });
+            const auto it =
+                std::find_if(inflightGpu.begin(), inflightGpu.end(), [&](const InflightGpuFrame &f) { return f.serial == comp.token.serial; });
             if (it != inflightGpu.end()) {
                 auto frame = std::move(*it);
                 inflightGpu.erase(it);
                 CompleteGpuFrame(std::move(frame), &comp);
             } else if (comp.status != FrameCompletionStatus::COMPLETE) {
                 const auto err = MapFrameError(comp.error);
-                if (comp.status == FrameCompletionStatus::DEVICE_LOST || IsDeviceLostError(comp.error) || err.code == RendererErrorCode::DEVICE_LOST) {
+                if (comp.status == FrameCompletionStatus::DEVICE_LOST || IsDeviceLostError(comp.error) ||
+                    err.code == RendererErrorCode::DEVICE_LOST) {
                     FailFatal(0u, err);
                 }
             }
@@ -1195,8 +1199,8 @@ namespace sky::aurora {
         mutablePrepared->extensions   = std::move(prep->extensions);
 
         std::shared_ptr<const ISceneGeometryResolver> sceneGeometry;
-        const bool needSceneGeo = std::any_of(mutablePrepared->extensions.begin(), mutablePrepared->extensions.end(),
-                                              [](const auto &p) { return p.requireSceneGeometry; });
+        const bool                                    needSceneGeo =
+            std::any_of(mutablePrepared->extensions.begin(), mutablePrepared->extensions.end(), [](const auto &p) { return p.requireSceneGeometry; });
         if (needSceneGeo && resourceManager) {
             sceneGeometry = resourceManager->CreateSceneGeometryResolverSnapshot();
         }
@@ -1270,9 +1274,9 @@ namespace sky::aurora {
         auto      &recording            = std::get<std::unique_ptr<RecordedFrame>>(collected);
         const auto collectedTime        = Clock::now();
         work->cpuTelemetry.encodeWaitMs = ElapsedMs(work->dispatchTime, collectedTime);
-        auto submitted = frameContext ? frameContext->Submit(recording, work->presents, work->readbackRequests)
-                                      : FrameSubmitResult{SubmissionRejected{FrameError{FrameErrorCode::UNSUPPORTED, "IFrameContext unavailable"}}};
-        work->cpuTelemetry.submitMs = ElapsedMs(collectedTime, Clock::now());
+        auto submitted                  = frameContext ? frameContext->Submit(recording, work->presents, work->readbackRequests)
+                                                       : FrameSubmitResult{SubmissionRejected{FrameError{FrameErrorCode::UNSUPPORTED, "IFrameContext unavailable"}}};
+        work->cpuTelemetry.submitMs     = ElapsedMs(collectedTime, Clock::now());
         if (const auto *accepted = std::get_if<SubmissionAccepted>(&submitted)) {
             lastSubmittedSerial = accepted->token.serial;
             submittedFrameCount.fetch_add(1u, std::memory_order_release);
@@ -1345,9 +1349,8 @@ namespace sky::aurora {
                 const bool  hasPayload = std::any_of(inputs.prepared->extensions.begin(), inputs.prepared->extensions.end(),
                                                      [&](const auto &payload) { return payload.feature == ext->GetName(); });
                 const bool  wantsWithoutPayload =
-                    !hasPayload &&
-                    std::any_of(inputs.prepared->views.begin(), inputs.prepared->views.end(),
-                                [&](const auto &v) { return ext->WantsBuildWithoutPayload(v.view.output); });
+                    !hasPayload && std::any_of(inputs.prepared->views.begin(), inputs.prepared->views.end(),
+                                               [&](const auto &v) { return ext->WantsBuildWithoutPayload(v.view.output); });
                 if (!hasPayload && !wantsWithoutPayload) {
                     continue;
                 }
@@ -1606,10 +1609,9 @@ namespace sky::aurora {
             fail(*err);
             return;
         }
-        const auto compileStart = Clock::now();
-        auto       compiled     = frameContext
-                                      ? frameContext->Compile(slot, std::move(std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen)))
-                                      : FrameCompileResult{FrameError{FrameErrorCode::UNSUPPORTED, "IFrameContext unavailable"}};
+        const auto compileStart     = Clock::now();
+        auto       compiled         = frameContext ? frameContext->Compile(slot, std::move(std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen)))
+                                                   : FrameCompileResult{FrameError{FrameErrorCode::UNSUPPORTED, "IFrameContext unavailable"}};
         enc->cpuTelemetry.compileMs = ElapsedMs(compileStart, Clock::now());
         if (std::holds_alternative<FrameNoWork>(compiled)) {
             for (const auto &feature : enc->features) {
@@ -1689,8 +1691,7 @@ namespace sky::aurora {
 
     void FrameOrchestrator::TryApplyAndDispatchPrepare()
     {
-        if (state.load(std::memory_order_acquire) != OrchestratorState::RUNNING || activePrepare ||
-            readyPrepared.size() >= init.maxPendingPackets) {
+        if (state.load(std::memory_order_acquire) != OrchestratorState::RUNNING || activePrepare || readyPrepared.size() >= init.maxPendingPackets) {
             return;
         }
         QueuedPacket queued;
@@ -1834,7 +1835,8 @@ namespace sky::aurora {
         auto               doneFlag  = prep->done;
         CoordinatorWakeup *wakeup    = &threads->Wakeup();
         auto               submitted = prepareScheduler->Submit(
-            *prep->frozen, prep->program.work.systems, std::move(prep->program.work.kernel), prep->program.work.partitions, prep->program.work.outputs,
+            *prep->frozen, prep->program.work.systems, std::move(prep->program.work.kernel), prep->program.work.partitions,
+            prep->program.work.outputs,
             [doneFlag = std::move(doneFlag), wakeup]() {
                 doneFlag->store(true, std::memory_order_release);
                 wakeup->Wake(CoordinatorWakeBit::PREPARE_DONE);
@@ -2039,8 +2041,7 @@ namespace sky::aurora {
         if (frameContext) {
             frameContext->SetCompletionNotify([this]() { threads->Wakeup().Wake(CoordinatorWakeBit::GPU_COMPLETED); });
         }
-        uploadCompletionListenerId =
-            backend.AddUploadCompletionListener([this]() { threads->Wakeup().Wake(CoordinatorWakeBit::GPU_COMPLETED); });
+        uploadCompletionListenerId = backend.AddUploadCompletionListener([this]() { threads->Wakeup().Wake(CoordinatorWakeBit::GPU_COMPLETED); });
         state.store(OrchestratorState::RUNNING, std::memory_order_release);
         {
             std::lock_guard lock(startMutex);
@@ -2085,8 +2086,7 @@ namespace sky::aurora {
             const bool canComposeNow     = !readyPrepared.empty() && !activeEncode && !slotWaitBlocked;
             const bool encodeReadyToPoll = activeEncode != nullptr && !activeEncode->polledPending;
             const bool canAdvanceNow     = (activePrepare && activePrepare->done->load(std::memory_order_acquire)) || encodeReadyToPoll ||
-                                           (!activePrepare && readyPrepared.size() < init.maxPendingPackets && hasPendingPackets) ||
-                                           canComposeNow;
+                                       (!activePrepare && readyPrepared.size() < init.maxPendingPackets && hasPendingPackets) || canComposeNow;
             if (!canAdvanceNow) {
                 // Rely on native completion/upload notifies; sleep unbounded while idle and use only a coarse safety timeout.
                 const bool hasActiveAsyncWork = !inflightGpu.empty() || activeEncode != nullptr || !closingSurfaces.empty() ||
